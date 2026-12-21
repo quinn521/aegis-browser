@@ -352,7 +352,8 @@ extension AccessAccountSession {
         let preparation = Task<AccessNodeLease, Error> {
             defer { if grant.epoch == epoch { grant.preparation = nil } }
             let entitlement = try await client.read(account)
-            guard try current(), entitlement.status == .active, let period = entitlement.periodId else {
+            guard try current(), entitlement.status == .active,
+                  entitlement.availableBytes != "0", let period = entitlement.periodId else {
                 throw AccountQueryError.unauthorized
             }
             // The server replaces grants for the same context. A late POST from
@@ -453,11 +454,7 @@ extension AccessAccountSession {
         let lease = try await prepare(grant, tab: tab)
         guard grants[tab] === grant, grant.lease?.credentialId == lease.credentialId else { throw AccountQueryError.invalid }
         if let transfer = grant.transfer { return transfer }
-        guard let port = NWEndpoint.Port(rawValue: lease.port) else { throw AccountQueryError.invalid }
-        var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .init(lease.host), port: port),
-                                       tlsOptions: NWProtocolTLS.Options())
-        proxy.allowFailover = false
-        proxy.applyCredential(username: lease.username, password: lease.password)
+        let proxy = try lease.proxyConfiguration()
         let config = URLSessionConfiguration.ephemeral
         config.proxyConfigurations = [proxy]
         config.httpCookieStorage = nil
@@ -470,5 +467,16 @@ extension AccessAccountSession {
         }
         grant.transfer = session
         return session
+    }
+}
+
+extension AccessNodeLease {
+    func proxyConfiguration() throws -> ProxyConfiguration {
+        guard let port = NWEndpoint.Port(rawValue: port) else { throw AccountQueryError.invalid }
+        var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .init(host), port: port),
+                                       tlsOptions: NWProtocolTLS.Options())
+        proxy.allowFailover = false
+        proxy.applyCredential(username: username, password: password)
+        return proxy
     }
 }

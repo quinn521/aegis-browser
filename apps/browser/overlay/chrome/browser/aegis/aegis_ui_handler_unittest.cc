@@ -1,7 +1,9 @@
 // Copyright 2026 GCSA
+// 在测试窗口中验证 Aegis 原生 WebUI 的路由、标签归属及服务交互。
 
 #include "chrome/browser/ui/webui/aegis/aegis_ui_handler.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -9,6 +11,7 @@
 #include <vector>
 
 #include "base/files/file_util.h"
+#include "base/functional/callback_helpers.h"
 #include "base/json/json_writer.h"
 #include "base/test/bind.h"
 #include "base/test/test_future.h"
@@ -31,10 +34,13 @@
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+#include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/webui/aegis/aegis_ui.h"
 #include "chrome/browser/ui/webui/aegis/link_account_handler.h"
 #include "chrome/browser/ui/webui/aegis/link_browser_login.h"
+#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"
+#include "chrome/browser/ui/webui/aegis/link_login_tab.h"
 #include "chrome/common/aegis/link_account.h"
 #include "chrome/common/aegis/pref_names.h"
 #include "chrome/test/base/browser_with_test_window_test.h"
@@ -55,6 +61,7 @@
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/test_web_ui.h"
 #include "content/public/test/web_contents_tester.h"
+#include "net/base/net_errors.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
 #include "net/test/embedded_test_server/http_response.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -161,42 +168,180 @@ class TestLinkAccountHandler : public LinkAccountHandler {
   using content::WebUIMessageHandler::set_web_ui;
 };
 
-// 详情是可回访的历史条目。只有显式登录消息启动门户，其他设置路由无权发起。
+// 模拟账号和代理设置共用的原生消息，验证完整的页面授权及标签选择逻辑。
+void RequestLogin(content::WebContents* source) {
+  content::TestWebUI web_ui;
+  web_ui.set_web_contents(source);
+  TestLinkAccountHandler handler;
+  handler.set_web_ui(&web_ui);
+  handler.RegisterMessages();
+  base::ListValue args;
+  args.Append("login-test");
+  args.Append("login");
+  args.Append(base::DictValue());
+  web_ui.HandleReceivedMessage("aegisLinkAccount", args);
+}
+
+// 仅获准的设置路由能新开登录标签。详情页本身不能导航或取得原生登录状态。
 TEST_F(AegisUIHandlerTest, SettingsSignInRequiresAnActionAndKeepsTheDetailPage) {
-  // 保留真实设置路由，避免构造依赖搜索服务的完整 SettingsUI。
   content::ScopedWebUIConfigRegistration settings{GURL(link::kSettingsPage)};
+  auto* tabs = browser()->GetTabStripModel();
   for (const char* page : {"chrome://settings/aegis", link::kSettingsPage,
                            link::kProxyPage}) {
-    auto tab = content::WebContentsTester::CreateTestWebContents(profile(), nullptr);
-    auto* tester = content::WebContentsTester::For(tab.get());
-    tester->NavigateAndCommit(GURL(page));
-    auto& controller = tab->GetController();
-    EXPECT_FALSE(controller.GetPendingEntry());
-    content::TestWebUI web_ui;
-    web_ui.set_web_contents(tab.get());
-    TestLinkAccountHandler handler;
-    handler.set_web_ui(&web_ui);
-    handler.RegisterMessages();
-    base::ListValue args;
-    args.Append("login-test");
-    args.Append("login");
-    args.Append(base::DictValue());
-    web_ui.HandleReceivedMessage("aegisLinkAccount", args);
+    SCOPED_TRACE(page);
+    AddTab(browser(), GURL(page));
+    auto* detail = tabs->GetActiveWebContents();
+    const int before = tabs->count();
+    ASSERT_FALSE(detail->GetController().GetPendingEntry());
+    RequestLogin(detail);
+    EXPECT_EQ(GURL(page), detail->GetLastCommittedURL());
+    EXPECT_FALSE(detail->GetController().GetPendingEntry());
+    EXPECT_EQ(link::BrowserLoginState::kInactive,
+              link::GetBrowserLoginState(detail));
     bool supported = GURL(page) == GURL(link::kSettingsPage);
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
     supported |= GURL(page) == GURL(link::kProxyPage);
 #endif
-    if (!supported) {
-      EXPECT_FALSE(controller.GetPendingEntry());
-      continue;
+    ASSERT_EQ(supported ? before + 1 : before, tabs->count());
+    if (supported) {
+      auto* login = tabs->GetActiveWebContents();
+      ASSERT_NE(detail, login);
+      ASSERT_TRUE(login->GetController().GetPendingEntry());
+      EXPECT_EQ("/login/browser",
+                login->GetController().GetPendingEntry()->GetURL().path());
+      EXPECT_EQ(link::BrowserLoginState::kInProgress,
+                link::GetBrowserLoginState(login));
+      tabs->CloseWebContents(login, TabCloseTypes::CLOSE_NONE);
     }
-    ASSERT_TRUE(controller.GetPendingEntry());
-    EXPECT_EQ("/login/browser", controller.GetPendingEntry()->GetURL().path());
-    EXPECT_TRUE(link::IsBrowserLoginInProgress(tab.get()));
-    content::NavigationSimulator::CreateFromPending(controller)->Commit();
-    ASSERT_TRUE(controller.CanGoBack());
-    EXPECT_EQ(GURL(page), controller.GetEntryAtOffset(-1)->GetURL());
+    EXPECT_EQ(detail, tabs->GetActiveWebContents());
   }
+}
+
+// 脱离标签栏的 WebUI 不等于首启窗。只有持有启动回调的窗口能在原处登录。
+TEST_F(AegisUIHandlerTest, OnlyWelcomeWindowCanSignInWithoutATabStrip) {
+  content::ScopedWebUIConfigRegistration account{GURL(link::kPage)};
+  auto welcome =
+      content::WebContentsTester::CreateTestWebContents(profile(), nullptr);
+  NavigateAndCommit(welcome.get(), GURL(link::kWelcomePage));
+  RequestLogin(welcome.get());
+  EXPECT_FALSE(welcome->GetController().GetPendingEntry());
+  link::FirstRunChoice::Attach(welcome.get(), base::DoNothing());
+  RequestLogin(welcome.get());
+  ASSERT_TRUE(welcome->GetController().GetPendingEntry());
+  EXPECT_EQ("/login/browser",
+            welcome->GetController().GetPendingEntry()->GetURL().path());
+  EXPECT_EQ(0, browser()->GetTabStripModel()->count());
+}
+
+// 未提交的导航也归本窗口所有，切换入口不应打断在途加载或清空表单。
+TEST_F(AegisUIHandlerTest, LoginReusesPendingAndCommittedTabsAcrossEntryPoints) {
+  content::ScopedWebUIConfigRegistration settings{GURL(link::kSettingsPage)};
+  AddTab(browser(), GURL(link::kSettingsPage));
+  auto* tabs = browser()->GetTabStripModel();
+  auto* account = tabs->GetActiveWebContents();
+  const GURL original("https://example.test/");
+  AddTab(browser(), original);
+  auto* source = tabs->GetActiveWebContents();
+  auto* original_entry = source->GetController().GetLastCommittedEntry();
+  link::OpenBrowserLoginTab(browser());
+  ASSERT_EQ(3, tabs->count());
+  auto* login = tabs->GetActiveWebContents();
+  ASSERT_NE(source, login);
+  EXPECT_EQ(link::BrowserLoginState::kInactive,
+            link::GetBrowserLoginState(source));
+  EXPECT_FALSE(source->GetController().GetPendingEntry());
+  auto& controller = login->GetController();
+  ASSERT_TRUE(controller.GetPendingEntry());
+  ASSERT_EQ("/login/browser", controller.GetPendingEntry()->GetURL().path());
+  const int entry = controller.GetPendingEntry()->GetUniqueID();
+  tabs->ActivateTabAt(tabs->GetIndexOfWebContents(account));
+  RequestLogin(account);
+  EXPECT_EQ(login, tabs->GetActiveWebContents());
+  EXPECT_FALSE(account->GetController().GetPendingEntry());
+  ASSERT_TRUE(controller.GetPendingEntry());
+  EXPECT_EQ(entry, controller.GetPendingEntry()->GetUniqueID());
+  content::NavigationSimulator::CreateFromPending(controller)->Commit();
+  EXPECT_FALSE(controller.CanGoBack());
+  EXPECT_EQ(original_entry, source->GetController().GetLastCommittedEntry());
+  EXPECT_EQ(original, source->GetLastCommittedURL());
+  const GURL form = login->GetLastCommittedURL();
+  ASSERT_TRUE(link::IsBrowserLoginCredential(login, form));
+#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+  NavigateAndCommit(account, GURL(link::kProxyPage));
+  tabs->ActivateTabAt(tabs->GetIndexOfWebContents(account));
+  RequestLogin(account);
+  EXPECT_EQ(login, tabs->GetActiveWebContents());
+  EXPECT_FALSE(account->GetController().GetPendingEntry());
+#endif
+  link::OpenBrowserLoginTab(browser());
+  EXPECT_EQ(3, tabs->count());
+  EXPECT_FALSE(controller.GetPendingEntry());
+
+  // 离开原生流程后，即使手动访问同一地址也不能接管该标签。
+  NavigateAndCommit(login, original);
+  NavigateAndCommit(login, form);
+  EXPECT_FALSE(link::IsBrowserLoginCredential(login, form));
+  tabs->ActivateTabAt(tabs->GetIndexOfWebContents(account));
+  link::OpenBrowserLoginTab(browser());
+  ASSERT_EQ(4, tabs->count());
+  auto* fresh = tabs->GetActiveWebContents();
+  EXPECT_NE(login, fresh);
+  EXPECT_FALSE(account->GetController().GetPendingEntry());
+  ASSERT_TRUE(fresh->GetController().GetPendingEntry());
+  EXPECT_EQ(form, fresh->GetController().GetPendingEntry()->GetURL());
+}
+
+// 中止初次加载后释放原生标记。再次登录不能接管已取消的标签或当前网页。
+TEST_F(AegisUIHandlerTest, CancelledLoginDoesNotCaptureTheNextMenuAction) {
+  content::ScopedWebUIConfigRegistration settings{GURL(link::kSettingsPage)};
+  AddTab(browser(), GURL(link::kSettingsPage));
+  auto* tabs = browser()->GetTabStripModel();
+  auto* account = tabs->GetActiveWebContents();
+  RequestLogin(account);
+  ASSERT_EQ(2, tabs->count());
+  auto* cancelled = tabs->GetActiveWebContents();
+  content::NavigationSimulator::CreateFromPending(cancelled->GetController())
+      ->Fail(net::ERR_ABORTED);
+  EXPECT_EQ(link::BrowserLoginState::kInactive,
+            link::GetBrowserLoginState(cancelled));
+  AddTab(browser(), GURL("https://example.test/"));
+  auto* active = tabs->GetActiveWebContents();
+  link::OpenBrowserLoginTab(browser());
+  ASSERT_EQ(4, tabs->count());
+  auto* login = tabs->GetActiveWebContents();
+  EXPECT_NE(cancelled, login);
+  EXPECT_FALSE(active->GetController().GetPendingEntry());
+  ASSERT_TRUE(login->GetController().GetPendingEntry());
+  EXPECT_EQ("/login/browser",
+            login->GetController().GetPendingEntry()->GetURL().path());
+}
+
+// 登录入口被错误的站点自动跳转时，只能在原页重试，不能作为登录成功回执。
+TEST_F(AegisUIHandlerTest, LoginHomeRedirectKeepsOneUnprivilegedRetryTab) {
+  content::ScopedWebUIConfigRegistration account{GURL(link::kPage)};
+  AddTab(browser(), GURL("https://example.test/"));
+  auto* tabs = browser()->GetTabStripModel();
+  link::OpenBrowserLoginTab(browser());
+  auto* login = tabs->GetActiveWebContents();
+  auto& controller = login->GetController();
+  content::NavigationSimulator::CreateFromPending(controller)->Commit();
+  const GURL form = login->GetLastCommittedURL();
+  auto redirect = content::NavigationSimulator::CreateRendererInitiated(
+      form.Resolve("/"), login->GetPrimaryMainFrame());
+  redirect->SetHasUserGesture(false);
+  redirect->CommitSameDocument();
+  ASSERT_TRUE(controller.GetPendingEntry());
+  EXPECT_EQ(GURL(link::kLoginUnavailablePage),
+            controller.GetPendingEntry()->GetURL());
+  content::NavigationSimulator::CreateFromPending(controller)->Commit();
+  EXPECT_FALSE(link::TakeCompletedBrowserLogin(login));
+  EXPECT_FALSE(link::IsBrowserLoginCredential(login, form));
+  AddTab(browser(), GURL("https://other.test/"));
+  link::OpenBrowserLoginTab(browser());
+  EXPECT_EQ(3, tabs->count());
+  EXPECT_EQ(login, tabs->GetActiveWebContents());
+  ASSERT_TRUE(controller.GetPendingEntry());
+  EXPECT_EQ(form, controller.GetPendingEntry()->GetURL());
 }
 
 // 工作区恢复需要可编辑的标签栏；保留原测试窗口的明确覆盖。
@@ -247,10 +392,16 @@ bool SetAccountBindingPermissions(const base::FilePath& file) {
   auto token = base::win::AccessToken::FromCurrentProcess();
   if (!token) return false;
   auto descriptor = base::win::SecurityDescriptor::CreateWithEmptyDacl();
+  // 仅调整测试资料和绑定文件，满足与实际账户相同的所有者要求。
+  descriptor.set_owner(token->User());
+  if (!descriptor.WriteToFile(file.DirName(), OWNER_SECURITY_INFORMATION)) {
+    return false;
+  }
   descriptor.set_dacl_protected(true);
   return descriptor.SetDaclEntry(*token, base::win::SecurityAccessMode::kGrant,
                                  FILE_ALL_ACCESS, 0) &&
-         descriptor.WriteToFile(file, DACL_SECURITY_INFORMATION);
+         descriptor.WriteToFile(file, OWNER_SECURITY_INFORMATION |
+                                          DACL_SECURITY_INFORMATION);
 #else
   return base::SetPosixFilePermissions(file, 0600);
 #endif
@@ -511,7 +662,7 @@ TEST_F(AegisUIHandlerTest, WindowRevisionIgnoresFocusButTracksContentChanges) {
 
 TEST_P(AegisWorkspaceHandlerTest, WorkspaceRoundTripUsesSharedTabInterface) {
   using namespace aegis::agent;
-  AddTab(browser(), GURL("https://workspace.example/first"));
+  AddTab(browser(), GURL("https://workspace.example/first?q=books#results"));
   AddTab(browser(), GURL("https://workspace.example/second"));
   TabListInterface* list = TabListInterface::From(browser());
   ASSERT_TRUE(list);
@@ -563,6 +714,17 @@ TEST_P(AegisWorkspaceHandlerTest, WorkspaceRoundTripUsesSharedTabInterface) {
   EXPECT_EQ(
       *entry->FindList("tabs")->front().GetDict().FindString("group_title"),
       "研究集合");
+  const auto& local_tabs = *entry->FindList("tabs");
+  EXPECT_TRUE(std::ranges::any_of(local_tabs, [](const auto& tab) {
+    const auto* url = tab.GetDict().FindString("url");
+    return url && *url == "https://workspace.example/first?q=books#results";
+  }));
+  for (const auto& tab : *listed.value.FindList("tabs")) {
+    const auto* url = tab.GetDict().FindString("url");
+    ASSERT_TRUE(url);
+    EXPECT_FALSE(GURL(*url).has_query());
+    EXPECT_FALSE(GURL(*url).has_ref());
+  }
   const auto stale =
       execute("workspace.restore", base::DictValue()
                                        .Set("workspace_id", id)

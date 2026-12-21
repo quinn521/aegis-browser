@@ -13,8 +13,11 @@
 #include "base/json/json_writer.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "base/time/time.h"
 #include "base/uuid.h"
+#include "base/win/access_token.h"
 #include "base/win/scoped_handle.h"
+#include "base/win/security_descriptor.h"
 #include "chrome/browser/aegis/access/access_private_files_win.h"
 #include "net/test/embedded_test_server/http_response.h"
 #include "net/test/embedded_test_server/embedded_test_server.h"
@@ -46,6 +49,12 @@ class AccessAccountWindowsTest : public testing::Test {
         .Set("token", "fixture_token"));
     ASSERT_TRUE(bytes);
     ASSERT_TRUE(base::WriteFile(File(), *bytes));
+    // 提权运行时新文件可能归管理员组。测试绑定也必须由当前用户持有。
+    auto token = base::win::AccessToken::FromCurrentProcess();
+    ASSERT_TRUE(token);
+    base::win::SecurityDescriptor owner;
+    owner.set_owner(token->User());
+    ASSERT_TRUE(owner.WriteToFile(File(), OWNER_SECURITY_INFORMATION));
   }
 
   std::unique_ptr<net::test_server::HttpResponse> Reply(
@@ -67,6 +76,7 @@ class AccessAccountWindowsTest : public testing::Test {
         "periodEnd":2000000000000,"expiresAt":2000000000000,
         "uploadedBytes":"1","downloadedBytes":"2","usedBytes":"3",
         "quotaBytes":"10","remainingBytes":"7","measuredAt":2000,
+        "heldBytes":"7","availableBytes":"0",
         "receivedAt":2000,"snapshotAgeMs":0,"freshness":"current"
       })");
     }
@@ -92,6 +102,9 @@ TEST_F(AccessAccountWindowsTest, ValidatesAccountAndRetiresRemovedBinding) {
   const auto* remaining = active.FindDict("entitlement")->FindString("remainingBytes");
   ASSERT_TRUE(remaining);
   EXPECT_EQ(*remaining, "7");
+  const auto* available = active.FindDict("entitlement")->FindString("availableBytes");
+  ASSERT_TRUE(available);
+  EXPECT_EQ(*available, "0");
   // Signing out must release the filename even while the UI holds a snapshot.
   ASSERT_TRUE(base::DeleteFile(File()));
   EXPECT_FALSE(base::PathExists(File()));
@@ -103,6 +116,19 @@ TEST_F(AccessAccountWindowsTest, ValidatesAccountAndRetiresRemovedBinding) {
   auto replaced = snapshot.Run();
   ASSERT_TRUE(replaced.FindString("state"));
   EXPECT_EQ(*replaced.FindString("state"), "superseded");
+}
+
+TEST_F(AccessAccountWindowsTest, TimestampOnlyChangeKeepsBinding) {
+  ASSERT_NO_FATAL_FAILURE(WriteBinding());
+  base::test::TestFuture<AccountSnapshot> result;
+  QueryWindowsAccessAccount(profile_, result.GetCallback());
+  auto snapshot = result.Take();
+  const auto earlier = base::Time::Now() - base::Hours(1);
+  ASSERT_TRUE(base::TouchFile(File(), earlier, earlier));
+  auto active = snapshot.Run();
+  ASSERT_TRUE(active.FindString("state"));
+  EXPECT_EQ(*active.FindString("state"), "available");
+  EXPECT_TRUE(active.FindDict("entitlement"));
 }
 
 TEST_F(AccessAccountWindowsTest, RebindsBeforeOldSnapshotIsPolled) {

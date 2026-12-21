@@ -248,6 +248,9 @@ class DeliveryPlanTests(unittest.TestCase):
                 self.plan(dict(operation=label, source=self.token(state='101'), groups='group'))
 
     def test_tag_derives_identity_and_only_packages_private_draft(self):
+        # 四段候选标签走 TestFlight 标签交付；未开启渠道时拒绝，不退回草稿。
+        with self.assertRaisesRegex(ValueError, 'not enabled'):
+            planner.normalize('push', 'refs/tags/candidate/ios/v1.1.0.48-beta', {}, tag_env={})
         for profile in ['alpha', 'beta', 'release']:
             plan = self.plan({}, event='push', ref='refs/tags/candidate/ios/1.0.0-'+profile+'.33')
             self.assertEqual([plan[k] for k in ['operation', 'profile', 'version', 'build', 'destination']],

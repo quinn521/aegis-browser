@@ -1717,6 +1717,11 @@ final class AccessHostStoreCoordinator: ObservableObject, BrowserHostStoreCoordi
         return false
     }
 
+    func isPreparingPageRecovery(for tab: BrowserTab) -> Bool {
+        // 已发出的票据会保留以避免重复重试。此后由标签的实际加载状态控制错误显示。
+        phases[tab.instanceID.uuidString] == .preparing
+    }
+
     func showsManualConnectionPrompt(for tab: BrowserTab) -> Bool {
         guard offersWebsiteAcceleration(for: tab) else { return true }
         guard geoSiteCache == nil || websiteSelection != nil else { return false }

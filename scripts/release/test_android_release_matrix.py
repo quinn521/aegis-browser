@@ -467,6 +467,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
             directory.mkdir(mode=0o755)
         inputs = ('CHROMIUM_VERSION', 'args/aegis-android.gn', 'scripts/android-build-profile.sh',
                   'scripts/build-android.sh', 'scripts/common.sh', 'scripts/release-contract.py',
+                  'scripts/macos_sparkle.py', 'scripts/android_version.py',
                   'scripts/verify-build-source.py', 'scripts/ci/android_apk.py',
                   'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
                   'scripts/ci/candidate.py')
@@ -543,7 +544,7 @@ class PrivateSnapshotDelivery(unittest.TestCase):
                         'PY\n'
                         '  exit 0\n'
                         'fi\n'
-                        '[[ "$#" == 3 && "$1" == gen && "$3" == --args=* ]]\n'
+                        '[[ "$#" == 4 && "$1" == gen && "$3" == --args=* && "$4" == --fail-on-unused-args ]]\n'
                         'printf "%s\n" "${3#--args=}" > "$2/args.gn"\n'
                         'printf "# fixture graph\n" > "$2/build.ninja"\n'
                         'printf "gn\n" >> "$TEST_EVENTS"'),
@@ -1538,13 +1539,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
             root = Path(temp)
             metadata = root / 'apps/browser/args/android-delivery-version.json'
             metadata.parent.mkdir(parents=True)
-            metadata.write_text(json.dumps({'versionName': '0.8.0', 'versionCode': '1'}))
+            metadata.write_text(json.dumps({'productVersion': '12.0.0.453'}))
             with mock.patch.object(delivery, 'git_output', side_effect=['', SHA, TREE]):
                 self.assertEqual(delivery.source_identity(root),
-                                 {'sha': SHA, 'tree': TREE, 'version': '0.8.0', 'build': '1'})
-            metadata.write_text(json.dumps({'versionName': '0.8.0.1', 'versionCode': '1'}))
+                                 {'sha': SHA, 'tree': TREE, 'version': '12.0.0.453', 'build': '2008000453'})
+            metadata.write_text(json.dumps({'productVersion': '12.0.1.10000'}))
             with mock.patch.object(delivery, 'git_output', side_effect=['', SHA, TREE]):
-                with self.assertRaisesRegex(ValueError, 'three components'):
+                with self.assertRaisesRegex(ValueError, 'allocation'):
                     delivery.source_identity(root)
 
     def test_original_producer_retirement_before_access_core_driver(self):
@@ -1555,7 +1556,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             scripts.mkdir(parents=True)
             metadata = scripts.parent / 'args/android-delivery-version.json'
             metadata.parent.mkdir()
-            metadata.write_text(json.dumps({'versionName': '0.8.0', 'versionCode': '1'}))
+            metadata.write_text(json.dumps({'productVersion': '12.0.0.455'}))
             for name in ('build-android.sh', 'android-build-profile.sh', 'common.sh'):
                 (scripts / name).write_text('# original\n')
 
@@ -1628,7 +1629,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                          'scripts/verify-build-source.py', 'scripts/ci/android_apk.py',
                          'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
                          'scripts/ci/candidate.py', 'scripts/release-contract.py',
-                         'args/aegis-android.gn', 'CHROMIUM_VERSION'):
+                         'scripts/macos_sparkle.py', 'scripts/android_version.py',
+                         'args/aegis-android.gn', 'args/android-delivery-version.json', 'CHROMIUM_VERSION'):
                 shutil.copyfile(repo_browser / path, browser / path)
             def git(*args):
                 return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
@@ -1667,7 +1669,9 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 'gn': '#!/bin/bash\n'
                       'case "$1" in\n'
                       '  format) test "$2" = --stdin && cat ;;\n'
-                      '  gen) printf "%s\n" "${3#--args=}" > "$TEST_GN_ARGS" && cp "$TEST_GN_ARGS" "$2/args.gn" ;;\n'
+                      '  gen)\n'
+                      '    printf "%s\n" "${3#--args=}" > "$TEST_GN_ARGS" && cp "$TEST_GN_ARGS" "$2/args.gn"\n'
+                      '    shift 3 && printf "%s\n" "$@" >> "$TEST_GN_ARGS" ;;\n'
                       '  args)\n'
                       '    cpu=arm64\n'
                       '    if [[ "$TEST_HOST_ARCH" == x86_64 ]] || grep -Fxq \'host_cpu = "x64"\' "$TEST_GN_ARGS"; then\n'
@@ -1693,6 +1697,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
                 path.chmod(0o755)
+            policy = receipt.android_version
+            current = policy.coordinates(policy.read_product(delivery.ROOT / 'apps/browser'))
             for run_id, arch, experimental, allowed, expected, profile, channel, product in (
                     ('41', 'aarch64', 'true', '', True, 'alpha', 'canary', 'alpha'),
                     ('42', 'arm64', 'true', '', True, 'beta', 'beta', 'beta'),
@@ -1708,6 +1714,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
                         {'name': 'target_os', 'default': {'value': '"android"'}},
                         {'name': 'target_cpu', 'default': {'value': '"arm64"'}},
                     ])
+                    version, code = ('0.8.0', 1) if run_id == '44' else current
                     captured = root / f'gn-{run_id}.txt'
                     env = {**os.environ, 'CHROMIUM_ROOT': str(chromium), 'DEPOT_TOOLS_DIR': str(depot),
                            'PATH': str(depot) + os.pathsep + os.environ['PATH'], 'TEST_HOST_ARCH': arch,
@@ -1715,19 +1722,20 @@ class DeliveryCommandMatrix(unittest.TestCase):
                            'AEGIS_ANDROID_EXPERIMENTAL_ARM64': experimental,
                            'AEGIS_ANDROID_ALLOW_ARM64_HOST': allowed, 'AEGIS_ANDROID_MIN_FREE_GB': '0',
                            'TEST_PYTHON': sys.executable,
-                           'AEGIS_ANDROID_VERSION_NAME': '0.8.0', 'AEGIS_ANDROID_VERSION_CODE': '1',
+                           'AEGIS_ANDROID_VERSION_NAME': version, 'AEGIS_ANDROID_VERSION_CODE': str(code),
                            'GITHUB_RUN_ID': run_id, 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': source_sha,
                            'OUT_DIR': str(chromium / 'src/out' / f'AegisAndroidDelivery-{run_id}-1')}
                     subprocess.run(['bash', str(browser / 'scripts/build-android.sh'),
                                     '--app-bundle', profile], env=env, check=True, capture_output=True, text=True)
                     self.assertEqual((Path(env['OUT_DIR']) / 'core-built').exists(), profile != 'release')
                     args = captured.read_text()
+                    self.assertIn('--fail-on-unused-args', args.splitlines())
                     self.assertIn(f'android_channel = "{channel}"', args)
                     self.assertIn(f'aegis_android_access_product_channel = "{product}"', args)
                     self.assertNotIn('aegis_android_access_product_channel = "debug"', args)
                     self.assertEqual('host_cpu = "x64"' in args, expected)
-                    self.assertIn('android_override_version_name = "0.8.0"', args)
-                    self.assertIn('android_override_version_code = "1"', args)
+                    self.assertIn(f'android_override_version_name = "{version}"', args)
+                    self.assertIn(f'android_override_version_code = "{code}"', args)
                     self.assertNotIn('hidden-local-edit', args)
                     self.assertNotIn('android_static_analysis = false', args)
 

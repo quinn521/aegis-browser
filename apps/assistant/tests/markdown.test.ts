@@ -10,6 +10,41 @@ function view() {
   return { dom, target, links, render(source: string) { renderMarkdown(target, source, { openLink: url => links.push(url) }); } };
 }
 
+test('bare URL boundaries leave Chinese punctuation and following sentences outside the link',t=>{
+ const h=view();t.after(()=>h.dom.window.close());
+ const sources=[
+  ['https://xkcd.com/1054/（标题来自归档）','https://xkcd.com/1054/'],
+  ['https://example.org/a_(b)（附注还没写完','https://example.org/a_(b)'],
+  ['https://example.org/中文【出处】','https://example.org/%E4%B8%AD%E6%96%87'],
+  ['www.example.org/search?q=1&v=2（索引）','http://www.example.org/search?q=1&v=2'],
+  ['已在后台打开百度首页（https://www.baidu.com/）。如果需要把页面切到前台，请告诉我。','https://www.baidu.com/'],
+  ['页面仍停留在原来的 https://www.baidu.com/，未发生导航。','https://www.baidu.com/'],
+  ['看 https://example.org/a)。后面是说明。','https://example.org/a'],
+  ['看 www.example.org/a；下一句。','http://www.example.org/a'],
+  ['看 https://docs。example.org/guide。下一句。','https://docs.example.org/guide'],
+  ['看 https://docs。例子.example.org。下一句。','https://docs.xn--fsqu00a.example.org/'],
+  ['看 https://docs。例子。example.org。下一句。','https://docs.xn--fsqu00a.example.org/'],
+  ['看 https://example.org。后面是说明。','https://example.org/'],
+ ];
+ for(const [source,expected] of sources){
+  for(const streaming of [true,false]){
+   renderMarkdown(h.target,source!,{openLink:url=>h.links.push(url)},streaming);
+   const a=h.target.querySelector('a')!;assert.equal(a?.href,expected);assert.equal(h.target.textContent,source);
+   a.dispatchEvent(new h.dom.window.MouseEvent('click',{bubbles:true,cancelable:true}));assert.equal(h.links.at(-1),expected);
+  }
+ }
+});
+
+test('explicit URLs and unambiguous Unicode paths retain their destinations',t=>{
+ const h=view();t.after(()=>h.dom.window.close());
+ h.render('[明确地址](https://example.org/中文，路径) <https://example.org/中文，路径> https://example.org/中文路径?词=你好&v=1 https://example.org/a_(b)。说明 https://example.org/%E3%80%82');
+ assert.deepEqual([...h.target.querySelectorAll('a')].map(a=>a.href),[
+  'https://example.org/%E4%B8%AD%E6%96%87%EF%BC%8C%E8%B7%AF%E5%BE%84',
+  'https://example.org/%E4%B8%AD%E6%96%87%EF%BC%8C%E8%B7%AF%E5%BE%84',
+  'https://example.org/%E4%B8%AD%E6%96%87%E8%B7%AF%E5%BE%84?%E8%AF%8D=%E4%BD%A0%E5%A5%BD&v=1',
+  'https://example.org/a_(b)','https://example.org/%E3%80%82']);
+});
+
 test('open nested emphasis and numbered markers wait for content without replacing completed list text', t => {
   const h = view(); t.after(() => h.dom.window.close());
   const prefix = '1. 第一项\n    - 第二层\n        - 第三层\n\n            已完成的段落。\n\n';
@@ -210,4 +245,17 @@ test('an open list marker cannot flash a thematic break, while final breaks and 
     renderMarkdown(h.target,source,{openLink:()=>{}},true);assert.equal(h.target.querySelector('hr'),null);
     renderMarkdown(h.target,source,{openLink:()=>{}},false);assert.ok(h.target.querySelector('hr'));
   }
+});
+
+test('conversation links distinguish plain activation from explicit new tabs', t => {
+  const h = view(); t.after(() => h.dom.window.close());
+  const requested: boolean[] = [];
+  renderMarkdown(h.target, 'https://melvor2wiki.github.io/skill-cooking/', {
+    openLink: (_, newTab) => requested.push(!!newTab),
+  });
+  const link = h.target.querySelector('a')!;
+  for (const init of [{button: 0}, {button: 0, ctrlKey: true}, {button: 0, metaKey: true}, {button: 1}]) {
+    link.dispatchEvent(new h.dom.window.MouseEvent(init.button ? 'auxclick' : 'click', init));
+  }
+  assert.deepEqual(requested, [false, true, true, true]);
 });

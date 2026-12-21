@@ -1,5 +1,6 @@
 """将当前功能清单绑定到产品提交和真实验收；不生成任何通过结果。"""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -8,6 +9,14 @@ import tempfile
 import subprocess  # nosec B404 - 只读 Git 参数数组，不启用 shell。
 
 PLATFORMS = {'mac-arm64', 'win-x64', 'android-arm64'}
+spec = importlib.util.spec_from_file_location('macos_sparkle', Path(__file__).with_name('macos_sparkle.py'))
+sparkle = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sparkle)
+
+android_version_spec = importlib.util.spec_from_file_location(
+    'android_version', Path(__file__).with_name('android_version.py'))
+android_version_policy = importlib.util.module_from_spec(android_version_spec)
+android_version_spec.loader.exec_module(android_version_policy)
 
 
 def digest(path):
@@ -138,20 +147,25 @@ def android_version_header(browser, patches=None):
         return path.read_text(encoding='utf-8')
 
 
-def read_version(text):
-    match = re.search(r'kProductVersion\[\] = "(\d+)\.(\d+)\.(\d+)\.(\d+)"', text)
-    if not match:
-        raise ValueError('产品版本缺失')
-    major, minor, _, number = map(int, match.groups())
-    label = f'Ver {major}.{minor} ({number:03d})'
-    if number >= 10000 or label not in text:
+def read_version(text, *, android=False):
+    version, serial = sparkle.read_product(text)
+    parts = sparkle.product_parts(version)
+    number = parts[-1]
+    labels = re.findall(r'^inline constexpr char kProductVersionLabel\[\] = "([^"]+)";$', text, re.M)
+    label = sparkle.product_label(version, legacy=android)
+    if not android and serial is None and labels != [label]:
+        label = sparkle.product_label(version, legacy=True)
+    maximum_build = sparkle.MAX_INSTALL_SERIAL if not android and sparkle.reset_train(parts) else 9999
+    if (labels != [label] or number > maximum_build or
+            (android and (serial is not None or max(parts) > 0x7fffffff)) or
+            (not android and max(parts[:3]) > 65535)):
         raise ValueError('产品版本元数据不一致')
-    return '.'.join(match.groups()), number, label
+    return version, number, label
 
 
-def android_install_version(browser, header, *, android_args=None):
-    version, number, label = read_version(header)
-    args = ((Path(browser) / 'args/aegis-android.gn').read_text(encoding='utf-8')
+def android_install_version(browser, header, *, android_args=None, android_metadata=None):
+    browser = Path(browser)
+    args = ((browser / 'args/aegis-android.gn').read_text(encoding='utf-8')
             if android_args is None else android_args)
     # Android 已有连续的 200xxxxxxx 编号，独立于产品主版本。
     codes = re.findall(r'^android_override_version_code = "([0-9]+)"$', args, re.M)
@@ -159,32 +173,65 @@ def android_install_version(browser, header, *, android_args=None):
     code = int(codes[0]) if len(codes) == 1 else 0
     if not 1 <= code <= 2100000000:
         raise ValueError('Android版本号超出发行范围，需保持升级连续性的版本迁移')
+    if android_metadata is None:
+        path = browser / 'args/android-delivery-version.json'
+        android_metadata = path.read_bytes() if path.exists() else b'{}'
+    metadata = json.loads(android_metadata)
+    if 'productVersion' in metadata:
+        version = android_version_policy.product_from_metadata(metadata)
+        _, expected_code = android_version_policy.coordinates(version)
+        build = int(version.rsplit('.', 1)[-1])
+        label = sparkle.product_label(version, legacy=version.split(".")[2] == "0")
+        if (names != [version] or codes != [str(expected_code)] or
+                f'kProductVersion[] = "{version}";' not in header or
+                f'kProductVersionLabel[] = "{label}";' not in header):
+            raise ValueError('Android 补丁或 GN 字段与产品版本来源不一致')
+        return version, build, version, code
+    version, number, label = read_version(header, android=True)
     if code % 10000 != number or names != [label] or str(code) != codes[0]:
         raise ValueError('产品版本与对应平台的打包元数据不一致')
     return version, number, label, code
 
 
+def desktop_version(browser, header):
+    version, number, _ = read_version(header)
+    package = (Path(browser) / 'scripts/package.sh').read_text(encoding='utf-8')
+    if '${AEGIS_PACKAGE_VERSION:-' + version + '}' not in package:
+        raise ValueError('产品版本与对应平台的打包元数据不一致')
+    return version, number
+
+
+def require_forward(version, number, previous, *, macos=False):
+    if isinstance(previous, str):
+        if macos:
+            forward = sparkle.product_goes_forward(version, previous)
+        else:
+            forward = sparkle.product_parts(version) > sparkle.product_parts(previous)
+    else:
+        forward = number > previous
+    if not forward:
+        raise ValueError('本次真实编译前必须递增并提交完整产品版本')
+
+
 def validate_version(src, browser, previous=0, enforce_history=False, platform='desktop', *,
-                     android_args=None, android_patches=None):
-    """按目标平台验证源码、安装元数据及连续构建号。"""
+                     android_args=None, android_patches=None, android_metadata=None):
+    """按目标平台验证源码、安装元数据及产品版本。"""
     browser = Path(browser)
     desktop = (browser / 'overlay' / VERSION_HEADER).read_text(encoding='utf-8')
     android = android_version_header(browser, android_patches)
     expected = android if platform == 'android' else desktop
     if (Path(src) / VERSION_HEADER).read_text(encoding='utf-8') != expected:
         raise ValueError('源码与对应平台的版本头不一致')
-    desktop_version, desktop_number, _ = read_version(desktop)
+    desktop_product = desktop_version(browser, desktop)
     android_version, android_number, android_label, code = android_install_version(
-        browser, android, android_args=android_args)
-    package = (browser / 'scripts/package.sh').read_text(encoding='utf-8')
-    if '${AEGIS_PACKAGE_VERSION:-' + desktop_version + '}' not in package:
-        raise ValueError('产品版本与对应平台的打包元数据不一致')
+        browser, android, android_args=android_args, android_metadata=android_metadata)
     if enforce_history:
         validate_android_history(browser, code, android_label)
-    version, number = ((android_version, android_number) if platform == 'android'
-                       else (desktop_version, desktop_number))
-    if number <= previous:
-        raise ValueError('本次真实编译前必须递增并提交完整产品版本')
+    version, number = (android_version, android_number) if platform == 'android' else desktop_product
+    if platform == 'android' and android_version_policy.product_from_coordinates(android_label, code) is not None:
+        # 沿用历史安装码基准，保证跨版本比较时构建序号递增。
+        number = code - 2_007_000_000
+    require_forward(version, number, previous, macos=platform == 'mac')
     return version, number
 
 

@@ -2036,6 +2036,14 @@ def read_committed_android_pin(browser, product_commit):
     return pin
 
 
+def committed_android_metadata(browser, product_commit):
+    # 历史提交可能没有独立版本文件。不要借用当前工作区的版本。
+    path = 'args/android-delivery-version.json'
+    if not git(browser, 'ls-tree', '--name-only', product_commit, '--', path):
+        return b'{}'
+    return git(browser, 'show', f'{product_commit}:./{path}', binary=True)
+
+
 @contextmanager
 def committed_android_inputs(browser, product_commit):
     pin = read_committed_android_pin(browser, product_commit)
@@ -2125,31 +2133,45 @@ def build_targets(name, features):
     targets = (['chrome_public_apk', 'aegis_agent_core_unittests'] if name == 'android' else
                ['chrome', 'aegis_agent_core_unittests', 'aegis_github_update_unittests'])
     if name == 'windows':
-        targets.extend(['mini_installer', 'aegis_torrent_unittests'])
+        targets.append('mini_installer')
+    if name in ('mac', 'windows'):
+        targets.append('aegis_torrent_unittests')
     for feature in features:
         if RELEASE_PLATFORM[name] in feature['platforms']:
             targets.extend(feature.get('nativeTargets', []))
     return list(dict.fromkeys(targets))
 
 
-def gesture_cases(summary, filters):
+def checked_cases(summary, filters, suite):
     """按测试程序列出的用例核对实际执行，任何遗漏、跳过或重试都保留为失败。"""
     def selected(name):
         return any(fnmatch.fnmatchcase(name, pattern) for pattern in filters)
     expected = {name for name in summary['all_tests'] if selected(name)}
     iterations = summary['per_iteration_data']
     if not expected or len(iterations) != 1 or {n for n in iterations[0] if selected(n)} != expected:
-        raise ValueError('手势测试清单为空或实际执行不完整')
+        raise ValueError(suite + '测试清单为空或实际执行不完整')
     for name in expected:
         attempts = iterations[0][name]
         if len(attempts) != 1 or attempts[0].get('status') != 'SUCCESS':
-            raise ValueError('手势用例失败、跳过或发生重试：' + name)
+            raise ValueError(suite + '用例失败、跳过或发生重试：' + name)
     return expected
 
 
-def run_gesture_tests(feature, name, src, out, evidence, minimum):
+def gesture_cases(summary, filters):
+    return checked_cases(summary, filters, '手势')
+
+
+def torrent_cases(summary):
+    cases = checked_cases(summary, ['*'], 'BT')
+    if ('AegisTorrentTransferTest.DownloadsIdenticalPayloadFromTwoLocalSeeds' not in cases or
+            not any(case.startswith('AegisTorrentSafetyTest.') for case in cases)):
+        raise ValueError('BT 缺少安全测试或本机双节点传输测试')
+    return sorted(cases)
+
+
+def run_filtered_tests(feature, name, src, out, evidence, minimum, *, prefix, suite):
     filters = feature['testFilters']
-    directory = Path(tempfile.mkdtemp(prefix='gestures-', dir=evidence))
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=evidence))
     cases = set()
     summaries = {}
     for target in feature['nativeTargets']:
@@ -2158,17 +2180,23 @@ def run_gesture_tests(feature, name, src, out, evidence, minimum):
         run([binary, '--gtest_filter=' + ':'.join(filters), '--no-proxy-server',
              '--test-launcher-jobs=1', '--test-launcher-retry-limit=0',
              '--test-launcher-summary-output=' + str(path)], src, directory / (target + '.log'), out, minimum)
-        cases.update(gesture_cases(json.loads(path.read_text(encoding='utf-8')), filters))
+        cases.update(checked_cases(json.loads(path.read_text(encoding='utf-8')), filters, suite))
         summaries[target] = {'file': path.relative_to(evidence).as_posix(), 'sha256': sha256(path)}
     if any(not any(fnmatch.fnmatchcase(n, pattern) for n in cases) for pattern in filters):
-        raise ValueError('手势功能清单中的测试过滤器未命中')
+        raise ValueError(suite + '功能清单中的测试过滤器未命中')
+    return {'executed': len(cases), 'cases': sorted(cases), 'summaries': summaries}
+
+
+def run_gesture_tests(feature, name, src, out, evidence, minimum):
+    report = run_filtered_tests(feature, name, src, out, evidence, minimum, prefix='gestures-', suite='手势')
+    cases = set(report['cases'])
     pdf = {n for n in cases if fnmatch.fnmatchcase(n, '*AegisGesturePdfTest.*')}
     for prefix in {n.rpartition('/')[0] for n in pdf}:
         if not {prefix + '/0', prefix + '/1'} <= pdf:
             raise ValueError('PDF 手势缺少 GuestView 或 OOPIF 模式')
     if not pdf:
         raise ValueError('缺少 PDF 手势用例')
-    return {'executed': len(cases), 'cases': sorted(cases), 'summaries': summaries}
+    return report
 
 
 def verify_candidate_upload_tree(workspace, evidence):
@@ -2449,21 +2477,41 @@ def archive_android_candidate_outputs(out, tracking):
     return archive
 
 
-def mac_product_version(src, browser, previous):
-    header = Path("chrome/browser/ui/webui/help/aegis_github_update.h")
-    current = (src / header).read_bytes()
-    if current != (browser / "overlay" / header).read_bytes():
+def mac_product_version(src, browser, previous=0):
+    header = contract.sparkle.PRODUCT_HEADER
+    current = (src / header).read_text(encoding='utf-8')
+    if current != (browser / "overlay" / header).read_text(encoding='utf-8'):
         raise ValueError("源码与产品 Mac 版本头不一致")
-    match = re.search(rb'kProductVersion\[\] = "([0-9]+\.[0-9]+\.[0-9]+\.([0-9]+))";', current)
-    if not match:
-        raise ValueError("Mac 产品版本无效")
-    version, number = match[1].decode(), int(match[2])
-    values = version.split(".")
-    label = f'kProductVersionLabel[] = "Ver {values[0]}.{values[1]} ({number:03d})";'
-    if (label.encode() not in current or number <= previous or
-            "${AEGIS_PACKAGE_VERSION:-" + version + "}" not in (browser / "scripts/package.sh").read_text(encoding='utf-8')):
-        raise ValueError("Mac 打包版本或递增号无效")
+    version, number = contract.desktop_version(browser, current)
+    contract.require_forward(version, number, previous, macos=True)
     return version, number
+
+
+def build_version_floor(name, cached):
+    number = cached.get('number', 0)
+    if name == 'android':
+        return number
+    # 旧 Windows 计数器没有系列时，仍按原来的构建号下限核对。
+    return cached.get('version', number if name == 'windows' else 0)
+
+
+def check_mac_install_history(identity, cached, info):
+    sparkle = contract.sparkle
+    product, recorded = identity
+    previous = cached.get('version')
+    floor = (sparkle.install_serial(previous, cached.get('macInstallSerial')) if previous
+             else cached.get('number', 0))
+    built = info.get('AegisProductVersion')
+    if built is not None:
+        contract.require_forward(product, sparkle.product_parts(product)[-1], built, macos=True)
+        built_bundle = sparkle.app_bundle_version(info)
+        if info.get('CFBundleShortVersionString') == sparkle.short_version(built) and info.get('CFBundleVersion') != built_bundle:
+            raise ValueError('现有 App 的 Mac 安装序号与 plist 不一致')
+        floor = max(floor, sparkle.bundle_serial(built_bundle))
+    serial = sparkle.install_serial(product, recorded)
+    if serial <= floor:
+        raise ValueError('本次 Mac 安装序号必须高于缓存和现有 App')
+    return serial
 
 
 def read_build_config(mac_upstream=False, *, android=False):
@@ -2721,7 +2769,8 @@ def build(name, evidence, *, mac_upstream=False):
                 out.mkdir(parents=True, exist_ok=True)
                 tracking.mkdir(parents=True, exist_ok=True)
                 counter = tracking / 'build-number.json'
-                previous = json.loads(counter.read_text(encoding='utf-8'))['number'] if counter.exists() else 0
+                cached = json.loads(counter.read_text(encoding='utf-8')) if counter.exists() else {}
+                previous = build_version_floor(name, cached)
                 if private_inputs:
                     guards = runpy.run_path(str(BROWSER / 'scripts/ci/android_cipd.py'))
                     durable_counter = guards['android_counter_path'](site)
@@ -2731,10 +2780,6 @@ def build(name, evidence, *, mac_upstream=False):
                     if legacy.exists():
                         previous = max(previous, json.loads(legacy.read_bytes())['number'])
                 app_info = out / 'Aegis Browser.app/Contents/Info.plist'
-                if name == 'mac' and app_info.exists():
-                    built = plistlib.loads(app_info.read_bytes()).get('AegisProductVersion', '')
-                    if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', built):
-                        previous = max(previous, int(built.rsplit('.', 1)[1]))
                 committed_template = None
                 if name == 'android':
                     committed_template = _git_blob(ROOT, f'{product_commit}:apps/browser/args/{args_name}',
@@ -2744,7 +2789,8 @@ def build(name, evidence, *, mac_upstream=False):
                 elif name == 'android' and _git_supports_binary():
                     version, number = contract.validate_version(
                         src, BROWSER, previous, enforce_history=True, platform=name,
-                        android_args=committed_template.decode('utf-8'), android_patches=patches)
+                        android_args=committed_template.decode('utf-8'), android_patches=patches,
+                        android_metadata=committed_android_metadata(BROWSER, product_commit))
                 else:
                     version, number = contract.validate_version(src, BROWSER, previous, enforce_history=True, platform=name)
                 if name == 'android' and not private_inputs:
@@ -2752,7 +2798,14 @@ def build(name, evidence, *, mac_upstream=False):
                     archive = archive_android_candidate_outputs(out, out / '.aegis-ci')
                     if archive:
                         result['previousBuildArchive'] = str(archive)
-                write_json(counter, {'number': number, 'version': version, 'runId': run_id})
+                record = {'number': number, 'version': version, 'runId': run_id}
+                if name == 'mac':
+                    # 安装序号须同时高于缓存与已有 App，产品版本本身可随新系列重置。
+                    identity = contract.sparkle.read_product(
+                        (src / contract.sparkle.PRODUCT_HEADER).read_text(encoding='utf-8'))
+                    info = plistlib.loads(app_info.read_bytes()) if app_info.exists() else {}
+                    record['macInstallSerial'] = check_mac_install_history(identity, cached, info)
+                write_json(counter, record)
                 if private_inputs:
                     guards['consume_android_number'](site, number, version, run_id, site_fd)
                 result.update(chromium=pin, sourceHead=source_head, sourceTree=source_tree,
@@ -2852,13 +2905,22 @@ def build(name, evidence, *, mac_upstream=False):
                              '--product', '--src', src, '--out', out, product],
                             src, evidence / 'product-resources.log', out, minimum,
                             site_fd=site_fd, supervisor=supervisor)
-                        native_tests = list(targets[1:3])
-                        if name == 'windows':
-                            native_tests.append('aegis_torrent_unittests')
-                        for target in native_tests:
+                        for target in (*targets[1:3], 'aegis_torrent_unittests'):
                             binary = out / (target + ('.exe' if name == 'windows' else ''))
-                            run([binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always'], src,
-                                evidence / (target + '.log'), out, minimum)
+                            args = [binary, '--test-launcher-jobs=2', '--test-launcher-print-test-stdio=always']
+                            if target == 'aegis_torrent_unittests':
+                                report = Path(tempfile.mkdtemp(prefix='torrent-', dir=evidence)) / 'summary.json'
+                                args += ['--test-launcher-retry-limit=0', '--test-launcher-summary-output=' + str(report)]
+                            run(args, src, evidence / (target + '.log'), out, minimum)
+                            if target == 'aegis_torrent_unittests':
+                                result['torrentCases'] = torrent_cases(json.loads(report.read_text(encoding='utf-8')))
+                        link = next(feature for feature in baseline['features'] if feature['id'] == 'aegis-link-desktop-sync')
+                        result['linkTests'] = run_filtered_tests(
+                            link, name, src, out, evidence, minimum, prefix='link-', suite='账号同步')
+                        assistant = next(feature for feature in baseline['features']
+                                         if feature['id'] == 'desktop-assistant-workpage')
+                        result['assistantTests'] = run_filtered_tests(
+                            assistant, name, src, out, evidence, minimum, prefix='assistant-', suite='助手工作页')
                         gesture = next(feature for feature in baseline['features'] if feature['id'] == 'MouseGestures')
                         result['gestureTests'] = run_gesture_tests(gesture, name, src, out, evidence, minimum)
                         result['nativeTests'] = 'passed'
@@ -2867,6 +2929,7 @@ def build(name, evidence, *, mac_upstream=False):
                     artifact = evidence / ('candidate.zip' if name == 'mac' else 'candidate.exe' if name == 'windows' else 'candidate.apk')
                     if name == 'mac':
                         app = out / 'Aegis Browser.app'
+                        contract.sparkle.verify_product(plistlib.loads(app_info.read_bytes()), *identity)
                         if mac_upstream:
                             dmg_spec = importlib.util.spec_from_file_location('macos_dmg', ROOT / 'scripts/release/macos-dmg.py')
                             dmg = importlib.util.module_from_spec(dmg_spec)

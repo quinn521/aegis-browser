@@ -315,8 +315,8 @@ export class SettingsAegisPageElement extends PolymerElement {
     };
     try {
       if (typeof data.action !== 'string' || !data.input || typeof data.input !== 'object' ||
-          Array.isArray(data.input) || !['session', 'openSignout', 'requestSync',
-            'key', 'profile', 'read', 'write'].includes(data.action)) {
+          Array.isArray(data.input) ||
+          !['session', 'openSignout', 'requestSync', 'passwordSync'].includes(data.action)) {
         throw Error('unavailable');
       }
       const result = await sendWithPromise('aegisLinkAccount', data.action, data.input);
@@ -396,7 +396,7 @@ export class SettingsAegisPageElement extends PolymerElement {
   }
   protected reloadPage_() { location.reload(); }
 
-  /** 两个访客页面都在当前标签启动原生登录，后退可回到发起操作的详情。 */
+  /** 账号和代理共用独立的登录标签，切回时保留原详情页。 */
   protected async onSigninClick_(event: Event) {
     const button = event.currentTarget as HTMLButtonElement;
     if (!this.needsSignin_ || button.disabled) return;

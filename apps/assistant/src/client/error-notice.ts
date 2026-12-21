@@ -21,6 +21,9 @@ const notices = {
   MODEL_SELECTION_REJECTED: ['model-select', 'model.selectionRejected'],
   MODEL_SELECTION_UNCONFIRMED: ['model-select', 'model.selectionUnconfirmed'],
   REASONING_NOT_APPLIED: ['model-select', 'model.reasoningNotApplied'],
+  WORKSPACE_PREPARATION_CHANGED: ['send-prepare', 'chat.connectionChanged'],
+  WORKSPACE_PREPARATION_UNAVAILABLE: ['send-prepare', 'workspace.requestUnavailable'],
+  WORKSPACE_PREPARATION_UNCONFIRMED: ['send-prepare', 'workspace.requestUnconfirmed'],
   ARCHIVE_UNCONFIRMED: ['session-archive', 'chat.archiveUnconfirmed'],
 } as const;
 
@@ -94,6 +97,8 @@ export function imageInputRefusal(error: unknown): {message: string; settings?: 
         return {message: uiText('image.localUnavailable'), settings: true};
       if (details.reason === 'LOCAL_VISION_FAILED')
         return {message: uiText('image.localReadFailed'), settings: true};
+      if (details.reason === 'LOCAL_VISION_RUNTIME_MISSING')
+        return {message: uiText('image.runtimeMissing'), settings: true};
     }
   } catch { /* Untrusted accessors cannot replace the caller's safe fallback. */ }
 }

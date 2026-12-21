@@ -15,20 +15,19 @@ import candidate
 
 REPO = "gcsagroup/aegis-browser"
 BROWSER = Path("apps/browser")
-HEADER = BROWSER / "overlay/chrome/browser/ui/webui/help/aegis_github_update.h"
+sparkle = candidate.contract.sparkle
+HEADER = BROWSER / "overlay" / sparkle.PRODUCT_HEADER
 
 
-def product_version(revision):
-    text = git("show", revision + ":" + HEADER.as_posix())
-    match = re.search(r'kProductVersion\[\] = "([0-9]+(?:\.[0-9]+){3})";', text)
-    if not match:
-        raise ValueError("候选未记录产品版本")
-    return match[1]
+def product_identity(revision):
+    return sparkle.read_product(git("show", revision + ":" + HEADER.as_posix()))
 
 
 def next_product(base):
-    current = product_version(base)
-    build = int(current.rsplit(".", 1)[1])
+    current, recorded = product_identity(base)
+    train, _, number = current.rpartition(".")
+    build = int(number)
+    serial = sparkle.install_serial(current, recorded)
     # 同一源码目录里可能还留有上一轮未发布的候选。已分配的编号不再复用。
     refs = git("ls-remote", "--heads", "origin", "refs/heads/codex/chromium-mac-*")
     for row in refs.splitlines():
@@ -37,8 +36,13 @@ def next_product(base):
             git("fetch", "--quiet", "--no-tags", "origin", ref)
             if git("rev-parse", "FETCH_HEAD") != sha:
                 raise ValueError("候选分支在分配构建号期间发生变化")
-            build = max(build, int(product_version(sha).rsplit(".", 1)[1]))
-    return current.rsplit(".", 1)[0] + "." + str(build + 1)
+            other_product, other_serial = product_identity(sha)
+            other_train, _, other_number = other_product.rpartition(".")
+            if other_train == train:
+                build = max(build, int(other_number))
+            serial = max(serial, sparkle.install_serial(other_product, other_serial))
+    version = f"{train}.{build + 1}"
+    return version, sparkle.install_serial(version, serial + 1)
 
 
 def git(*args):
@@ -86,7 +90,7 @@ def mac_target(report):
     return version, commit
 
 
-def update_tree(version, commit, target_product):
+def update_tree(version, commit, target_product, serial):
     pin, _ = candidate.read_candidate_pin("mac", BROWSER)
     if tuple(map(int, version.split("."))) <= tuple(map(int, pin["version"].split("."))):
         if (version, commit) == (pin["version"], pin["commit"]):
@@ -105,14 +109,16 @@ def update_tree(version, commit, target_product):
     notices.write_text("".join(lines))
     (BROWSER / "CHROMIUM_VERSION").write_text(version + "\n")
     (BROWSER / "CHROMIUM_COMMIT").write_text(commit + "\n")
-    if target_product.rsplit(".", 1)[0] != product_version("HEAD").rsplit(".", 1)[0]:
+    if target_product.rsplit(".", 1)[0] != product_identity("HEAD")[0].rsplit(".", 1)[0]:
         raise ValueError("上游安全升级只递增构建号")
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", target_product):
         raise ValueError("产品版本格式不符")
     # 只执行主线固定路径的升号程序，四段版本作为独立参数传入。
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+    # 旧候选用其受信历史父提交的原版工具重放，参数也保持原样。
+    serial_args = [] if serial is None else ["--mac-install-serial", str(serial)]
     subprocess.run([str(Path(sys.executable).resolve(strict=True)), "-B", str(BROWSER / "scripts/bump-mac-product.py"),  # nosec B603
-                    "--product-version", target_product], check=True, shell=False)
+                    *serial_args, "--product-version", target_product], check=True, shell=False)
     # checkout 来自 main，新增的补丁也要进入树；不得收录 runner 日志或外来文件。
     git("add", "--", "THIRD_PARTY_NOTICES.md", str(BROWSER / "CHROMIUM_VERSION"),
         str(BROWSER / "CHROMIUM_COMMIT"), str(BROWSER / "patches"),
@@ -152,7 +158,7 @@ def preview(report):
     """缺少 App 授权时仍在独立副本生成可验证的补丁，不修改主线检出或远端。"""
     version, commit = mac_target(report)
     base = git("rev-parse", "HEAD")
-    product = next_product(base)
+    product, serial = next_product(base)
     root = Path.cwd()
     directory = root / "ci-evidence/mac-preview"
     directory.mkdir(parents=True)
@@ -162,7 +168,7 @@ def preview(report):
         try:
             os.chdir(scratch)
             git("checkout", "--quiet", "--detach", base)
-            tree = update_tree(version, commit, product)
+            tree = update_tree(version, commit, product, serial)
             if not tree:
                 raise ValueError("主线已使用该 Chromium 版本，无需生成补丁")
             git("diff", "--cached", "--binary", "--full-index", "--output=" + str(patch))
@@ -170,8 +176,40 @@ def preview(report):
             os.chdir(root)
     candidate.write_json(directory / "preview.json", {
         "status": "preview_only", "base": base, "tree": tree, "product": product,
+        "installSerial": serial,
         "chromium": version, "commit": commit, "sha256": candidate.sha256(patch),
     })
+
+
+def matching_desktop_pr(version, commit):
+    """只读核对同仓库的跨平台候选，不检出或执行候选代码。"""
+    # Git 的提交内路径在 Windows 上也必须使用正斜杠。
+    browser = BROWSER.as_posix()
+    prefix = f"refs/heads/codex/upstream-{version.split('.')[0]}-stable-"
+    for line in git("ls-remote", "--heads", "origin", prefix + "*").splitlines():
+        sha, ref = line.split()
+        if not re.fullmatch(re.escape(prefix) + r"[0-9]{8}", ref):
+            continue
+        branch = ref.removeprefix("refs/heads/")
+        query = f"repos/{REPO}/pulls?base=main&head=gcsagroup:{branch}&state=open"
+        for pull in json.loads(gh("api", query)):
+            head = pull["head"]
+            if (head["repo"]["full_name"] != REPO or head["ref"] != branch or
+                    pull["state"] != "open" or pull["base"]["ref"] != "main"):
+                continue
+            git("fetch", "--quiet", "--no-tags", "origin", ref)
+            if head["sha"] != sha or git("rev-parse", "FETCH_HEAD") != sha:
+                raise ValueError("跨平台候选在核对期间更新，请重新检查")
+            override = f"{browser}/ci-pins/mac.json"
+            if git("ls-tree", sha, "--", override):
+                pin = json.loads(git("cat-file", "blob", f"{sha}:{override}"))
+                if (pin["version"], pin["commit"]) == (version, commit):
+                    return int(pull["number"])
+                continue
+            if (git("cat-file", "blob", f"{sha}:{browser}/CHROMIUM_VERSION") == version and
+                    git("cat-file", "blob", f"{sha}:{browser}/CHROMIUM_COMMIT") == commit):
+                return int(pull["number"])
+    return None
 
 
 def ensure_pr(report):
@@ -205,7 +243,7 @@ def ensure_pr(report):
         git("merge-base", "--is-ancestor", parent, base)
         # 始终在可信主线的历史基线生成；远端分支只按 Git 对象比较。
         git("checkout", "--detach", parent)
-        expected = update_tree(version, commit, product_version(head))
+        expected = update_tree(version, commit, *product_identity(head))
         if expected != git("rev-parse", head + "^{tree}"):
             raise ValueError("已有候选含非自动生成的改动，保留分支供人工适配")
         attempted = receipt(head, "attempted") and not validated(head)
@@ -219,7 +257,7 @@ def ensure_pr(report):
             # 此处仅撤销本函数刚在一次性 Actions checkout 生成的确定性文件。
             git("restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
             git("checkout", "--detach", base)
-            expected = update_tree(version, commit, next_product(base))
+            expected = update_tree(version, commit, *next_product(base))
             head = git("-c", "user.name=Aegis Upstream Bot",
                        "-c", "user.email=aegis-upstream@users.noreply.github.com",
                        "commit-tree", expected, "-p", head, "-p", base,
@@ -228,7 +266,17 @@ def ensure_pr(report):
     else:
         if prs:
             raise ValueError("已有 PR 的分支消失")
-        expected = update_tree(version, commit, next_product(base))
+        existing = matching_desktop_pr(version, commit)
+        if existing:
+            message = (f"Chromium {version} 的相同提交已在跨平台 PR #{existing} 中跟进。"
+                       "跳过重复建单，仍需在原 PR 完成 Mac 构建和验收。")
+            print(message)
+            if os.environ.get("GITHUB_STEP_SUMMARY"):
+                with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
+                    print(message, file=stream)
+            output(changed="false")
+            return
+        expected = update_tree(version, commit, *next_product(base))
         git("-c", "user.name=Aegis Upstream Bot", "-c", "user.email=aegis-upstream@users.noreply.github.com",
             "commit", "-m", f"fix(browser): 跟进 Mac Chromium {version}")
         head = git("rev-parse", "HEAD")

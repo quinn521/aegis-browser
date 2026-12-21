@@ -254,6 +254,7 @@ verify_bundle_source_drivers() {
   if [[ -z "$product_top" ]]; then return 0; fi
   local driver
   for driver in scripts/build-android-access-core.sh scripts/verify-build-source.py scripts/ci/candidate.py scripts/release-contract.py \
+      scripts/macos_sparkle.py scripts/android_version.py \
       scripts/ci/android_build_snapshot.py scripts/ci/android_cipd.py; do
     if [[ -L "$ROOT_DIR/$driver" ]] ||
         ! git -C "$product_top" show "${product_commit}:${rel_prefix}$driver" | cmp -s - "$ROOT_DIR/$driver"; then
@@ -288,7 +289,7 @@ if [[ -n "$bundle_profile" ]]; then
   mkdir "$OUT"
   printf '%s\n%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$OUT/.aegis-build-owner"
   args="$default_args"
-  if [[ ! "${AEGIS_ANDROID_VERSION_NAME:-}" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ||
+  if [[ ! "${AEGIS_ANDROID_VERSION_NAME:-}" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2,3}$ ||
         ! "${AEGIS_ANDROID_VERSION_CODE:-}" =~ ^[1-9][0-9]*$ ]]; then
     echo "Android App Bundle requires committed versionName and versionCode." >&2
     exit 1
@@ -315,7 +316,7 @@ if [[ -n "$bundle_profile" ]]; then
   fi
   bash "$ROOT_DIR/scripts/build-android-torrent.sh" "$OUT"
   configure_delivery_ccache
-  "$GN" gen "$OUT" --args="$args"
+  "$GN" gen "$OUT" --args="$args" --fail-on-unused-args
   if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "bundle-$bundle_profile" "$GN"; fi
   autoninja -C "$OUT" chrome_public_bundle
   if [[ "$bundle_profile" != release ]]; then cleanup_access_core; fi
@@ -363,7 +364,7 @@ if [[ -z "${AEGIS_ANDROID_PRIVATE_JOB:-}" ]]; then
   # Replace any retained candidate graph from the old shared output before Ninja.
   android_apk_receipt begin "$SRC" "$OUT" --product-commit "$product_commit" --verified-source "$verified_source"
   echo "Generating $OUT with $selected_profile…"
-  "$GN" gen "$OUT" --args="$profile_args"
+  "$GN" gen "$OUT" --args="$profile_args" --fail-on-unused-args
 elif [[ -f "$OUT/build.ninja" ]]; then
   if ! apk_args_match <(printf '%s\n' "$profile_args") "$OUT/args.gn"; then
     echo "已有 Android 构建参数与当前配置不同；请先核对并重新生成，禁止沿用旧构建图。" >&2
@@ -371,7 +372,7 @@ elif [[ -f "$OUT/build.ninja" ]]; then
   fi
 else
   echo "Generating $OUT with $selected_profile…"
-  "$GN" gen "$OUT" --args="$profile_args"
+  "$GN" gen "$OUT" --args="$profile_args" --fail-on-unused-args
 fi
 if (( has_profile_helper )); then aegis_android_verify_gn_args "$OUT" "$selected_profile" "$GN"; fi
 

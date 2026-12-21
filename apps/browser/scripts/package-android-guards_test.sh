@@ -348,7 +348,7 @@ identity_site="$TEST_ROOT/identity-site"
 identity_src="$identity_site/src"
 identity_out="$identity_src/out/AegisAndroid"
 mkdir -p "$identity_browser"/{args,ci-pins,config,scripts/ci,patches-android/v8} "$identity_src/v8"
-cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,apply-patches.sh,build-android.sh,common.sh,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} \
+cp "$SCRIPT_DIR"/{aegis-mac-app.mjs,android-build-profile.sh,android_version.py,apply-patches.sh,build-android.sh,common.sh,macos_sparkle.py,package-android.sh,patch-lineage.mjs,release-contract.py,status.sh,verify-build-source.py,write-build-identity.mjs} \
   "$identity_browser/scripts/"
 cp "$SCRIPT_DIR"/ci/{android_apk.py,android_build_snapshot.py,android_cipd.py,candidate.py} "$identity_browser/scripts/ci/"
 printf '%s\n' 'test -d "$2"' > "$identity_browser/scripts/build-android-access-core.sh"
@@ -382,8 +382,8 @@ printf 'chromium patched\n' > "$identity_src/input"
 version_header=chrome/browser/ui/webui/help/aegis_github_update.h
 mkdir -p "$identity_src/$(dirname "$version_header")"
 cat > "$identity_src/$version_header" <<'VERSION'
-constexpr char kProductVersion[] = "7.5.0.346";
-// Ver 7.5 (346)
+inline constexpr char kProductVersion[] = "7.5.0.346";
+inline constexpr char kProductVersionLabel[] = "Ver 7.5 (346)";
 VERSION
 fixture_git "$identity_src" add input "$version_header"
 fixture_git "$identity_src" commit -qm 'Android Chromium patch'

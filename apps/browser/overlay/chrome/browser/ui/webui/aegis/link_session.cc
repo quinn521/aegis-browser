@@ -10,6 +10,10 @@
 #include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"  // nogncheck
 #endif
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
+#if !BUILDFLAG(IS_ANDROID)
+// Android 不构建桌面密码库；账号会话仍由门户核验与核心栅栏维护。
+#include "chrome/browser/ui/webui/aegis/link_vault_passwords.h"  // nogncheck
+#endif
 #include "chrome/common/aegis/link_account.h"
 #include "chrome/common/webui_url_constants.h"
 #include "components/prefs/pref_service.h"
@@ -46,23 +50,45 @@ std::unique_ptr<network::ResourceRequest> PortalRequest(std::string_view path) {
   return request;
 }
 
-bool AcceptSession(Profile* profile, const base::DictValue& data) {
+bool AcceptSession(Profile* profile,
+                   const base::DictValue& data,
+                   bool explicit_login) {
   const auto* principal = data.FindDict("principal");
   const auto* csrf = data.FindString("csrf_token");
   if (!profile->IsRegularProfile() || profile->IsOffTheRecord() || !principal ||
-      !csrf || csrf->empty())
+      !csrf || csrf->empty()) {
+#if !BUILDFLAG(IS_ANDROID)
+    ClearVaultProfile(profile);
+#endif
     return false;
+  }
   const auto* kind = principal->FindString("kind");
   const auto* id = principal->FindString("id");
   const auto* email = principal->FindString("email");
   if (!kind || *kind != "user" || !id || id->empty() || !email ||
-      email->empty())
+      email->empty()) {
+#if !BUILDFLAG(IS_ANDROID)
+    ClearVaultProfile(profile);
+#endif
     return false;
+  }
+  // 门户 Cookie 可能仍然有效。只有显式登录的成功回执能恢复本机关联。
+  if (profile->GetPrefs()->GetBoolean(kLocallyUnlinked)) {
+    if (!explicit_login) return false;
+    profile->GetPrefs()->ClearPref(kLocallyUnlinked);
+  }
+  // 仅更新身份边界。普通登录不读取本机密码，也不会自动开库。
+#if !BUILDFLAG(IS_ANDROID)
+  BindVaultProfile(profile, *id, *csrf);
+#endif
   const auto* name = principal->FindString("display_name");
   profile->GetPrefs()->SetString(kEmail, *email);
   profile->GetPrefs()->SetString(kDisplayName, name ? *name : "");
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
-  SetAccountCoreSession(profile, *id);
+  // 未开放加速的渠道仍允许普通 Link 登录，不能让加速核心撤销该身份。
+  if (IsAccountAccelerationAdmitted(profile)) {
+    SetAccountCoreSession(profile, *id);
+  }
 #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   SetProxyAccount(profile, *id);
 #endif
@@ -70,6 +96,9 @@ bool AcceptSession(Profile* profile, const base::DictValue& data) {
 }
 
 void ClearSession(Profile* profile) {
+#if !BUILDFLAG(IS_ANDROID)
+  ClearVaultProfile(profile);
+#endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
   SetAccountCoreSession(profile, "");
 #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)

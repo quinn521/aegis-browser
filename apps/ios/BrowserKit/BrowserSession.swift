@@ -2514,7 +2514,8 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         if (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
             || (interrupted && policyCancelledNavigationID == recorded.navigationID) {
             loadingErrorAllowsProxyRetry = false
-            refreshState()
+            // 取消时 WebKit 的地址可能仍是临时目标，不能把它拼到已提交请求上。
+            refreshState(afterCancellation: true)
             updateMainFrameRouteTarget(nil)
             return
         }
@@ -2992,14 +2993,16 @@ public final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavig
         onSameDocumentAddressChange?(self)
     }
 
-    private func refreshState() {
-        updateTitle(webView.title, url: webView.url)
-        url = webView.url
-        if !isLoading, loadingErrorPresentation == nil, policyCancelledNavigationID == nil, let url {
+    private func refreshState(afterCancellation: Bool = false) {
+        url = afterCancellation ? liveCommittedRequest?.url : webView.url
+        updateTitle(webView.title, url: url)
+        // 策略取消的导航不能把临时目标写回已提交请求。
+        if !afterCancellation, !isLoading, loadingErrorPresentation == nil,
+           policyCancelledNavigationID == nil, let url {
             committedRequest?.url = url
         }
         if let failure = lastMainFrameFailure { requestedURL = failure.url }
-        else if let url { requestedURL = url }
+        else if afterCancellation || url != nil { requestedURL = url }
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
     }
@@ -3553,6 +3556,8 @@ public final class BrowserSession: ObservableObject {
             stores += session.hostCoordinator?.ordinaryHostStores() ?? []
             stores += session.standardTabs.flatMap { [$0.originalWebsiteDataStore, $0.websiteDataStore] }
             stores += Array(session.ordinaryDisposalStores.values)
+            // 单站清理只删除匹配的数据，保留各窗口的页面、表单和分组。
+            guard records == nil else { continue }
             let ids = Set(session.standardTabs.map(\.instanceID)).union(session.ordinaryDisposalStores.keys)
             closures.append((session, ids))
             guard !session.isWindowClosed else { continue }
@@ -3635,7 +3640,15 @@ public final class BrowserSession: ObservableObject {
     public static func normalizedURL(from input: String, preferences: BrowserPreferenceValues = BrowserPreferenceValues()) -> URL? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return URL(string: "aegis://start") }
-        if let url = URL(string: trimmed), url.scheme != nil { return url }
+        if let url = URL(string: trimmed), let scheme = url.scheme {
+            // Foundation 会把 example.com:8443 中的域名当成协议名。
+            if scheme.contains("."), let web = URL(string: "https://\(trimmed)"),
+               web.host?.lowercased() == scheme.lowercased(), web.user == nil, web.password == nil,
+               let port = web.port, (1...65535).contains(port) {
+                return web
+            }
+            return url
+        }
         if trimmed.contains(".") && !trimmed.contains(" ") {
             return URL(string: "https://\(trimmed)")
         }

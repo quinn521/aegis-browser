@@ -126,7 +126,8 @@ module AegisRelease
       if destination == "github-draft"
         AegisRelease.require!(tag && /\Acandidate\/#{platform}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\z/.match?(tag) && !tag.include?(".."), "GitHub Draft requires --tag candidate/#{platform}/<version-build>")
         expected_tag = "candidate/ios/#{version}-#{profile}.#{build}"
-        AegisRelease.require!(tag == expected_tag, 'Candidate tag identity must match version, profile and build')
+        four_part_tag = "candidate/ios/v#{version}.#{build}-#{profile}" if version.count('.') == 2
+        AegisRelease.require!([expected_tag, four_part_tag].include?(tag), 'Candidate tag identity must match version, profile and build')
       elsif tag
         AegisRelease.require!(ENV['GITHUB_ACTIONS'] == 'true' && ENV['GITHUB_EVENT_NAME'] == 'push' &&
                               ENV['GITHUB_REF'] == "refs/tags/#{tag}" && ENV['RELEASE_TAG'] == tag &&
@@ -187,6 +188,10 @@ module AegisRelease
                             "Packaging requires #{expected_version} (#{expected_build}) from apps/ios/project.yml; got #{version} (#{build})")
     end
 
+    def require_native_identity!
+      self.class.require_native_identity!(root, version, build)
+    end
+
     def directory
       if platform == 'ios' && ENV['RELEASE_RECOVERABLE'] == 'true' && ENV['RELEASE_STAGE'] == 'package'
         return ENV.fetch('AEGIS_IOS_MANUAL_ARCHIVE_DIR')
@@ -214,6 +219,7 @@ module AegisRelease
 
     def validate_stage!(stage)
       AegisRelease.require!(%w[plan package upload release wait metadata compliance distribute submit status].include?(stage), 'Unknown release stage')
+      require_native_identity! if %w[package release].include?(stage)
       if %w[upload release].include?(stage)
         AegisRelease.require!(destination != 'artifacts', 'Upload requires an external destination')
       elsif stage == 'distribute'
@@ -239,6 +245,7 @@ module AegisRelease
       value = request.identity.merge("schemaVersion" => 1, "repository" => REPOSITORY, "source" => source,
                                      "assets" => assets, "details" => details, "releaseReady" => false,
                                      "createdAt" => Time.now.utc.iso8601)
+      value['productVersion'] = "#{request.version}.#{request.build}" if request.version.count('.') == 2
       AegisRelease.write_new(request.manifest_path, value)
       sha = AegisRelease.digest(request.manifest_path)
       File.write(request.manifest_path + ".sha256", "#{sha}  #{File.basename(request.manifest_path)}\n", mode: "wx")
@@ -294,6 +301,7 @@ module AegisRelease
     end
 
     def package
+      request.require_native_identity!
       AegisRelease.require!(RbConfig::CONFIG['host_os'].include?('darwin'), 'iOS packaging requires macOS')
       source = AegisRelease.source(request.root)
       admit_source!
@@ -407,8 +415,7 @@ module AegisRelease
                          archive_path: File.join(work, 'Aegis.xcarchive'), derived_data_path: File.join(work, 'DerivedData'),
                          buildlog_path: File.join(work, 'logs'), export_method: 'app-store',
                          skip_profile_detection: true, disable_package_automatic_updates: true,
-                         xcargs: ["MARKETING_VERSION=#{request.version} CURRENT_PROJECT_VERSION=#{request.build}",
-                                  "AEGIS_FIREBASE_CHANNEL=#{request.profile} AEGIS_ACCESS_RELEASE_CHANNEL=#{request.profile}",
+                         xcargs: ["AEGIS_FIREBASE_CHANNEL=#{request.profile} AEGIS_ACCESS_RELEASE_CHANNEL=#{request.profile}",
                                   archive_xcode_arguments.shelljoin, @private_beta_xcargs].reject { |argument| argument.to_s.empty? }.join(' '),
                          export_options: { method: 'app-store-connect', teamID: team, signingStyle: 'manual',
                                            provisioningProfiles: profiles, manageAppVersionAndBuildNumber: false,

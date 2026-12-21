@@ -22,7 +22,7 @@ Aegis Browser 1.0.3 已在 App Store 上架，支持 iPhone 和 iPad。本次维
 
 首次启动时，在独立欢迎窗点「登录 Aegis Link」，完成认证后会显示浏览器的新标签页。如果是点击外部网址启动浏览器，欢迎窗结束后会继续打开该网址。选「暂不登录」可直接开始浏览。
 
-点头像菜单中的「登录 Aegis Browser」会直接打开登录页。未登录时，「Aegis Link」和「代理设置」会显示各自的说明。点详情页内的「登录 Aegis Link」进入登录页，按返回键回到原详情页。
+从头像菜单、盾牌菜单或「Aegis Link」「代理设置」详情页登录时，浏览器会在当前窗口新开一个登录标签页，保留原页面。再次点击登录会切回已有的登录页，已填写的内容会保留。
 
 Windows x64 普通窗口的盾牌菜单会在未登录时显示「当前直连」，点「登录 Aegis Link」打开登录标签。登录后，菜单右上角的齿轮可打开代理设置。
 
@@ -30,7 +30,7 @@ Windows x64 普通窗口的盾牌菜单会在未登录时显示「当前直连�
 
 在两台设备登录同一账号并开启「书签」。个人资料首次登录时，会自动合并本机和账号的书签栏、其他书签、移动设备书签及子文件夹，随后同步新增、移动、改名和删除。其他已开启的类别也会在首次关联时自动同步。换号或升级前已标记为本机专用的条目保留在设备上。升级后，旧版自动创建的账号目录中的收藏会移回书签栏。两端修改同一条目发生冲突，或旧资料需要解锁时，在浏览器账号页点「处理同步问题」。
 
-开发包内置 `http://localhost:5176`。打包时用 GN 参数 `aegis_link_environment` 选择 `development`、`testing` 或 `production`，用 `aegis_link_portal` 指定来源。测试和正式包必须提供 HTTPS 域名。Windows 和 macOS 的正式预设在 GN 生成阶段读取 `AEGIS_LINK_PRODUCTION_PORTAL`。
+开发包内置 `http://localhost:5276`。打包时用 GN 参数 `aegis_link_environment` 选择 `development`、`testing` 或 `production`，用 `aegis_link_portal` 指定来源。测试和正式包必须提供 HTTPS 域名。Windows 和 macOS 的正式预设在 GN 生成阶段读取 `AEGIS_LINK_PRODUCTION_PORTAL`。
 
 ## 核心能力
 
@@ -96,7 +96,7 @@ Windows Access 的本地核心只接收 Windows API 返回的 `SystemRoot`，用
 
 ### 为桌面构建配置 Aegis Link
 
-开发包内置 `http://localhost:5176`。打包时用 GN 参数 `aegis_link_environment` 选择 `development`、`testing` 或 `production`，用 `aegis_link_portal` 指定来源。测试和正式包必须提供 HTTPS 域名。Windows 和 macOS 的正式预设在 GN 生成阶段读取 `AEGIS_LINK_PRODUCTION_PORTAL`。
+开发包内置 `http://localhost:5276`。打包时用 GN 参数 `aegis_link_environment` 选择 `development`、`testing` 或 `production`，用 `aegis_link_portal` 指定来源。测试和正式包必须提供 HTTPS 域名。Windows 和 macOS 的正式预设在 GN 生成阶段读取 `AEGIS_LINK_PRODUCTION_PORTAL`。
 
 ### 打开 iOS 工程
 

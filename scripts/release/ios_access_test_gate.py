@@ -29,8 +29,10 @@ OPERATOR_METHODS = {
         "testDelayedIssuanceCannotRevokeReplacement", "testManagedRegularAndExplicitPrivateDownloadAndLiveLogout",
         "testSignedOutQuotaPollingPreservesIndependentPrivateDownload", "testQueuedProtectedDownloadsKeepOnlyTheirLiveAuthorization",
         "testSlowProtectedDownloadExtendsOnlyItsActiveLease", "testDeniedRenewalStopsSlowProtectedDownloadAtOriginalDeadline",
-        "testClosingWindowRevokesLivePaidDownloadWhileDisposingWebKitTab",
+        "testClosingWindowRevokesLivePaidDownloadWhileDisposingWebKitTab", "testControlledWebKitUsesSeparateAccountLeases",
+        "testIndependentCoreStopRejectsOldPageAndRecovers",
     },
+    "AccessHostRecoveryWebKitTests": {"testIsolatedTabRetryThroughMeteredCore"},
     "AccessSubscriptionUsageTests": {"testAuthorizedSharedAccountFetchesNodesAndDrivesRealCore"},
 }
 

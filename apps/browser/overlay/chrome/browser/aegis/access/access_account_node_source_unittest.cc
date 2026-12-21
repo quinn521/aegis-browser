@@ -346,6 +346,25 @@ class AccessAccountNodeSourceTest : public testing::Test {
   std::vector<std::shared_ptr<StagedRecord>> staged_launched_;
 };
 
+#if BUILDFLAG(IS_MAC)
+TEST_F(AccessAccountNodeSourceTest,
+       LocalUnlinkPreventsStartupAndRefreshFromRestoringPortalSession) {
+  auto* prefs = profile_->GetPrefs();
+  prefs->SetBoolean(aegis::link::kLocallyUnlinked, true);
+  prefs->SetString(aegis::prefs::kWebsiteAccelerationMode, "global");
+  prefs->SetString(aegis::link::kEmail, "stale@example.com");
+
+  AccessAccountNodeSource::RestoreAfterProcessStartup(profile_.get());
+  EXPECT_TRUE(
+      aegis::link::GetAccountCatalogSnapshot(profile_.get()).session_revoked);
+  EXPECT_TRUE(prefs->GetString(aegis::link::kEmail).empty());
+  aegis::link::RequestAccountGcsaRulesRefresh(profile_.get());
+  EXPECT_TRUE(aegis::link::GetAccountCoreAccount(profile_.get()).empty());
+  EXPECT_TRUE(prefs->GetBoolean(aegis::link::kLocallyUnlinked));
+  EXPECT_EQ(prefs->GetString(aegis::prefs::kWebsiteAccelerationMode), "global");
+}
+#endif
+
 TEST_F(AccessAccountNodeSourceTest,
        FailsOverAfterTwoProbeFailuresOrCoreExitAndRevokesOnSignOut) {
   const auto n1 = MakeValidatedNode("hk01", "hk1.example.com", 'A');

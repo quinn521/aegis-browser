@@ -325,16 +325,34 @@ test('设置目录采用九个一级分类，搜索结果保留所属分类与�
 
 test('原生侧栏按目录显示设置入口，保留 Link、脚本和全部功能子页', t => {
   const {entries} = catalogEntries();
-  const menu = read('settings/settings_menu/settings_menu.html');
   const visible = entries.filter(item => !item.searchOnly);
-  const html = (strings, ...values) => strings.reduce((value, part, i) =>
-    value + part + (Array.isArray(values[i]) ? values[i].join('') : values[i] ?? ''), '');
-  const render = new Function('html', 'return html`' + menu + '`');
-  const dom = new JSDOM(render.call({
+  // 执行完整模板函数，同时核对事件传递和侧栏中的原生入口。
+  const menu = {};
+  const bindings = new Map();
+  function html(strings, ...values) {
+    return strings.reduce((value, part, i) => {
+      const event = part.match(/@(iron-activate|click)="$/);
+      if (event) bindings.set(event[1], values[i]);
+      const text = Array.isArray(values[i]) ? values[i].join('') : values[i] ?? '';
+      return value + part + (event ? '' : text);
+    }, '');
+  }
+  vm.compileFunction(ts.transpileModule(read('settings/settings_menu/settings_menu.html.ts'), {
+    compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS},
+  }).outputText, ['exports', 'require'])(menu, path => {
+    assert.equal(path, 'chrome://resources/lit/v3_0/lit.rollup.js');
+    return {html};
+  });
+  const onIronActivate_ = () => {};
+  const onLinkClick_ = () => {};
+  const dom = new JSDOM(menu.getHtml.call({
+    onIronActivate_, onLinkClick_,
     categories_: visible.filter(item => !['link', 'people', 'autofill'].includes(item.id)),
     account_: visible.find(item => item.id === 'link'), profile_: visible.find(item => item.id === 'people'),
     autofill_: visible.find(item => item.id === 'autofill'), activeGroup_: visible[0].group,
-  }, html));
+  }));
+  assert.equal(bindings.get('iron-activate'), onIronActivate_);
+  assert.equal(bindings.get('click'), onLinkClick_);
   t.after(() => dom.window.close());
   const route = read('settings/route.ts');
   for (const page of ['Link','Proxy','Privacy','Enhancements','Scripts','Reading','Ocr','Gestures','Ai','Downloads','Tools','Experiments']) {
@@ -345,7 +363,7 @@ test('原生侧栏按目录显示设置入口，保留 Link、脚本和全部功
   }
   assert.equal(dom.window.document.querySelector('#about-menu cr-icon').getAttribute('icon'), 'cr:info');
   assert.equal(dom.window.document.querySelector('#extensionsLink').getAttribute('target'), '_blank');
-  assert(!read('settings/privacy_page/privacy_page.html').includes('aegisLinkRow'));
+  assert(!read('settings/privacy_page/privacy_page.html.ts').includes('aegisLinkRow'));
   assert(!read('settings/privacy_page/privacy_page.ts').includes('onAegisSettingsClick_'));
   assert.ok(entries.every(item => !['settings:code', 'settings:appearance'].includes(item.icon)));
 });
@@ -422,7 +440,7 @@ test('盾牌的本站设置仅按当前资料的标签预填，区分精确规�
 
 // 两个旧书签均替换为原生设置路由。脚本标识只作为片段，不能改变跳转来源。
 test('代理与脚本使用设置侧栏，旧脚本深链接保留目标标签与草稿', () => {
-  const main = read('settings/settings_main/settings_main.html');
+  const main = read('settings/settings_main/settings_main.html.ts');
   const path = read('settings/route.ts');
   const {entries} = catalogEntries();
   for (const [file, route, mode] of [['enhancements', 'aegisScripts', 'scripts'], ['proxy', 'aegisProxy', 'proxy']]) {
@@ -723,7 +741,8 @@ test('普通账号地址进入设置侧栏，登录意图、欢迎页、退出�
   const tree = ts.createSourceFile('account.js', read('aegis/account.js'), ts.ScriptTarget.Latest, true);
   const program = tree.statements.filter(node => !ts.isImportDeclaration(node)).map(node => node.getText(tree)).join('\n');
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
-  async function open({hash = '', search = '', welcome = false, embedded = false, error = 'signin'} = {}) {
+  async function open({hash = '', search = '', welcome = false, embedded = false,
+      error = 'signin', retry = false} = {}) {
     const dom = new JSDOM(read('aegis/account.html'));
     const calls = [], redirects = [];
     let unbound = 0;
@@ -761,6 +780,16 @@ test('普通账号地址进入设置侧栏，登录意图、欢迎页、退出�
     };
     await new AsyncFunction(...Object.keys(globals), program)(...Object.values(globals));
     await new Promise(setImmediate);
+    if (retry) {
+      // 入口不可用时切回标签不请求会话，只有用户点击重试才重新进入登录。
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
+      await new Promise(setImmediate);
+      assert.deepEqual(calls, ['isWelcomeWindow']);
+      const button = dom.window.document.getElementById('login');
+      assert.equal(button.textContent, '重试');
+      assert.equal(dom.window.document.getElementById('status').textContent, '无法连接账号服务，请重试。');
+      button.click();
+    }
     const welcomeHidden = dom.window.document.getElementById('welcome').hidden;
     const retryHidden = dom.window.document.getElementById('retry').hidden;
     dom.window.close();
@@ -785,7 +814,16 @@ test('普通账号地址进入设置侧栏，登录意图、欢迎页、退出�
     assert.deepEqual(result.calls, actions);
     assert.equal(result.unbound, Number(actions.includes('session')));
     if (options.embedded) assert.equal(result.welcomeHidden, true);
-    if (options.hash === '#login-recovery') assert.equal(result.welcomeHidden, false);
+    // 旧登录书签复用其他标签后，原页保留登录操作，不跳转设置或再次发起登录。
+    if (['#login-recovery', '#signin'].includes(options.hash)) {
+      assert.equal(result.welcomeHidden, false);
+    }
+  }
+  for (const welcome of [false, true]) {
+    const unavailable = await open({hash: '#login-unavailable', welcome, retry: true});
+    assert.deepEqual(unavailable.calls, ['isWelcomeWindow', 'login']);
+    assert.equal(unavailable.welcomeHidden, false);
+    assert.deepEqual(unavailable.redirects, []);
   }
   const offline = await open({embedded: true, hash: '#settings', error: 'network'});
   assert.deepEqual(offline.calls, ['session']);
@@ -1173,6 +1211,43 @@ test('分组与打开链接按需提供单一参数，只填写草稿，切换�
   value.value = '待读';
   insert.click();
   assert.deepEqual(calls, [['预览在新标签页打开链接 https://example.org/', 3], ['预览标签分组，组名为 待读', 3]]);
+});
+
+// 后台合并已替代手动选取副本。保留用户可控的密码开关和独立的无障碍说明。
+test('账号设置不再弹出冲突选择，密码同步开关默认关闭并关联保护说明', () => {
+  const page = JSDOM.fragment(read('aegis/account.html'));
+  assert.equal(page.querySelector('#decision, #legacy, #localConflict'), null);
+  const toggle = page.querySelector('#passwordSync');
+  assert.equal(toggle.getAttribute('role'), 'switch');
+  assert.equal(toggle.checked, false);
+  assert.ok(page.querySelector('#passwordRow').hidden);
+  for (const [attribute, key] of [['aria-labelledby', 'passwordTitle'], ['aria-describedby', 'passwordPrivacy']]) {
+    assert.equal(page.getElementById(toggle.getAttribute(attribute)).dataset.copy, key);
+  }
+});
+
+// 原生窗口取消或没有返回开启授权时，设置页不能凭点击结果自行开启或发起普通资料上传。
+test('密码同步取消后仍以原生账号状态为准', async () => {
+  const page = JSDOM.fragment(read('aegis/account.html'));
+  const el = id => page.getElementById(id);
+  const account = read('aegis/account.js');
+  const source = account.slice(account.indexOf('el("passwordSync").onchange'), account.indexOf('el("sync").onchange'));
+  const user = {id: 'fixture', passwordSync: false};
+  const actions = [];
+  const call = async (action, input) => {
+    actions.push([action, input.account, input.enabled]);
+    assert.equal(el('passwordSync').checked, false);
+    assert.ok(el('passwordSync').disabled);
+  };
+  const refresh = async () => actions.push(['session']);
+  vm.runInNewContext(source, {el, user, call, refresh, busy: false, embedded: true, feedback: assert.fail});
+  const target = el('passwordSync');
+  target.checked = true;
+  await target.onchange({target});
+  assert.deepEqual(actions, [['passwordSync', 'fixture', true], ['session']]);
+  assert.equal(target.checked, false);
+  assert.equal(target.disabled, false);
+  assert.equal(user.passwordSync, false);
 });
 
 test('账号和同步类别使用浏览器界面语言，覆盖网站自定义语言', () => {

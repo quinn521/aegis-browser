@@ -1,5 +1,5 @@
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index cae9735..6fd3718 100644
+index cae9735..2ebce2c 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
 @@ -7,6 +7,7 @@ import (
@@ -10,6 +10,36 @@ index cae9735..6fd3718 100644
  	"github.com/xtls/xray-core/common/buf"
  	"github.com/xtls/xray-core/common/errors"
  	"github.com/xtls/xray-core/common/log"
+@@ -198,19 +199,19 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+ 
+ 	if user != nil && len(user.Email) > 0 {
+ 		p := policyManager.ForLevel(user.Level)
++		var up, down stats.Counter
+ 		if p.Stats.UserUplink {
+-			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
+-				link.Reader.(*buf.TimeoutWrapperReader).Counter = c
+-			}
++			up, _ = statsManager.GetOrRegisterCounter("user>>>" + user.Email + ">>>traffic>>>uplink")
+ 		}
+ 		if p.Stats.UserDownlink {
+-			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
+-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
+-				link.Writer = &SizeStatWriter{
+-					Counter: c,
+-					Writer:  link.Writer,
+-				}
++			down, _ = statsManager.GetOrRegisterCounter("user>>>" + user.Email + ">>>traffic>>>downlink")
++		}
++		if meter := aegismeter.From(ctx); meter != nil {
++			meter.BindUserCounters(up, down)
++		} else {
++			link.Reader.(*buf.TimeoutWrapperReader).Counter = up
++			if down != nil {
++				link.Writer = &SizeStatWriter{Counter: down, Writer: link.Writer}
+ 			}
+ 		}
+ 		if p.Stats.UserOnline {
 @@ -488,6 +489,11 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
  		return
  	}
@@ -249,7 +279,7 @@ index 5692874..ff7b903 100644
  
  	if h.decryption != nil {
  		var err error
-@@ -600,6 +610,24 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+@@ -600,6 +610,26 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
  		ctx = session.ContextWithAllowedNetwork(ctx, net.Network_UDP)
  	}
  
@@ -258,7 +288,9 @@ index 5692874..ff7b903 100644
 +			return errors.New("meter requires authenticated Vision TCP")
 +		}
 +		var meter *aegismeter.Flow
-+		ctx, meter, err = aegismeter.Open(ctx, request.User.Email, iConn.(*reality.Conn).NetConn())
++		user := request.User
++		current := func() bool { return h.validator.GetByEmail(user.Email) == user }
++		ctx, meter, err = aegismeter.Open(ctx, user.Email, iConn.(*reality.Conn).NetConn(), current)
 +		if err != nil {
 +			return errors.New("meter unavailable").Base(err)
 +		}
@@ -274,7 +306,7 @@ index 5692874..ff7b903 100644
  	trafficState := proxy.NewTrafficState(userSentID)
  	clientReader := encoding.DecodeBodyAddons(reader, request, requestAddons)
  	if requestAddons.Flow == vless.XRV {
-@@ -611,7 +639,14 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+@@ -611,7 +641,14 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
  		return errors.New("failed to encode response header").Base(err)
  	}
  	clientWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, false, ctx, connection, nil)

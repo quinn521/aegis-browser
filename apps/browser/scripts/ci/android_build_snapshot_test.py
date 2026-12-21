@@ -239,6 +239,7 @@ class SnapshotTests(unittest.TestCase):
                      'scripts/aegis-mac-app.mjs', 'scripts/android-build-profile.sh',
                      'scripts/apply-patches.sh', 'scripts/build-android.sh', 'scripts/build-android-access-core.sh',
                      'scripts/package-android.sh', 'scripts/write-build-identity.mjs', 'scripts/release-contract.py',
+                     'scripts/macos_sparkle.py', 'scripts/android_version.py',
                      'scripts/verify-build-source.py',
                      'scripts/ci/android_apk.py', 'scripts/ci/android_build_snapshot.py', 'scripts/ci/android_cipd.py',
                      'config/source-identity-excludes'):
@@ -347,7 +348,8 @@ class SnapshotTests(unittest.TestCase):
             version_code = 2007000346
             base = self.cli_patch_source(
                 source, browser / 'patches-android', version,
-                android_version_header=f'constexpr char kProductVersion[] = "{product_version}";\n// {version_name}\n')
+                android_version_header=(f'inline constexpr char kProductVersion[] = "{product_version}";\n'
+                                        f'inline constexpr char kProductVersionLabel[] = "{version_name}";\n'))
             generated = write_generated_files(job)
             output = site / 'src/out/AegisAndroid-2'
             private_out = source / 'out' / output.name
@@ -2986,6 +2988,8 @@ ensure_depot_tools_on_path() { :; }
             for relative in ('apps/browser/scripts/ci/candidate.py',
                              'apps/browser/scripts/ci/android_cipd.py',
                              'apps/browser/scripts/ci/android_build_snapshot.py',
+                             'apps/browser/scripts/macos_sparkle.py',
+                             'apps/browser/scripts/android_version.py',
                              'apps/browser/scripts/release-contract.py'):
                 target = drivers / relative
                 target.parent.mkdir(parents=True, exist_ok=True)

@@ -954,7 +954,7 @@ else:
         v8 = self.source / 'v8'
         v8.mkdir()
         product = self.scripts.parent
-        for name in ('ci/candidate.py', 'release-contract.py'):
+        for name in ('ci/candidate.py', 'release-contract.py', 'macos_sparkle.py', 'android_version.py'):
             shutil.copyfile(Path(cipd.__file__).resolve().parents[1] / name, self.scripts / name)
 
         def git(repo, *args):
@@ -3697,7 +3697,7 @@ exec "$REAL_PYTHON" "$@"''',
         source_scripts = Path(cipd.__file__).resolve().parents[1]
         for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh',
                        'rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh',
-                       'release-contract.py', 'verify-build-source.py'):
+                       'release-contract.py', 'macos_sparkle.py', 'android_version.py', 'verify-build-source.py'):
             shutil.copy(source_scripts / script, scripts / script)
         (scripts / 'ci').mkdir()
         for module in ('android_apk.py', 'android_cipd.py', 'candidate.py', 'gclient_sync.py'):
@@ -4047,8 +4047,8 @@ PYTHON"""),
                     '--- /dev/null\n'
                     '+++ b/chrome/browser/ui/webui/help/aegis_github_update.h\n'
                     '@@ -0,0 +1,2 @@\n'
-                    '+constexpr char kProductVersion[] = "7.5.0.346";\n'
-                    '+// Ver 7.5 (346)\n', encoding='utf-8')
+                    '+inline constexpr char kProductVersion[] = "7.5.0.346";\n'
+                    '+inline constexpr char kProductVersionLabel[] = "Ver 7.5 (346)";\n', encoding='utf-8')
                 subprocess.run(['git', 'init', '-q', str(product)], check=True)
                 subprocess.run(['git', '-C', str(product), 'add', 'ci-pins/android.json',
                                 'args/aegis-android.gn', 'patches-android'], check=True)

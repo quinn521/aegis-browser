@@ -206,6 +206,8 @@ def _normalize_stage(event, ref, inputs, tag_env=None):
             values.update(operation='package', profile='alpha' if profile == 'auto' else profile,
                           destination='github-draft' if operation == 'draft' else 'artifacts')
             if operation == 'draft':
+                # 本分支的 candidate/ios/v<版本>.<构建>-<渠道> 推送即进入 TestFlight 交付，
+                # 草稿只使用旧标签，避免发布草稿时生成的标签再次触发上传。
                 values['tag'] = f'candidate/ios/{values["version"]}-{values["profile"]}.{values["build"]}'
         else:
             pinned = receipt.decode(source)

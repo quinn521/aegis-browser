@@ -77,12 +77,11 @@ def source_identity(root=ROOT, *, retiring_original=False):
             'Android packaging requires a clean committed source')
     sha = git_output('-C', str(root), 'rev-parse', 'HEAD')
     tree = git_output('-C', str(root), 'rev-parse', sha + '^{tree}')
-    metadata = json.loads((root / 'apps/browser/args/android-delivery-version.json').read_text())
-    require(isinstance(metadata, dict) and set(metadata) == {'versionName', 'versionCode'},
-            'Committed Android version metadata is incomplete')
-    version, code = metadata['versionName'], metadata['versionCode']
+    # 版本只来自已提交的四段产品版本，versionCode 由同一来源推导。
+    product = receipt.android_version.read_product(root / 'apps/browser')
+    version, code = receipt.android_version.coordinates(product)
+    code = str(code)
     receipt.require_version_code(version, code)
-    require(len(version.split('.')) == 3, 'Android versionName must have three components')
     if retiring_original or (root / '.git').exists():
         verify_bundle_shell_drivers(root, sha, retiring_original=retiring_original)
     return {'sha': sha, 'tree': tree, 'version': version, 'build': code}
