@@ -617,8 +617,9 @@ Provision the ordered links for the authenticated session hash, account and bill
 period in one transaction. `GET /v1/me/tcp-routes` uses the entitlement bearer token
 and responds with `accountId`, `periodId`, `issuedAt`, `expiresAt` (Unix milliseconds)
 and `nodes` (up to 128 ordered VLESS TCP REALITY Vision share links). Inactive
-entitlements and unavailable usage readings yield an empty list. Grants last at
-most 60 seconds and expire sooner at a session, plan or entitlement boundary.
+entitlements, unavailable usage readings and zero available bytes yield an
+empty list with immediate expiry. Grants last at most 60 seconds and expire
+sooner at a session, plan or entitlement boundary.
 The iOS app validates the whole list, uses the first node, and retires its local
 CONNECT listener when that selection changes, expires, or the account signs out.
 

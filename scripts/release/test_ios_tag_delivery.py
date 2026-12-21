@@ -45,13 +45,17 @@ def ref(channel, build='201', version='1.2.0'):
     return f'refs/tags/candidate/ios/v{version}.{build}-{channel}'
 
 
+def native_project(test, version, build):
+    checkout = Path(test.enterContext(tempfile.TemporaryDirectory()))
+    (checkout / 'apps/ios').mkdir(parents=True)
+    (checkout / 'apps/ios/project.yml').write_text(
+        f'settings:\n  base:\n    MARKETING_VERSION: "{version}"\n    CURRENT_PROJECT_VERSION: {build}\n')
+    test.enterContext(patch.object(tag, 'PROJECT_ROOT', checkout))
+
+
 class TagSyntaxTests(unittest.TestCase):
     def setUp(self):
-        checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (checkout / 'apps/ios').mkdir(parents=True)
-        (checkout / 'apps/ios/project.yml').write_text(
-            'settings:\n  base:\n    MARKETING_VERSION: "1.1.0"\n    CURRENT_PROJECT_VERSION: 48\n')
-        self.enterContext(patch.object(tag, 'PROJECT_ROOT', checkout))
+        native_project(self, '1.1.0', '48')
 
     def test_three_channels_parse_version_and_build(self):
         for channel in ('alpha', 'beta', 'release'):
@@ -147,7 +151,26 @@ class OccupationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'high-water'):
             self.claim(build='202', asc=0, public=[ref('beta', build='202')])
 
+    def test_dispatch_rejects_native_mismatch_without_consuming_the_build(self):
+        native_project(self, '12.0.0', '450')
+        for version, build in [('12.0.0', '451'), ('12.0.1', '450'), ('12.0', '450')]:
+            with self.subTest(version=version, build=build), self.assertRaisesRegex(ValueError, 'project.yml'):
+                tag.claim_dispatch(self.store, version, build, self.refs(), 0, '20')
+            self.assertFalse(self.store.api.refs)
+            self.assertFalse(self.store.api.commits)
+        native_project(self, '12.0.0', '451')
+        tag.claim_dispatch(self.store, '12.0.0', '451', self.refs(), 450, '21')
+        with self.assertRaisesRegex(ValueError, 'high-water'):
+            tag.claim_dispatch(self.store, '12.0.0', '451', self.refs(), 450, '22')
+
+    def test_import_keeps_the_producer_identity_when_the_project_has_advanced(self):
+        native_project(self, '12.0.0', '451')
+        tag.claim_dispatch(self.store, '12.0.0', '450', self.refs(), 450, '20', imported=True)
+        train = tag.high_water_key(self.store.application, '12.0.0')
+        self.assertEqual(tag.previous_claim(self.store, train, self.refs(), owner=('450', '20')), 450)
+
     def test_disabled_switch_old_draft_and_import_cannot_skip_shared_order(self):
+        native_project(self, '1.2', '206')
         with patch.dict(os.environ, AEGIS_IOS_TAG_DELIVERY_CHANNELS=''):
             self.claim(build='205')
             old = 'refs/tags/candidate/ios/1.2-alpha.204'
@@ -164,6 +187,7 @@ class OccupationTests(unittest.TestCase):
                 tag.claim_dispatch(self.store, '1.2', '207', self.refs(), 208, '23')
 
     def test_dispatch_draft_excludes_only_exact_legacy_tag(self):
+        native_project(self, '1.2', '206')
         self.claim(build='205')
         old_tag = 'candidate/ios/1.2-alpha.206'
         old_ref = 'refs/tags/' + old_tag
@@ -232,6 +256,7 @@ class OccupationTests(unittest.TestCase):
         self.assertEqual(self.claim(build='202')['highWater']['previous'], '201')
 
     def test_dispatch_shares_normalized_water_and_manual_tag_leaves_export_to_enrolled_mac(self):
+        native_project(self, '1.2', '201')
         tag.claim_dispatch(self.store, '1.2', '201', self.refs(), 200, '77')
         with self.assertRaisesRegex(ValueError, 'high-water'):
             self.claim()

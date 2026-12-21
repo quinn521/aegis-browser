@@ -77,10 +77,15 @@ def source_identity(root=ROOT, *, retiring_original=False):
             'Android packaging requires a clean committed source')
     sha = git_output('-C', str(root), 'rev-parse', 'HEAD')
     tree = git_output('-C', str(root), 'rev-parse', sha + '^{tree}')
-    # 版本只来自已提交的四段产品版本，versionCode 由同一来源推导。
-    product = receipt.android_version.read_product(root / 'apps/browser')
-    version, code = receipt.android_version.coordinates(product)
-    code = str(code)
+    metadata = json.loads((root / 'apps/browser/args/android-delivery-version.json').read_text(encoding='utf-8'))
+    # Only the original producer checkout may use the old independent versionCode.
+    if retiring_original and isinstance(metadata, dict) and set(metadata) == {'versionName', 'versionCode'}:
+        version, code = metadata['versionName'], metadata['versionCode']
+        require(isinstance(version, str) and version.count('.') == 2, 'Android versionName must have three components')
+    else:
+        product = receipt.android_version.product_from_metadata(metadata)
+        version, code = receipt.android_version.coordinates(product)
+        code = str(code)
     receipt.require_version_code(version, code)
     if retiring_original or (root / '.git').exists():
         verify_bundle_shell_drivers(root, sha, retiring_original=retiring_original)
@@ -679,6 +684,8 @@ def retire_producer_output(plan):
         require(Path(git_output('-C', str(checkout), 'rev-parse', '--show-toplevel')).resolve() == checkout,
                 'Select the root of the original producer checkout')
         source = source_identity(checkout, retiring_original=True)
+        require((source['version'], source['build']) == (plan['version'], plan['build']),
+                'Original Android producer version and versionCode differ from the retirement plan')
     else:
         source = source_identity()
     key = records.allocation(archive.APPLICATION_ID, plan['version'], plan['build'])

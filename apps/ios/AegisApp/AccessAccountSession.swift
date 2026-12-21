@@ -210,7 +210,7 @@ final class AccessAccountSession: ObservableObject {
                     if supportsTCPRoutes {
                         if lastSnapshot?.periodId != result.periodId { tcpRoutes.replace(nil) }
                         var grant: AccessTCPGrant?
-                        if result.status == .active && result.freshness != .unavailable {
+                        if result.status == .active, result.freshness != .unavailable, result.availableBytes != "0" {
                             do { grant = try await fetchTCPRoutes(client, credential, result.periodId) }
                             catch AccountQueryError.unauthorized { throw AccountQueryError.unauthorized }
                             catch { grant = nil }

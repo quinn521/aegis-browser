@@ -190,6 +190,38 @@ final class AccessAccountSessionTests: XCTestCase {
         }
     }
 
+    func testFullyReservedBalanceClearsTCPRouteWithoutRequestingAnotherGrant() async throws {
+        let reads = DelayedAccountReads()
+        let client = try AccessAccountClient(origin: "https://account.example.test")
+        let link = fixtureRealityLink
+        var requests = 0
+        let session = AccessAccountSession(client: client, keychain: isolatedStore(), supportsTCPRoutes: true,
+            fetchTCPRoutes: { _, _, period in
+                requests += 1
+                return try AccessTCPCatalogue(accountId: "A", periodId: period, issuedAt: 0, expiresAt: 60_000,
+                                              nodes: [link]).validated(account: "A", period: period, since: .now)
+            }, fetch: { _, credential in try await reads.fetch(credential.token) })
+        defer { session.signOut() }
+        func respond(held: String, available: String) async {
+            await reads.started("token")
+            await reads.respond("token", with: .init(entitlementAccountId: "A", status: .active, planId: "p",
+                periodId: "current", periodStart: 0, periodEnd: 100, expiresAt: 99, quotaBytes: "10000",
+                uploadedBytes: "32", downloadedBytes: "3", usedBytes: "35", remainingBytes: "9965",
+                measuredAt: 10, receivedAt: 10, snapshotAgeMs: 0, freshness: .current,
+                heldBytes: held, availableBytes: available))
+        }
+        let bind = try XCTUnwrap(session.bind(accountID: "A", token: "token"))
+        await respond(held: "9964", available: "1")
+        await bind.value
+        XCTAssertNotNil(session.tcpRoutes.current)
+        let refresh = try XCTUnwrap(session.refresh())
+        await respond(held: "9965", available: "0")
+        await refresh.value
+        XCTAssertEqual(session.lastSnapshot?.availableBytes, "0")
+        XCTAssertEqual(requests, 1)
+        XCTAssertNil(session.tcpRoutes.current)
+    }
+
     func testPeriodChangeRetiresListenerBeforeCatalogueReturnsEvenForSameNode() async throws {
         let reads = DelayedAccountReads(), catalogueGate = DelayedAccountReads()
         let client = try AccessAccountClient(origin: "https://account.example.test")

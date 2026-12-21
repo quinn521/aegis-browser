@@ -2,11 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 import sqlite3
 import unittest
 from unittest.mock import patch
 
-from services.access_account import credentials, metering, orders, quota, settlement, store
+from services.access_account import credentials, metering, orders, quota, settlement, store, tcp_routes
 from services.access_account.panel import Panel
 from services.access_account.tests.test_credentials import CredentialFixture
 
@@ -64,6 +65,26 @@ class SettlementTest(CredentialFixture, unittest.TestCase):
             self.read()
         with self.assertRaises(store.Unavailable):
             self.issue()
+
+    def test_tcp_catalogue_pauses_while_the_remaining_balance_is_held(self):
+        self.db.executescript(Path(tcp_routes.__file__).with_suffix('.sql').read_text())
+        self.db.execute("INSERT INTO tcp_reality_nodes SELECT token_hash, account_id, 'period-A', 0, 'node' "
+                        "FROM sessions WHERE account_id='A'")
+
+        def catalogue():
+            return store.read_current(self.path, 'token-A', self.clock, project=tcp_routes.catalogue)
+
+        self.assertEqual(catalogue()['nodes'], ['node'])  # Unmanaged snapshot without hold fields.
+        self.reserve_balance()
+        self.meter.accept(dict(self.ticket, op='commit', bytes=30, complete=False))
+        data = self.read()
+        self.assertEqual((data['status'], data['freshness'], data['remainingBytes'], data['availableBytes']),
+                         ('active', 'current', '9965', '0'))
+        self.assertEqual(catalogue(), dict(accountId='A', periodId='period-A', issuedAt=self.now,
+                                           expiresAt=self.now, nodes=[]))
+        self.db.execute("UPDATE snapshots SET quota_bytes=10001 WHERE account_id='A'")
+        self.assertEqual(self.read()['availableBytes'], '1')
+        self.assertEqual(catalogue()['nodes'], ['node'])
 
     def test_uncertain_tail_is_not_billed_or_reissued_after_restart(self):
         self.reserve_balance()

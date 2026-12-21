@@ -1548,7 +1548,28 @@ class DeliveryCommandMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'allocation'):
                     delivery.source_identity(root)
 
+    def test_retirement_rejects_invalid_or_mixed_legacy_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            metadata = root / 'apps/browser/args/android-delivery-version.json'
+            metadata.parent.mkdir(parents=True)
+            legacy = {'versionName': '0.8.0', 'versionCode': '1'}
+            for invalid in ({**legacy, 'versionName': '0.8.0.1'}, {**legacy, 'versionCode': 1},
+                            {**legacy, 'versionCode': '0'}, {**legacy, 'versionCode': '2100000001'},
+                            {**legacy, 'productVersion': '12.0.0.455'}, {'versionName': '0.8.0'}):
+                metadata.write_text(json.dumps(invalid))
+                with (self.subTest(invalid=invalid),
+                      mock.patch.object(delivery, 'git_output', side_effect=['', SHA, TREE]),
+                      self.assertRaises(ValueError)):
+                    delivery.source_identity(root, retiring_original=True)
+
     def test_original_producer_retirement_before_access_core_driver(self):
+        self.check_original_producer_retirement({'versionName': '0.8.0', 'versionCode': '1'}, '0.8.0', '1')
+
+    def test_original_producer_retirement_with_product_version(self):
+        self.check_original_producer_retirement({'productVersion': '12.0.0.455'}, '12.0.0.455', '2008000455')
+
+    def check_original_producer_retirement(self, values, version, build):
         with tempfile.TemporaryDirectory() as temp:
             site = Path(temp).resolve()
             root = site / 'product'
@@ -1556,7 +1577,7 @@ class DeliveryCommandMatrix(unittest.TestCase):
             scripts.mkdir(parents=True)
             metadata = scripts.parent / 'args/android-delivery-version.json'
             metadata.parent.mkdir()
-            metadata.write_text(json.dumps({'productVersion': '12.0.0.455'}))
+            metadata.write_text(json.dumps(values))
             for name in ('build-android.sh', 'android-build-profile.sh', 'common.sh'):
                 (scripts / name).write_text('# original\n')
 
@@ -1568,9 +1589,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
             git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                 'commit', '--no-gpg-sign', '-qm', 'Pre-core producer')
             sha = git('rev-parse', 'HEAD')
-            with self.assertRaises(subprocess.CalledProcessError):
-                delivery.source_identity(root)
-            plan = simple('Package', 'Alpha', '0.8.0', '1')
+            if 'productVersion' in values:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    delivery.source_identity(root)
+            else:
+                with self.assertRaisesRegex(ValueError, 'productVersion'):
+                    delivery.source_identity(root)
+            plan = simple('Package', 'Alpha', version, build)
             record = {**plan, 'origin': {'runId': 41, 'attempt': 1, 'sourceSha': sha,
                                          'sourceTree': git('rev-parse', 'HEAD^{tree}')}}
             output = site / 'src/out/AegisAndroidDelivery-41-1'
@@ -1587,6 +1612,13 @@ class DeliveryCommandMatrix(unittest.TestCase):
                     delivery.retire_producer_output(plan)
                 self.assertTrue(output.exists())
                 (scripts / 'common.sh').write_text('# original\n')
+                for mismatch in ({'version': '0.9.0'}, {'build': '2'}):
+                    with mock.patch.dict(record, mismatch), self.assertRaisesRegex(ValueError, 'producer version'):
+                        delivery.retire_producer_output({**plan, **mismatch})
+                    self.assertTrue(output.exists())
+                with mock.patch.dict(record['origin'], sourceTree='f' * 40), self.assertRaisesRegex(ValueError, 'sealed'):
+                    delivery.retire_producer_output(plan)
+                self.assertTrue(output.exists())
                 delivery.retire_producer_output(plan)
                 self.assertFalse(output.exists())
 
@@ -3419,7 +3451,8 @@ class DeliveryCommandMatrix(unittest.TestCase):
             with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(delivery.release, '_get_run', return_value=run),
                   mock.patch.object(delivery.release, '_get_jobs', return_value=jobs),
                   mock.patch.object(delivery.signer_inputs, 'require_handoff_mount', return_value=['fixture-share', '/']),
-                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE}),
+                  mock.patch.object(delivery, 'source_identity', return_value={'sha': SHA, 'tree': TREE,
+                                                                             'version': VERSION, 'build': BUILD}),
                   mock.patch.object(delivery.release, '_store', return_value=mock.Mock(read=lambda *args: record))):
                 with self.assertRaisesRegex(ValueError, 'prove ownership'):
                     delivery.retire_producer_output(plan)

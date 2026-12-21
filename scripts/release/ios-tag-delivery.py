@@ -76,14 +76,18 @@ def groups_for(channel, environment):
     return ','.join(groups)
 
 
+def require_project_identity(version, build):
+    check = subprocess.run(
+        ['ruby', str(Path(__file__).with_name('ios-project-version.rb')), str(PROJECT_ROOT), version, build],
+        capture_output=True, text=True, timeout=15)
+    require(check.returncode == 0, 'iOS version and build must match apps/ios/project.yml')
+
+
 def admit_push(parsed, environment):
     require(parsed['kind'] == 'new', 'Old candidate tags stay on the draft path')
     channels = enabled_channels(environment.get('AEGIS_IOS_TAG_DELIVERY_CHANNELS', ''))
     require(parsed['channel'] in channels, 'Tag delivery channel is not enabled')
-    check = subprocess.run(
-        ['ruby', str(Path(__file__).with_name('ios-project-version.rb')), str(PROJECT_ROOT),
-         parsed['version'], parsed['build']], capture_output=True, text=True, timeout=15)
-    require(check.returncode == 0, 'Tag version and build must match apps/ios/project.yml')
+    require_project_identity(parsed['version'], parsed['build'])
     return {'groups': groups_for(parsed['channel'], environment)}
 
 
@@ -198,6 +202,7 @@ def claim_dispatch(store, version, build, refs, asc_max, run_id, *, triggering_r
         require(all(store.read(kind, key) is None for kind in
                     ('export-start', 'package', 'upload-start', 'upload-result', 'tag-delivery', 'tag-retired')),
                 'Build already has durable delivery state')
+        require_project_identity(version, build)
     store.create('build-high-water', f'{train}/{previous}',
                  dict(previous=str(previous), n=build, runId=run_id))
 
