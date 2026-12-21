@@ -53,18 +53,29 @@ async function setup(t: TestContext) {
   t.after(async () => { for (const model of models) model.gate.resolve(); for (const page of pages) await page.close();
     for (const instance of instances.reverse()) { await instance.app.dispose(); await instance.host.fiber.dispose(); }
     assert.equal(dirname(resolve(dataRoot)), resolve(base)); await rm(dataRoot, { recursive: true, force: true }); });
-  const open = async (storage?: Record<string, string>, contextualTitles = true) => {
+  const open = async (storage?: Record<string, string>, contextualTitles = true, uiLocale?: 'en' | 'zh-TW') => {
     const model = new TitleModel(); models.push(model);
-    const host = await startAssistantHost({ dataRoot, contextualTitles, model: { provider: 'fixture-only', model: 'fixture' },
+    const host = await startAssistantHost({ dataRoot, contextualTitles, uiLocale, model: { provider: 'fixture-only', model: 'fixture' },
       browserContext: { async prepare() { return { status: 'ready', sources: [{ id: 'page', documentId: 'doc', title: 'GTA6 官方页面', url: 'https://example.test/gta6', text: 'PRIVATE-BODY-NOT-TITLE-INPUT', capturedAt: new Date().toISOString(), truncated: false }] }; } },
       prepare(ctx) { ctx.inject(['llm'], child => child.llm.registerAdapter(['fixture-only'], model)); } });
-    const token = randomBytes(32).toString('hex'); const app = await listenAssistantApp(host, token); instances.push({ host, app });
+    const token = randomBytes(32).toString('hex'); const app = await listenAssistantApp(host, token, {uiLocale}); instances.push({ host, app });
     const page = await openAppTestPage({ origin: app.origin, token, storage }); pages.push(page);
     await page.wait(() => !!page.sessionId && !page.button('new').disabled && !page.element('status').textContent, 'contextual-title Client');
     return { host, app, page, model };
   };
   return { open, instances, pages };
 }
+
+for (const locale of ['en', 'zh-TW'] as const) test('自动标题使用当前窗口语言 ' + locale, {timeout: 30_000}, async t => {
+  const {page, model} = await (await setup(t)).open(undefined, true, locale);
+  model.gate.resolve();
+  page.edit('How do I save a page?');
+  await page.wait(() => !page.button('send').disabled, '等待发送');
+  page.button('send').click();
+  await page.wait(() => model.titles.length === 1, '等待自动标题请求');
+  assert.ok(JSON.stringify(model.titles[0]!.system).includes(locale === 'en' ? '请用English' : '请用繁體中文'));
+  assert.deepEqual(model.titles[0]!.tools, []);
+});
 
 test('official title provider uses completed answer context, persists the summary, and cold reopening does not regenerate it', { timeout: 40_000 }, async t => {
   const h = await setup(t); const first = await h.open(); const { page, model, host } = first;
@@ -166,8 +177,8 @@ for (const first of ['cancelled', 'failed'] as const) test(`the first successful
   if (first === 'cancelled') {
     await page.wait(() => !page.button('stop').hidden && page.rows('assistant').length === 1, 'initial partial answer'); page.button('stop').click();
   }
-  await page.wait(() => page.button('stop').hidden && model.calls.length === 1 && (first !== 'failed' || page.element('status').classList.contains('error')), 'initial unsuccessful turn settles', first === 'failed');
-  if (first === 'failed') assert.equal(page.element('status').classList.contains('error'), true);
+  await page.wait(() => page.button('stop').hidden && model.calls.length === 1 && (first !== 'failed' || !!page.element('messages').querySelector('.turn-notice:not([hidden])')?.textContent?.trim() && !page.element('status').classList.contains('error')), 'initial unsuccessful turn settles', first === 'failed');
+  if (first === 'failed') assert.equal(!!page.element('messages').querySelector('.turn-notice:not([hidden])')?.textContent?.trim() && !page.element('status').classList.contains('error'), true);
   assert.equal(model.titles.length, 0);
   page.edit('继续讨论GTA6的PC版本'); await page.wait(() => !page.button('send').disabled, 'successful follow-up ready', first === 'failed'); page.button('send').click();
   await page.wait(() => page.button('stop').hidden && model.calls.length === 2 && !page.element('status').classList.contains('error'), 'follow-up completed and prior error cleared', first === 'failed');
@@ -198,8 +209,8 @@ test('a failed title is retried only after a later successful answer, never imme
 for (const pin of [false, true]) test(`overlapping successful turns share one recovery title${pin ? ' and a user rename rejects its late result' : ''}`, { timeout: 35_000 }, async t => {
   const h = await setup(t); const { page, model, host } = await h.open(); model.failMain = true;
   page.edit('尚未回答的问题'); await page.wait(() => !page.button('send').disabled, 'failed seed ready'); page.button('send').click();
-  await page.wait(() => page.button('stop').hidden && model.calls.length === 1 && page.element('status').classList.contains('error'), 'failed seed settles', true);
-  assert.equal(page.element('status').classList.contains('error'), true);
+  await page.wait(() => page.button('stop').hidden && model.calls.length === 1 && !!page.element('messages').querySelector('.turn-notice:not([hidden])')?.textContent?.trim() && !page.element('status').classList.contains('error'), 'failed seed settles', true);
+  assert.equal(!!page.element('messages').querySelector('.turn-notice:not([hidden])')?.textContent?.trim() && !page.element('status').classList.contains('error'), true);
   page.edit('继续讨论GTA6'); await page.wait(() => !page.button('send').disabled, 'recovery ready', true); page.button('send').click();
   await page.wait(() => page.button('stop').hidden && model.titles.length === 1 && !page.element('status').classList.contains('error'), 'recovery title held and prior error cleared', true);
   page.edit('再说明一下'); await page.wait(() => !page.button('send').disabled, 'overlapping turn ready'); page.button('send').click();
@@ -241,7 +252,7 @@ test('a successful regenerated answer repairs an absent title without a second h
   const h = await setup(t); const { page, model, host } = await h.open(); model.failMain = true; model.gate.resolve();
   page.edit('pc版什么时候出'); await page.wait(() => !page.button('send').disabled, 'regenerated title seed ready'); page.button('send').click();
   const retry = () => page.element('messages').querySelector<HTMLButtonElement>('[aria-label="重新回答"]');
-  await page.wait(() => page.button('stop').hidden && page.element('status').classList.contains('error') && !!retry() && !retry()!.disabled, 'failed turn offers regeneration', true);
+  await page.wait(() => page.button('stop').hidden && !!page.element('messages').querySelector('.turn-notice:not([hidden])')?.textContent?.trim() && !page.element('status').classList.contains('error') && !!retry() && !retry()!.disabled, 'failed turn offers regeneration', true);
   assert.equal(model.titles.length, 0); retry()!.click();
   await page.wait(() => page.button('stop').hidden && page.element('conversation-title').textContent === 'GTA6 PC版发售时间', 'regeneration supplies the absent title', true);
   assert.equal(model.calls.length, 2); assert.equal(model.titles.length, 1);

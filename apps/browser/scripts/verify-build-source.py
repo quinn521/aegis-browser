@@ -13,7 +13,8 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from ci.candidate import (
-    BROWSER, android_dependency_digest, android_sync_architecture, committed_android_inputs, contract, git,
+    BROWSER, android_dependency_digest, android_sync_architecture, committed_android_inputs,
+    committed_android_metadata, contract, git,
     read_candidate_pin, read_committed_android_pin, verify_repository_indexes, verify_tree,
 )
 
@@ -24,17 +25,20 @@ def android_package_inputs(browser=BROWSER, *, product_commit=None):
     if product_commit is None:
         inputs = _file_android_inputs(browser)
         android_args = None
+        android_metadata = None
     else:
         if not re.fullmatch(r'[0-9a-f]{40}', product_commit):
             raise ValueError('Android 产品提交无效')
         inputs = committed_android_inputs(browser, product_commit)
         android_args = git(browser, 'show', f'{product_commit}:./args/aegis-android.gn', binary=True).decode('utf-8')
+        android_metadata = committed_android_metadata(browser, product_commit)
     with inputs as (pin, patches):
         if (not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){3}', pin['version'])
                 or not re.fullmatch(r'[0-9a-f]{40}', pin['commit'])):
             raise ValueError('Android 的 Chromium 版本或提交无效')
         header = contract.android_version_header(browser, patches)
-        version, _, label, code = contract.android_install_version(browser, header, android_args=android_args)
+        version, _, label, code = contract.android_install_version(
+            browser, header, android_args=android_args, android_metadata=android_metadata)
     return {'chromiumVersion': pin['version'], 'chromiumBase': pin['commit'],
             'patchDirectory': pin['patchDirectory'], 'productVersion': version,
             'versionName': label, 'versionCode': code}
@@ -134,7 +138,8 @@ def verify_source(source, browser=BROWSER, platform='desktop', product_commit=No
         if not item.is_file():
             continue
         relative = item.relative_to(browser / 'overlay')
-        if '.DS_Store' in relative.parts:
+        if '.DS_Store' in relative.parts or (
+                item.parent.name == '__pycache__' and item.suffix == '.pyc'):
             continue
         target = source / relative
         if not target.is_file() or item.read_bytes() != target.read_bytes():

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import ast
 import base64
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -12,6 +13,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import ANY, Mock, patch
@@ -23,6 +25,8 @@ spec.loader.exec_module(dmg)
 
 SHA = 'a' * 40
 ROOT = Path(__file__).resolve().parents[2]
+DEVELOPER_ID = f'Developer ID Application: Example ({dmg.SIGNING["DEVELOPER_ID_TEAM"]})'
+FINGERPRINT = dmg.SIGNING['DEVELOPER_ID_SHA1']
 
 
 def make_binding(checkout_root, sha, repo, _env=None, **_kw):
@@ -90,9 +94,19 @@ class MacosDmgTests(unittest.TestCase):
                 stub.parent.mkdir(parents=True)
                 stub.write_text('#!/bin/bash\n' + body + '\n')
                 stub.chmod(0o755)
+            stub_bin = caller / 'bin'
+            stub_bin.mkdir()
+            py_stub = stub_bin / 'python3'
+            py_stub.write_text(
+                '#!/bin/bash\n'
+                'if [[ "$1" == -B && "$2" == */verify-build-source.py ]]; then exit 0; fi\n'
+                f'exec "{sys.executable}" "$@"\n'
+            )
+            py_stub.chmod(0o755)
             result = subprocess.run(
                 ['/bin/bash', str(script)], cwd=caller, capture_output=True, text=True,
-                env=dict(os.environ, CHROMIUM_ROOT='chromium', DEPOT_TOOLS_DIR=str(caller / 'tools'),
+                env=dict(os.environ, PATH=f'{stub_bin}:{os.environ.get("PATH", "")}',
+                         CHROMIUM_ROOT='chromium', DEPOT_TOOLS_DIR=str(caller / 'tools'),
                          AEGIS_MAC_LOCAL_MEDIA_JOBS='1'),
             )
             self.assertEqual(result.returncode, 42, result.stderr)
@@ -178,7 +192,7 @@ class MacosDmgTests(unittest.TestCase):
             self.assertEqual(dmg.read_signed_entitlements(binary), entitlements)
 
     def test_touch_id_profile_is_bound_to_current_company_build(self):
-        team, bundle = 'ABCDE12345', 'app.gcsa.aegis'
+        team, bundle = dmg.SIGNING['DEVELOPER_ID_TEAM'], 'app.gcsa.aegis'
         app_id = f'{team}.{bundle}'
         group = app_id + '.webauthn'
         cert = b'test certificate'
@@ -224,8 +238,9 @@ class MacosDmgTests(unittest.TestCase):
                     self.assertEqual(result['renderer'], base['renderer'])
                     keychain = root / 'job.keychain-db'
                     keychain.touch()
-                    commands = dmg.sign_plan(app, env['AEGIS_MACOS_DEVELOPER_ID'], str(keychain),
-                                             False, result, fingerprint)
+                    with patch.dict(dmg.SIGNING, DEVELOPER_ID_SHA1=fingerprint):
+                        commands = dmg.sign_plan(app, env['AEGIS_MACOS_DEVELOPER_ID'], str(keychain),
+                                                 True, result, fingerprint)
                     main = next(command for command in commands if '--sign' in command and command[-1] == str(app))
                     self.assertEqual(main[main.index('--entitlements') + 1], result['app'])
                     self.assertEqual(main[main.index('--sign') + 1], fingerprint)
@@ -258,6 +273,9 @@ class MacosDmgTests(unittest.TestCase):
             for relative in ('Contents/MacOS/Browser', 'Contents/Frameworks/libcodec.dylib',
                              'Contents/Frameworks/GCSA Aegis Helper (Renderer).app/Contents/MacOS/Renderer',
                              'Contents/Frameworks/GCSA Aegis Helper (GPU).app/Contents/MacOS/GPU',
+                             'Contents/Frameworks/GCSA Aegis Helper (Aperitif Renderer).app/Contents/MacOS/Renderer',
+                             'Contents/Frameworks/GCSA Aegis Helper (Aperitif GPU).app/Contents/MacOS/GPU',
+                             'Contents/Frameworks/GCSA Aegis Helper (Aperitif Alerts).app/Contents/MacOS/Alerts',
                              'Contents/Helpers/crashpad_handler'):
                 path = app / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,7 +284,7 @@ class MacosDmgTests(unittest.TestCase):
             keychain = root / 'job.keychain-db'
             keychain.touch()
             env.update(MACOS_SIGNING_MODE='developer-id', MACOS_NOTARIZATION_SIGNING='1',
-                       AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
+                       AEGIS_MACOS_DEVELOPER_ID=DEVELOPER_ID, AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT=FINGERPRINT,
                        AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain))
             roles = []
 
@@ -275,15 +293,21 @@ class MacosDmgTests(unittest.TestCase):
                 if '--entitlements' in command:
                     path = Path(command[command.index('--entitlements') + 1])
                     self.assertEqual(plistlib.loads(path.read_bytes()), {'com.apple.security.cs.allow-jit': True})
-                    roles.append(path.name)
+                    roles.append((Path(command[-1]).name, path.name))
 
             with patch.object(dmg, 'verify_app_identity', return_value=report), \
                     patch.object(dmg, 'verify_product_repository', side_effect=make_binding):
                 receipt = dmg.package(env, inspect)
-            signing = [command for command in calls if '--force' in command]
+            signing = [command for command in calls if '--force' in command and not command[-1].endswith('.dmg')]
             self.assertTrue(all('--timestamp' in command and '--timestamp=none' not in command and
                                 command[command.index('--options') + 1] == 'runtime' for command in signing))
-            self.assertEqual(set(roles), {'app-entitlements.plist', 'helper-renderer-entitlements.plist', 'helper-gpu-entitlements.plist'})
+            self.assertCountEqual(roles, [
+                (app.name, 'app-entitlements.plist'),
+                ('GCSA Aegis Helper (Renderer).app', 'helper-renderer-entitlements.plist'),
+                ('GCSA Aegis Helper (GPU).app', 'helper-gpu-entitlements.plist'),
+                ('GCSA Aegis Helper (Aperitif Renderer).app', 'helper-renderer-entitlements.plist'),
+                ('GCSA Aegis Helper (Aperitif GPU).app', 'helper-gpu-entitlements.plist'),
+            ])
             signed = [command[-1] for command in signing]
             for relative in binaries:
                 self.assertTrue(any(path.endswith('/' + relative) for path in signed))
@@ -349,7 +373,8 @@ class MacosDmgTests(unittest.TestCase):
                     keychain = root / 'job.keychain-db'
                     keychain.touch()
                     env.update(MACOS_SIGNING_MODE='developer-id', MACOS_NOTARIZATION_SIGNING='1',
-                               AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
+                               AEGIS_MACOS_DEVELOPER_ID=DEVELOPER_ID,
+                               AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT=FINGERPRINT,
                                AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain))
 
                 observed = {}
@@ -436,6 +461,174 @@ class MacosDmgTests(unittest.TestCase):
                     with self.assertRaises(dmg.DeliveryError):
                         dmg.run_sign_commands(app, commands, runner)
                     self.assertEqual(calls, [])
+
+    def test_ad_hoc_presigned_xray_accepts_only_verified_pinned_build_identities_and_valid_manifest(self):
+        dev_id_req, legacy_req = dmg.default_build_signing_requirements()
+        self.assertEqual(dev_id_req, dmg.SIGNING['DEVELOPER_ID_REQUIREMENT'])
+        self.assertEqual(legacy_req, dmg.MAC_CORE_DEFAULT_BUILD_REQUIREMENT)
+        with self.assertRaisesRegex(dmg.DeliveryError, '临时签名'):
+            dmg.xray_provenance_verifier({'signing_mode': 'ad-hoc'}, FINGERPRINT)
+        with self.assertRaisesRegex(dmg.DeliveryError, 'Signing mode'):
+            dmg.xray_provenance_verifier({'signing_mode': 'invalid'})
+
+        real_verify = dmg.verify_framework_xray_codesign
+        locked_sha = hashlib.sha256(b'locked-presigned-xray-source').hexdigest()
+        real_read = dmg.read_notice_input
+        lock_data = json.loads(real_read(dmg.NOTICE_ROOT, dmg.MAC_CORE_LOCK))
+        lock_data['artifact']['sha256'] = locked_sha
+        fixture_lock = json.dumps(lock_data).encode()
+
+        def read_fixture(checkout_root, rel_path):
+            if rel_path == dmg.MAC_CORE_LOCK:
+                return fixture_lock
+            if rel_path == 'scripts/licenses/access-core/go-runtime.json':
+                inv = json.loads(real_read(checkout_root, rel_path))
+                inv['macosLockSha256'] = hashlib.sha256(fixture_lock).hexdigest()
+                return json.dumps(inv).encode()
+            return real_read(checkout_root, rel_path)
+
+        def setup_presigned_app(root):
+            app, env, report, calls, runner = self.package_fixture(root)
+            framework = app / 'Contents/Frameworks/GCSA Aegis Framework.framework'
+            version_dir = framework / 'Versions/158.0.8127.89'
+            (version_dir / 'Helpers').mkdir(parents=True)
+            (version_dir / 'Resources/AegisAccessCore').mkdir(parents=True)
+            (framework / 'Versions/Current').symlink_to('158.0.8127.89')
+            presigned = self.build_signed_macho64(b'presigned-xray-payload')
+            binary = version_dir / 'Helpers/xray'
+            binary.write_bytes(presigned)
+            manifest = dmg.seal_framework_xray_manifest(version_dir, locked_sha)
+            return app, env, report, calls, runner, framework, version_dir, binary, manifest
+
+        def make_resigning_runner(base_runner):
+            def _run(command):
+                if '--force' in command and Path(command[-1]).name == 'xray':
+                    Path(command[-1]).write_bytes(self.build_signed_macho64(b'adhoc-resigned-xray'))
+                base_runner(command)
+            return _run
+
+        real_subprocess_run = subprocess.run
+        codesign_calls = []
+
+        def fake_subprocess_for(predicate):
+            def _run(cmd, **kw):
+                if cmd[0] != sys.executable:
+                    return real_subprocess_run(cmd, **kw)
+                req = cmd[cmd.index('--test-requirement') + 1]
+                name = Path(cmd[-1]).name
+                codesign_calls.append((req, name))
+                return subprocess.CompletedProcess(cmd, 0 if predicate(req, name) else 1, b'', b'')
+            return _run
+
+        # Both pinned build identities (new Developer ID and legacy build cert) pass with valid manifest.
+        for label, allowed_req in (('pinned-developer-id', dev_id_req), ('legacy-build-cert', legacy_req)):
+            with self.subTest(accepted=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                app, env, report, calls, runner, _, _, _, _ = setup_presigned_app(root)
+                codesign_calls.clear()
+
+                with patch.object(dmg, 'verify_app_identity', return_value=report), \
+                        patch.object(dmg, 'verify_product_repository', side_effect=make_binding), \
+                        patch.object(dmg, 'verify_framework_xray_codesign',
+                                     side_effect=lambda vd, b, reqs=None: real_verify(vd, b, reqs, codesign_bin=sys.executable)), \
+                        patch('third_party_notices.subprocess.run',
+                              side_effect=fake_subprocess_for(lambda req, _name, target=allowed_req: req == target)), \
+                        patch('third_party_notices.read', side_effect=read_fixture), \
+                        patch.object(dmg, 'read_notice_input', side_effect=read_fixture):
+                    receipt = dmg.package(env, make_resigning_runner(runner))
+                self.assertEqual(receipt['signingMode'], 'ad-hoc')
+                self.assertTrue(calls)
+                self.assertIn((allowed_req, 'xray'), codesign_calls)
+                self.assertIn((allowed_req, 'GCSA Aegis Framework.framework'), codesign_calls)
+
+        # Unauthenticated signer and split signature (xray != framework pin) are rejected before signing.
+        for label, predicate in (
+            ('unauthenticated-cert', lambda _req, _name: False),
+            ('split-pin-xray-vs-framework',
+             lambda req, name: (req == dev_id_req and name == 'xray') or
+                               (req == legacy_req and name.endswith('.framework'))),
+        ):
+            with self.subTest(rejected_signer=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                app, env, report, calls, runner, _, _, _, _ = setup_presigned_app(root)
+                with patch.object(dmg, 'verify_app_identity', return_value=report), \
+                        patch.object(dmg, 'verify_product_repository', side_effect=make_binding), \
+                        patch.object(dmg, 'verify_framework_xray_codesign',
+                                     side_effect=lambda vd, b, reqs=None: real_verify(vd, b, reqs, codesign_bin=sys.executable)), \
+                        patch('third_party_notices.subprocess.run', side_effect=fake_subprocess_for(predicate)), \
+                        patch('third_party_notices.read', side_effect=read_fixture), \
+                        patch.object(dmg, 'read_notice_input', side_effect=read_fixture):
+                    with self.assertRaisesRegex(ValueError, 'no authenticated signing provenance'):
+                        dmg.package(env, runner)
+                    self.assertEqual(calls, [])
+                    with self.assertRaisesRegex(dmg.DeliveryError, 'no authenticated signing provenance'):
+                        dmg.run_sign_commands(
+                            app, dmg.sign_plan(app, '-'), runner,
+                            allow_presigned=True,
+                            signed_provenance_verifier=dmg.xray_provenance_verifier({'signing_mode': 'ad-hoc'}),
+                        )
+                    self.assertEqual(calls, [])
+
+        # Missing, stale, malformed, or incomplete manifests are rejected even when codesign accepts pinned cert.
+        def mutate_manifest(kind, path):
+            if kind == 'missing':
+                path.unlink()
+                return
+            if kind == 'invalid-json':
+                path.write_text('{not-json', encoding='utf-8')
+                return
+            data = json.loads(path.read_text('utf-8'))
+            if kind == 'wrong-binary-sha':
+                data['binarySha256'] = '0' * 64
+            elif kind == 'wrong-source-sha':
+                data['sourceArtifactSha256'] = 'f' * 64
+            elif kind == 'missing-source-sha':
+                data.pop('sourceArtifactSha256')
+            elif kind == 'flag-false':
+                data['exclusiveLoopbackTcp'] = False
+            elif kind == 'legacy-binary-path':
+                data['binaryPath'] = '/tmp/xray'
+            elif kind == 'wrong-schema':
+                data['schemaVersion'] = 1
+            path.write_text(json.dumps(data), encoding='utf-8')
+
+        for kind in ('missing', 'invalid-json', 'wrong-binary-sha', 'wrong-source-sha',
+                     'missing-source-sha', 'flag-false', 'legacy-binary-path', 'wrong-schema'):
+            with self.subTest(invalid_manifest=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                app, env, report, calls, runner, _, _, _, manifest = setup_presigned_app(root)
+                mutate_manifest(kind, manifest)
+                codesign_calls.clear()
+                with patch.object(dmg, 'verify_app_identity', return_value=report), \
+                        patch.object(dmg, 'verify_product_repository', side_effect=make_binding), \
+                        patch.object(dmg, 'verify_framework_xray_codesign',
+                                     side_effect=lambda vd, b, reqs=None: real_verify(vd, b, reqs, codesign_bin=sys.executable)), \
+                        patch('third_party_notices.subprocess.run',
+                              side_effect=fake_subprocess_for(lambda req, _name: req == dev_id_req)), \
+                        patch('third_party_notices.read', side_effect=read_fixture), \
+                        patch.object(dmg, 'read_notice_input', side_effect=read_fixture):
+                    with self.assertRaises(ValueError):
+                        dmg.package(env, runner)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(codesign_calls, [])
+
+        # Production developer-id mode keeps the stricter subject.CN-pinned requirement (not relaxed).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            _, _, _, _, _, _, version_dir, binary, _ = setup_presigned_app(root)
+            dev_verifier = dmg.xray_provenance_verifier(
+                {'signing_mode': 'developer-id', 'identity': DEVELOPER_ID}, FINGERPRINT
+            )
+            seen = []
+            with patch.object(dmg, 'verify_framework_xray_codesign',
+                              side_effect=lambda vd, b, reqs=None: (seen.extend(reqs or ()), real_verify(vd, b, reqs, codesign_bin=sys.executable))), \
+                    patch('third_party_notices.subprocess.run',
+                          side_effect=fake_subprocess_for(lambda req, _name: req == dev_id_req)):
+                with self.assertRaisesRegex(ValueError, 'no authenticated signing provenance'):
+                    dev_verifier(version_dir, binary)
+            self.assertNotIn(dev_id_req, seen)
+            self.assertEqual(seen[0], legacy_req)
+            self.assertIn(f'certificate leaf[subject.CN] = "{DEVELOPER_ID}"', seen[1])
 
     def test_failed_packaging_retains_only_its_own_staging_for_diagnosis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -666,9 +859,9 @@ class MacosDmgTests(unittest.TestCase):
                 _, d_env, d_report, d_calls, d_runner = self.package_fixture(root / label)
                 d_env.update(
                     MACOS_SIGNING_MODE='developer-id',
-                    AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
+                    AEGIS_MACOS_DEVELOPER_ID=DEVELOPER_ID,
                     AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain),
-                    AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT='C' * 40,
+                    AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT=FINGERPRINT,
                     **extra,
                 )
                 with self.subTest(case=label), self.fake_verifier(d_report):
@@ -743,11 +936,10 @@ class MacosDmgTests(unittest.TestCase):
             helper.mkdir(parents=True)
             keychain = root / 'developer-id.keychain-db'
             keychain.touch()
-            fingerprint = 'C' * 40
+            env.pop('MACOS_SIGNING_MODE')
             env.update(GITHUB_ACTIONS='true', GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA=SHA,
-                       MACOS_SIGNING_MODE='developer-id',
-                       AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)',
-                       AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain), AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT=fingerprint)
+                       AEGIS_MACOS_DEVELOPER_ID=DEVELOPER_ID,
+                       AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain), AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT=FINGERPRINT)
             def inspect_dev_id(command):
                 if command[0].endswith('hdiutil'):
                     staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
@@ -756,25 +948,48 @@ class MacosDmgTests(unittest.TestCase):
                     self.assertIn(b'https://github.com/quinn521/aegis-browser/issues', notices_bytes)
                     self.assertIn(b'FFmpeg linking mode: non-component build', notices_bytes)
                 return runner(command)
-            with self.fake_verifier(report):
+            roles = {role: role + '.plist' for role in ('app', 'renderer', 'gpu')}
+            with self.fake_verifier(report), patch.object(dmg, 'signing_entitlements', return_value=nullcontext(roles)):
                 receipt = dmg.package(env, runner=inspect_dev_id)
-            self.assertEqual(receipt['signingCertificateSha1'], fingerprint)
+            self.assertEqual(receipt['signingCertificateSha1'], FINGERPRINT)
+            self.assertEqual(receipt['signingMode'], 'developer-id')
+            self.assertTrue(receipt['notarizationSigning'])
             signing = [call for call in calls if '--sign' in call]
-            self.assertEqual(len(signing), 2)
+            self.assertEqual(len(signing), 3)
+            self.assertEqual(Path(signing[-1][-1]).name, receipt['dmg']['name'])
             for call in signing:
-                self.assertIn('--keychain', call)
-                self.assertEqual(call[call.index('--sign') + 1], fingerprint)
+                self.assertIn('--timestamp', call)
+                self.assertEqual(call[call.index('--sign') + 1], FINGERPRINT)
                 self.assertEqual(call[call.index('--keychain') + 1], str(keychain))
-            final_check = next(call for call in calls if '--test-requirement' in call)
-            requirement = final_check[final_check.index('--test-requirement') + 1]
-            self.assertIn(f'certificate leaf = H"{fingerprint}"', requirement)
-            self.assertIn('certificate leaf[subject.CN] = "Developer ID Application: Example (ABCDE12345)"', requirement)
+            checks = [call for call in calls if '--test-requirement' in call]
+            self.assertEqual([call[-1] for call in checks], [call[-1] for call in signing[1:]])
+            for check in checks:
+                requirement = check[check.index('--test-requirement') + 1]
+                self.assertIn(f'certificate leaf = H"{FINGERPRINT}"', requirement)
+                self.assertIn(f'certificate leaf[subject.CN] = "{DEVELOPER_ID}"', requirement)
+                self.assertIn(f'certificate leaf[subject.OU] = "{dmg.SIGNING["DEVELOPER_ID_TEAM"]}"', requirement)
+
+    def test_developer_id_rejects_missing_or_replaced_fingerprint_and_downgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            app, env, _, calls, runner = self.package_fixture(root)
+            keychain = root / 'job.keychain-db'
+            keychain.touch()
+            env.update(MACOS_SIGNING_MODE='developer-id', AEGIS_MACOS_DEVELOPER_ID=DEVELOPER_ID,
+                       AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain))
+            for change in ({}, {'AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT': 'C' * 40},
+                           {'AEGIS_MACOS_DEVELOPER_ID_FINGERPRINT': FINGERPRINT, 'MACOS_NOTARIZATION_SIGNING': '0'}):
+                with self.subTest(change=change), self.assertRaises(dmg.DeliveryError):
+                    dmg.package({**env, **change}, runner=runner)
+            self.assertFalse(Path(env['MACOS_OUTPUT_DIR']).exists())
+            self.assertEqual(calls, [])
+            with self.assertRaises(dmg.DeliveryError):
+                dmg.sign_plan(app, DEVELOPER_ID, str(keychain), fingerprint=FINGERPRINT)
 
     def test_developer_id_without_verified_keychain_cannot_sign(self):
         with tempfile.TemporaryDirectory() as directory:
             app, env, report, calls, runner = self.package_fixture(Path(directory).resolve())
-            env.update(MACOS_SIGNING_MODE='developer-id',
-                       AEGIS_MACOS_DEVELOPER_ID='Developer ID Application: Example (ABCDE12345)')
+            env.update(MACOS_SIGNING_MODE='developer-id', AEGIS_MACOS_DEVELOPER_ID=DEVELOPER_ID)
             with self.fake_verifier(report), self.assertRaisesRegex(dmg.DeliveryError, 'keychain'):
                 dmg.package(env, runner=runner)
             self.assertEqual(calls, [])
@@ -783,6 +998,9 @@ class MacosDmgTests(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
         self.assertIn('AEGIS_MACOS_SIGNING_KEYCHAIN: ${{ steps.identity.outputs.keychain }}',
                       workflow)
+        self.assertIn('default: developer-id', workflow)
+        self.assertIn("success() && inputs.signing_mode != ''", workflow)
+        self.assertEqual(workflow.split('\n  internal-dmg:\n', 1)[1].count('MACOS_SIGNING_MODE: ad-hoc'), 2)
 
     def test_access_plan_reuses_existing_self_hosted_label_and_skips_dmg(self):
         plan = dmg.normalize(environment())
@@ -1030,6 +1248,163 @@ class VerificationContextTests(unittest.TestCase):
             self.assertEqual(result_full.returncode, 0, result_full.stdout)
             self.assertEqual(result_full.stdout.splitlines()[0], 'synth= actions=true')
 
+    def test_wrappers_default_to_ad_hoc_only_outside_actions_and_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix='aegis-dmg-wrappers-') as directory:
+            root = Path(directory).resolve()
+            subprocess.run(['git', 'init', '-q', str(root)], check=True)
+            release = root / 'scripts/release'
+            browser_scripts = root / 'apps/browser/scripts'
+            release.mkdir(parents=True)
+            browser_scripts.mkdir(parents=True)
+            for name in ('macos-internal-dmg.sh', 'macos-rebuild-dmg.sh'):
+                shutil.copy2(ROOT / 'scripts/release' / name, release / name)
+            subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(root), '-c', 'user.name=T', '-c', 'user.email=t@example.invalid',
+                            'commit', '-qm', 'init'], check=True)
+            app_root = root / 'build'
+            (app_root / 'Aegis Browser.app/Contents/MacOS').mkdir(parents=True)
+            (app_root / 'Aegis Browser.app/Contents/Info.plist').touch()
+            src = root / 'chromium/src'
+            (src / 'chrome').mkdir(parents=True)
+            (src / 'chrome/BUILD.gn').touch()
+            (src / 'build').mkdir()
+            tools = root / 'tools'
+            tools.mkdir()
+            (tools / 'python3').write_text(
+                '#!/bin/bash\nprintf "mode=%s synth=%s actions=%s\\n" '
+                '"${MACOS_SIGNING_MODE:-}" "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" "${GITHUB_ACTIONS:-}"\n'
+            )
+            (tools / 'df').write_text(
+                "#!/bin/bash\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n"
+                "fixture 99999999 0 99999999 0%% /\\n'\n"
+            )
+            for tool in ('gn', 'autoninja'):
+                (tools / tool).write_text('#!/bin/bash\nexit 0\n')
+            build_release = browser_scripts / 'build-release.sh'
+            build_release.write_text('#!/bin/bash\nprintf "args=[%s] mode=%s\\n" "$*" "${MACOS_SIGNING_MODE:-}"\n')
+            for script in (tools / 'python3', tools / 'df', tools / 'gn', tools / 'autoninja', build_release):
+                script.chmod(0o700)
+
+            stripped = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith('GITHUB_') and k not in (
+                    'RUNNER_ENVIRONMENT', 'AEGIS_SYNTHETIC_GITHUB_ENV',
+                    'MACOS_SIGNING_MODE', 'AEGIS_MACOS_REHEARSAL_SIGNING_MODE',
+                )
+            }
+            int_base = dict(stripped, PATH=f'{tools}:/usr/bin:/bin', AEGIS_MACOS_APP_ROOT=str(app_root))
+            reb_base = {
+                'HOME': str(root), 'PATH': f'{tools}:/usr/bin:/bin',
+                'CHROMIUM_ROOT': str(src.parent), 'DEPOT_TOOLS_DIR': str(tools),
+            }
+            real_gha = {
+                'GITHUB_ACTIONS': 'true',
+                'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                'GITHUB_EVENT_NAME': 'workflow_dispatch',
+                'GITHUB_SHA': SHA,
+                'GITHUB_RUN_ID': '123',
+                'GITHUB_RUN_ATTEMPT': '1',
+                'RUNNER_ENVIRONMENT': 'self-hosted',
+            }
+
+            internal_cases = (
+                ('local-empty', {}, 0, 'mode=ad-hoc synth=1 actions='),
+                ('local-3-meta-only', {
+                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_EVENT_NAME': 'workflow_dispatch',
+                    'GITHUB_SHA': SHA,
+                }, 0, 'mode=ad-hoc synth= actions='),
+                ('local-actions-false', {'GITHUB_ACTIONS': 'false'}, 0, 'mode=ad-hoc synth=1 actions='),
+                ('local-synthetic-flag', {'AEGIS_SYNTHETIC_GITHUB_ENV': '1'}, 0, 'mode=ad-hoc synth=1 actions='),
+                ('local-explicit-devid', {'MACOS_SIGNING_MODE': 'developer-id'}, 0, 'mode=developer-id synth=1 actions='),
+                ('actions-default', real_gha, 0, 'mode=developer-id synth= actions=true'),
+                ('actions-ignores-rehearsal-var', {**real_gha, 'AEGIS_MACOS_REHEARSAL_SIGNING_MODE': 'ad-hoc'},
+                 0, 'mode=developer-id synth= actions=true'),
+                ('actions-explicit-adhoc', {**real_gha, 'MACOS_SIGNING_MODE': 'ad-hoc'},
+                 0, 'mode=ad-hoc synth= actions=true'),
+                ('actions-missing-sha-no-downgrade', {k: v for k, v in real_gha.items() if k != 'GITHUB_SHA'},
+                 0, 'mode=developer-id synth=1 actions='),
+                ('actions-missing-run-id-no-downgrade',
+                 {k: v for k, v in real_gha.items() if k not in ('GITHUB_RUN_ID', 'RUNNER_ENVIRONMENT')},
+                 0, 'mode=developer-id synth= actions=true'),
+                ('actions-zero-run-id-no-downgrade',
+                 {**real_gha, 'GITHUB_RUN_ID': '0', 'RUNNER_ENVIRONMENT': ''},
+                 0, 'mode=developer-id synth= actions=true'),
+                ('actions-zero-attempt-no-downgrade',
+                 {**real_gha, 'GITHUB_RUN_ATTEMPT': '0', 'RUNNER_ENVIRONMENT': ''},
+                 0, 'mode=developer-id synth= actions=true'),
+                ('actions-synthetic-flag-no-downgrade', {**real_gha, 'AEGIS_SYNTHETIC_GITHUB_ENV': '1'},
+                 0, 'mode=developer-id synth=1 actions=true'),
+                ('actions-stripped-flag-with-run-id', {'GITHUB_RUN_ID': '123'},
+                 0, 'mode=developer-id synth=1 actions='),
+                ('actions-stripped-flag-with-runner-env', {'RUNNER_ENVIRONMENT': 'self-hosted'},
+                 0, 'mode=developer-id synth=1 actions='),
+                ('invalid-mode', {'MACOS_SIGNING_MODE': 'bogus'}, 2, 'Unsupported DMG signing mode: bogus'),
+            )
+            for idx, (label, extra, rc, expected) in enumerate(internal_cases):
+                with self.subTest(internal=label):
+                    env = dict(int_base, **extra, MACOS_OUTPUT_DIR=str(root / f'int-out-{idx}'))
+                    res = subprocess.run(
+                        ['/bin/bash', str(release / 'macos-internal-dmg.sh'), '0.8.0', 'arm64'],
+                        env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+                    )
+                    self.assertEqual(res.returncode, rc, res.stdout + res.stderr)
+                    line = (res.stdout if rc == 0 else res.stderr).splitlines()[0]
+                    self.assertEqual(line, expected)
+
+            rebuild_cases = (
+                ('local-empty', {}, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                ('local-3-meta-only', {
+                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_EVENT_NAME': 'workflow_dispatch',
+                    'GITHUB_SHA': SHA,
+                }, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                ('local-actions-false', {'GITHUB_ACTIONS': 'false'}, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                ('local-explicit-devid', {'MACOS_SIGNING_MODE': 'developer-id'}, 'args=[] mode=developer-id'),
+                ('actions-default', real_gha, 'args=[] mode='),
+                ('actions-explicit-adhoc', {**real_gha, 'MACOS_SIGNING_MODE': 'ad-hoc'}, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                ('actions-missing-sha-no-downgrade', {k: v for k, v in real_gha.items() if k != 'GITHUB_SHA'},
+                 'args=[] mode='),
+                ('actions-missing-run-id-no-downgrade', {'GITHUB_ACTIONS': 'true'}, 'args=[] mode='),
+                ('actions-zero-run-id-no-downgrade', {'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': '0'}, 'args=[] mode='),
+                ('actions-synthetic-flag-no-downgrade', {**real_gha, 'AEGIS_SYNTHETIC_GITHUB_ENV': '1'}, 'args=[] mode='),
+                ('actions-stripped-flag-with-run-id', {'GITHUB_RUN_ID': '123'}, 'args=[] mode='),
+                ('actions-stripped-flag-with-runner-env', {'RUNNER_ENVIRONMENT': 'github-hosted'}, 'args=[] mode='),
+            )
+            for label, extra, expected in rebuild_cases:
+                with self.subTest(rebuild=label):
+                    res = subprocess.run(
+                        ['/bin/bash', str(release / 'macos-rebuild-dmg.sh'), '0.8.0', 'arm64'],
+                        env=dict(reb_base, **extra), text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout)
+                    self.assertEqual(res.stdout.splitlines()[-1], expected)
+
+            # Confirm incomplete Actions / local-explicit developer-id envs are rejected by provenance verification.
+            for label, env_map, pattern in (
+                ('local-explicit-devid', {
+                    'AEGIS_SYNTHETIC_GITHUB_ENV': '1',
+                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_SHA': SHA,
+                }, 'Synthesized local GitHub'),
+                ('actions-missing-sha', {
+                    'AEGIS_SYNTHETIC_GITHUB_ENV': '1',
+                    'GITHUB_RUN_ID': '123',
+                    'GITHUB_RUN_ATTEMPT': '1',
+                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_SHA': SHA,
+                }, 'Synthesized local GitHub'),
+                ('actions-zero-run-id', {**real_gha, 'GITHUB_RUN_ID': '0'}, 'GITHUB_RUN_ID'),
+                ('actions-stripped-flag', {k: v for k, v in real_gha.items() if k != 'GITHUB_ACTIONS'},
+                 'GitHub Actions workflow checkout'),
+            ):
+                with self.subTest(provenance=label):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        dmg.verify_github_actions_checkout_repository(
+                            root, SHA, 'quinn521/aegis-browser', env_map, expected_root=root,
+                        )
+
     def check_context(self, separate_product):
         # Execute a real Node verifier boundary from a real, separate Git
         # checkout. The fixture models source-root sensitivity without building
@@ -1097,7 +1472,15 @@ console.log(JSON.stringify({verified:true, localCandidate:true, source:{root:{sh
 
 
 class BuildLifecycleLockTests(unittest.TestCase):
-    def exercise_rebuild(self, package_status, ad_hoc_cd=False, developer_id=False, stable_input=False):
+    def exercise_rebuild(
+        self,
+        package_status,
+        ad_hoc_cd=False,
+        developer_id=False,
+        stable_input=False,
+        github_actions=False,
+        extra_env=None,
+    ):
         with tempfile.TemporaryDirectory(prefix='aegis-dmg-lock-') as directory:
             root = Path(directory).resolve()
             browser = root / 'apps/browser'
@@ -1137,12 +1520,31 @@ for ((i=1; i<=$#; ++i)); do
 done
 ''',
                 depot / 'df': "#!/bin/bash\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted\\nfixture 99999999 0 99999999 0%% /\\n'\n",
+                browser / 'scripts/verify-build-source.py': '''
+import os
+import subprocess
+import sys
+if sys.argv[1:] != ['--source', os.path.join(os.environ['CHROMIUM_ROOT'], 'src')]:
+    raise SystemExit(95)
+subprocess.run(['/bin/bash', '-c', 'source "$FAKE_DEPOT/check-lock" source'], check=True)
+''',
+                browser / 'scripts/verify-file-viewer-resources.py': '''
+import os
+import subprocess
+import sys
+out = os.environ['FAKE_OUT']
+src = os.path.join(os.environ['CHROMIUM_ROOT'], 'src')
+if sys.argv[1:] != ['--product', '--src', src, '--out', out, os.path.join(out, 'Aegis Browser.app')]:
+    raise SystemExit(94)
+subprocess.run(['/bin/bash', '-c', 'source "$FAKE_DEPOT/check-lock" resources'], check=True)
+''',
                 browser / 'scripts/sign-chromium-app.sh': '#!/bin/bash\nsource "$FAKE_DEPOT/check-lock" sign\n',
                 release / 'macos-internal-dmg.sh': '''#!/bin/bash
 set -euo pipefail
 source "$FAKE_DEPOT/check-lock" package
 [[ "$(cat "$FAKE_OUT/.aegis/build.lock/package-owner")" == "$AEGIS_MACOS_BUILD_LOCK_PID" ]]
 kill -0 "$AEGIS_MACOS_BUILD_LOCK_PID"
+[[ "${MACOS_SIGNING_MODE:-}" == "$FAKE_EXPECTED_SIGNING_MODE" ]] || exit 96
 exit "$FAKE_PACKAGE_STATUS"
 ''',
             }
@@ -1164,13 +1566,39 @@ exit "$FAKE_PACKAGE_STATUS"
                 'FAKE_PHASE_LOG': str(log),
                 'FAKE_PACKAGE_STATUS': str(package_status),
             }
+            if github_actions:
+                env.update(
+                    GITHUB_ACTIONS='true',
+                    GITHUB_REPOSITORY='quinn521/aegis-browser',
+                    GITHUB_EVENT_NAME='workflow_dispatch',
+                    GITHUB_SHA=SHA,
+                    GITHUB_RUN_ID='123',
+                    GITHUB_RUN_ATTEMPT='1',
+                    RUNNER_ENVIRONMENT='self-hosted',
+                )
             if developer_id:
+                env['MACOS_SIGNING_MODE'] = 'developer-id'
+            if extra_env:
+                env.update(extra_env)
+            in_actions = (
+                env.get('GITHUB_ACTIONS') == 'true'
+                or bool(env.get('GITHUB_RUN_ID'))
+                or bool(env.get('GITHUB_RUN_ATTEMPT'))
+                or env.get('RUNNER_ENVIRONMENT') in ('github-hosted', 'self-hosted')
+            )
+            effective_mode = (
+                'ad-hoc' if ad_hoc_cd
+                else (env.get('MACOS_SIGNING_MODE') or ('developer-id' if in_actions else 'ad-hoc'))
+            )
+            env['FAKE_EXPECTED_SIGNING_MODE'] = effective_mode
+            expects_developer_id = not stable_input and effective_mode == 'developer-id'
+            if expects_developer_id:
                 shutil.copyfile(ROOT / 'scripts/release/macos-developer-id.py', release / 'macos-developer-id.py')
-                fingerprint = 'A' * 40
-                public_name = 'Developer ID Application: GCSA (R3JK7R29AC)'
+                fingerprint = FINGERPRINT
+                public_name = DEVELOPER_ID
                 keychain = root / 'job.keychain-db'
                 keychain.touch()
-                env.update(MACOS_SIGNING_MODE='developer-id', AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain),
+                env.update(AEGIS_MACOS_SIGNING_KEYCHAIN=str(keychain),
                            AEGIS_MACOS_DEVELOPER_ID=public_name)
                 security = depot / 'security'
                 security.write_text(f'#!/bin/bash\n[[ "$5" == "{keychain}" ]] || exit 90\n'
@@ -1197,8 +1625,8 @@ exit "$FAKE_PACKAGE_STATUS"
                 self.fail(f'Build lock fixture exceeded {error.timeout}s for package status '
                           f'{package_status}; completed lock checks: {completed}\n{output}')
             self.assertEqual(result.returncode, package_status, result.stdout)
-            phases = ['gn', 'begin', 'compile']
-            if platform.system() == 'Darwin' and not (ad_hoc_cd or stable_input):
+            phases = ['source', 'gn', 'begin', 'compile', 'resources']
+            if platform.system() == 'Darwin' and expects_developer_id:
                 phases.append('sign')
             phases.append('finalize')
             if not stable_input:
@@ -1213,8 +1641,18 @@ exit "$FAKE_PACKAGE_STATUS"
             uname.write_text('#!/bin/bash\n: > "${0%/*}/uname-invoked"\nexit 87\n')
             uname.chmod(0o700)
             with patch.dict(os.environ, {'PATH': str(ambient) + os.pathsep + os.environ['PATH']}):
-                self.exercise_rebuild(0)
+                self.exercise_rebuild(0, github_actions=True)
             self.assertFalse((ambient / 'uname-invoked').exists())
+
+    def test_local_non_actions_rebuild_defaults_to_ad_hoc_and_releases_lock(self):
+        self.exercise_rebuild(0)
+        self.exercise_rebuild(23)
+
+    def test_actions_rebuild_allows_explicit_ad_hoc_override(self):
+        self.exercise_rebuild(0, github_actions=True, extra_env={'MACOS_SIGNING_MODE': 'ad-hoc'})
+
+    def test_incomplete_actions_rebuild_does_not_silently_downgrade_to_ad_hoc(self):
+        self.exercise_rebuild(0, extra_env={'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': '0'})
 
     @unittest.skipUnless(platform.system() == 'Darwin', 'macOS fixed signing only')
     def test_ad_hoc_cd_packages_without_the_fixed_certificate(self):
@@ -1232,7 +1670,7 @@ exit "$FAKE_PACKAGE_STATUS"
             startup = Path(directory) / 'bash-env'
             startup.write_text('printf "Unexpected ambient Bash startup\\n" >&2\nexit 86\n')
             with patch.dict(os.environ, {'BASH_ENV': str(startup)}):
-                self.exercise_rebuild(23)
+                self.exercise_rebuild(23, github_actions=True)
 
 
 class WorkflowContractTests(unittest.TestCase):

@@ -10,7 +10,15 @@ no panel writes and never sends panel credentials or client identifiers to the b
 ## Run with controlled accounts
 
 Use Python 3.11 and SQLite 3.37 or later. Initialize a private database with
-`umask 077; sqlite3 accounts.sqlite < services/access_account/schema.sql`.
+`umask 077; python3 -m services.access_account.init_db accounts.sqlite`.
+
+新库使用 SQLite WAL，计量写入仍使用 FULL 同步。数据库放在同一台主机的私有本地目录，
+服务需要能创建和访问同目录的 `-wal`、`-shm` 文件。在线备份使用 SQLite 的
+`.backup`，不可只复制主文件。不要在旧库重跑建表脚本。旧库先停写、备份并校验，
+再单独切换日志模式，确认 `PRAGMA journal_mode` 返回 `wal`。如需回退，先停止所有连接，
+用单一维护连接执行 `PRAGMA wal_checkpoint(TRUNCATE)`，确认无忙锁后再执行
+`PRAGMA journal_mode=DELETE` 并核对结果。
+
 For each test account, a trusted operator creates an `accounts` row, generates
 a separate session with `secrets.token_urlsafe(32)`, and inserts
 `hashlib.sha256(token.encode("ascii")).digest()` as the `sessions.token_hash`
@@ -285,6 +293,37 @@ authority to respond. Revocation, exhaustion, expiry, or failure to obtain
 a current authorization closes the stream. This periodic check has bounded
 latency. Byte-exact transfer cutoff and settlement are tracked separately.
 
+### iOS 模拟器的账户网页与撤销验收
+
+用下文的原版客户端和计量服务端，在 Mac 上启动隔离节点。回执路径应为新文件。
+
+```sh
+python3 -m services.access_account.tests.wire.native --client /path/to/xray-stock \
+  --server /path/to/xray-quota --enforce-quota --receipt /path/to/new-native-receipt.json
+```
+
+仅向临时模拟器导入程序返回的测试根证书。将临时环境文件中的 `AEGIS_S3_*` 变量传给测试进程
+（用 xcodebuild 时加 `TEST_RUNNER_` 前缀），不要打印或保存令牌。
+在 AegisTests 的 AccessAccountSessionTests 中分别运行下列用例，每项使用新节点和新回执。
+
+- `testControlledWebKitUsesSeparateAccountLeases` 使用三个窗口。两个普通窗口共享本地存储标记，
+  私密窗口看不到该标记。依次撤销私密、普通凭据后分别重试。回执应有四次成功的
+  `/page` 请求，两账户分别计量。
+- `testIndependentCoreStopRejectsOldPageAndRecovers` 还需要已验证的内嵌内核和同一临时环境中的
+  `AEGIS_ACCESS_LOCAL_V2RAY_LIVE`、`AEGIS_ACCESS_LOCAL_V2RAY_CONFIG`、`AEGIS_ACCESS_PAGE_URL`。
+  由测试直接停止内核，旧入口必须拒绝请求，重新准备后才能加载。回执应有两次成功的
+  `/page` 请求。保留测试域名只在隔离节点内映射到回环地址，不修改系统解析配置。
+
+另起一个隔离节点，用同样的内核变量单独运行
+`AegisTests/AccessHostRecoveryWebKitTests/testIsolatedTabRetryThroughMeteredCore`。
+测试先让原网络入口停止服务，确认产品在原标签上允许重试，再从该标签发起代理重试。
+成功时应切换到禁止直连回退的网站数据存储，目标端只收到一次成功的 `/page` 请求。
+这项测试调用浏览器的重试方法，未模拟真机点按。
+
+等待旧流关闭后终止节点进程，核对每条连接的 `initialPeer` 均为真，包括只有 TLS 握手的预连接。
+每次 HTTP 请求都应返回 200，且 `xrayPeer` 与 `clean` 均为真。检查无未关闭或不完整的流。
+这些测试未覆盖真机上原标签的失败页重试、内核意外崩溃或正式订阅签发。
+
 ## Metering a managed Xray node
 
 The metered profile uses the authenticated VLESS client on the REALITY server
@@ -309,6 +348,22 @@ Freedom TCP outbound. Use a dedicated process for this profile. Its paid
 connections use the instrumented writers even on hosts that support kernel
 splice. Keep mux, fragmentation, outbound chaining and address overrides
 disabled for this profile.
+### 与 3X-UI 核对用户流量
+
+启用计量的 Vision 连接在实际写入时更新用户上下行统计。分发器提前读取的字节、
+限额截断的尾部和填充均不计入用户用量。未启用计量的连接沿用 Xray 原有统计。
+对账时按同一账户、周期比较用户计数，不能用整个入站或网卡的流量代替。
+
+3X-UI 3.11.0 首次采样只记录基线。启动后先用独立对照账户确认面板能观察到新增量，
+再开始计费验收。检查重启后生成的配置仍保留 Vision。若面板在移除用户时重启整个
+内核，还须检查另一账户原连接是否仍然可用。面板异步采样不能替代节点的实时额度检查。
+
+启用强制额度检查时，旧连接在绑定目标、写入、取得预留后和空闲轮询时核对原入站用户。
+内核移除用户或同名重建后，旧连接失效。验收时同时保留一个其他账户的连接，
+核对活动流、空闲流、新连接、确认字节和未结预留。面板操作必须实际传递给运行中的内核。
+仅修改面板数据库不能撤销旧连接。若内核被强制重启，仍需核查缺失的结束记录，
+不得将未收到终态的流直接标为完成或退还未知字节。
+
 The build helper reads the pinned commit from an upstream Git checkout,
 applies the writer changes in a new directory, and runs adapter tests:
 
@@ -525,8 +580,20 @@ python3 -m services.access_account.quota --database /private/access/accounts.sql
 `confirmedBytes` is confirmed traffic under quota execution. `heldBytes`
 includes allocations whose final progress is still unknown. `releasedBytes`
 is the known unused allocation. `grantedBytes` is the historical sum of all
-three. The existing entitlement response publishes confirmed used and remaining
-bytes. Use the existing confirmed controlled-order redemption to add quota.
+three.
+
+### 预留与授权余额
+
+托管结算的权益响应新增成对的十进制字符串 `heldBytes` 和 `availableBytes`。
+`usedBytes` 只计已确认流量，`remainingBytes` 保留旧版的账面余额含义。
+`status=active` 表示未过期且账面余额为正。当前可授权字节为账面余额减预留，
+最低为零，过期或耗尽同样为零。旧版客户端仍可读取账面余额，实际准入以服务端为准。
+面板及非托管快照不带新增字段。
+
+预留占满时暂停新发证、续期和新连接，不提前撤销已有凭据，也不丢弃在途写入的确认。
+完整确认只退回已知未使用的部分，明确未写入时可按原票取消。仅凭超时、断线或
+重启无法证明未写入，不自动释放未知字节。迟到的回执仍按原账户及原账期处理，
+新账期不继承旧预留。可用上面的只读命令检查未确认量，禁止手工清空预留表。
 
 Run the real two-direction TLS cutoff, idle-stream, restart, top-up and expiry
 regression with the normal wire arguments.
@@ -550,8 +617,9 @@ Provision the ordered links for the authenticated session hash, account and bill
 period in one transaction. `GET /v1/me/tcp-routes` uses the entitlement bearer token
 and responds with `accountId`, `periodId`, `issuedAt`, `expiresAt` (Unix milliseconds)
 and `nodes` (up to 128 ordered VLESS TCP REALITY Vision share links). Inactive
-entitlements and unavailable usage readings yield an empty list. Grants last at
-most 60 seconds and expire sooner at a session, plan or entitlement boundary.
+entitlements, unavailable usage readings and zero available bytes yield an
+empty list with immediate expiry. Grants last at most 60 seconds and expire
+sooner at a session, plan or entitlement boundary.
 The iOS app validates the whole list, uses the first node, and retires its local
 CONNECT listener when that selection changes, expires, or the account signs out.
 

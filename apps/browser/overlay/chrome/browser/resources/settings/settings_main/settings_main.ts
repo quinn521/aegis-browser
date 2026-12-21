@@ -93,6 +93,7 @@ export class SettingsMainElement extends SettingsMainElementBase {
       inSearchMode_: {type: Boolean},
       showNoResultsFound_: {type: Boolean},
       showResetProfileBanner_: {type: Boolean},
+      settingsRefresh2026Enabled_: {type: Boolean},
       toolbarSpinnerActive: {
         type: Boolean,
         notify: true,
@@ -101,17 +102,18 @@ export class SettingsMainElement extends SettingsMainElementBase {
   }
 
   protected accessor pageVisibility_: PageVisibility = pageVisibility || {};
-  protected accessor lastRoute_: Route|null = null;
+  private accessor lastRoute_: Route|null = null;
   protected accessor routes_: SettingsRoutes = routes;
   protected accessor inSearchMode_: boolean = false;
   protected accessor showNoResultsFound_: boolean = false;
   protected accessor showResetProfileBanner_: boolean =
       loadTimeData.getBoolean('showResetProfileBanner');
+  protected accessor settingsRefresh2026Enabled_: boolean =
+      loadTimeData.getString('settingsRefresh2026') !== '';
   accessor toolbarSpinnerActive: boolean = false;
 
   private eventTracker_: EventTracker = new EventTracker();
   private pendingViewSwitching_: PromiseResolver<void> = new PromiseResolver();
-  private topLevelEquivalentRoute_: Route = getTopLevelRoute();
   private currentQuery_: string = '';
   private hasSearched_: boolean = false;
   private renderedRoutes_: Set<Route> = new Set();
@@ -165,7 +167,7 @@ export class SettingsMainElement extends SettingsMainElementBase {
     }
 
     const effectiveRoute =
-        route === routes.BASIC ? this.topLevelEquivalentRoute_ : route;
+        route === routes.BASIC || route === routes.AEGIS ? getTopLevelRoute() : route;
 
     if (this.lastRoute_ === effectiveRoute) {
       // Nothing to do.
@@ -296,11 +298,9 @@ export class SettingsMainElement extends SettingsMainElementBase {
     if (!route) {
       return false;
     }
-    // 账号会话、编辑器和代理只在各自的活动路由挂载，搜索时仅展示首页的入口。
-    const tool = route === this.routes_.AEGIS_LINK || route === this.routes_.AEGIS_SCRIPTS ||
-        route === this.routes_.AEGIS_PROXY;
-    if (this.inSearchMode_) {
-      return !tool;
+    // 搜索只查询目录。不会加载账号、代理、模型、脚本或第三方服务。
+    if (this.inSearchMode_ && this.currentQuery_) {
+      return route === this.routes_.AEGIS;
     }
     // 每个 Aegis 分区都有独立视图；只挂载当前分区，避免详情首帧同时启动首页或父页。
     return route === this.lastRoute_;

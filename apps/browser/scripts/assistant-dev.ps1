@@ -20,6 +20,7 @@ param(
     [ValidateRange(1, 64)]
     [int]$Jobs = 6,
     [ValidateSet('blink_unittests', 'components_browsertests', 'assistant_page_text_tests', 'assistant_action_browsertests',
+        'assistant_content_tests',
         'obj/components/optimization_guide/content/browser/unit_tests/page_content_proto_util_unittest.obj')]
     [string[]]$VerificationTargets = @(),
     [switch]$CompileRestoreTestObject,
@@ -177,6 +178,7 @@ $nativeFiles = @(
     'content/browser/renderer_host/navigation_controller_impl.h',
     'content/browser/renderer_host/navigation_request.cc',
     'content/public/browser/BUILD.gn',
+    'content/public/browser/aegis_workpage_input.h',
     'content/public/browser/navigation_controller_with_handles.h',
     'content/public/renderer/window_features_converter.cc',
     'content/public/browser/web_contents_delegate.cc',
@@ -239,6 +241,9 @@ $nativeFiles = @(
     'chrome/browser/ui/webui/aegis/BUILD.gn',
     'chrome/browser/ui/webui/aegis/aegis_ui_handler.cc',
     'chrome/browser/ui/webui/aegis/aegis_ui_handler.h',
+    'chrome/browser/ui/webui/settings/BUILD.gn',
+    'chrome/browser/ui/webui/settings/settings_ui.cc',
+    'chrome/browser/resources/aegis/enhancements_shared/i18n.js',
     'chrome/browser/resources/settings/BUILD.gn',
     'chrome/browser/resources/settings/aegis_page/aegis_page.html',
     'chrome/browser/resources/settings/aegis_page/aegis_page.ts',

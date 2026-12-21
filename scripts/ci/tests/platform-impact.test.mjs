@@ -553,6 +553,22 @@ test('paths select platforms and commit types select stage depth', () => {
     assert.deepEqual(route(sharedIos), {...iosRoute, macos: true, deep: false});
     const sharedTracker = pr(() => save('packages/core/src/tracker/builtin-rules.ts', 'tracker rules'), 'chore: change shared rules');
     assert.deepEqual(route(sharedTracker), {...iosRoute, macos: true});
+    const sharedLinks = pr(() => save('fixtures/access/share-links/example.json', '{}'), 'test: update shared vectors');
+    assert.equal(sharedLinks.ios, true);
+    for (const file of [
+      'apps/browser/mobile-torrent/build.py', 'apps/browser/mobile-torrent/torrent.cc',
+      'apps/browser/mobile-torrent/aegis_torrent.h', 'apps/browser/mobile-torrent/CMakeLists.txt',
+      'apps/browser/scripts/bootstrap-torrent-deps.py', 'apps/browser/overlay/third_party/aegis_libtorrent/BUILD.gn',
+      'apps/browser/overlay/third_party/aegis_libtorrent/SOURCE_OFFER.txt',
+    ]) {
+      const plans = pr(() => save(file, 'updated'), 'chore: update mobile torrent inputs');
+      assert.equal(plans.ios && plans.android && plans.deep, true, file);
+    }
+    for (const file of ['apps/browser/scripts/build-android-torrent.sh', 'apps/browser/mobile-torrent/android_jni.cc']) {
+      const plans = pr(() => save(file, 'updated'), 'chore: update Android torrent inputs');
+      assert.equal(plans.android, true, file);
+      assert.equal(plans.ios, false, file);
+    }
     for (const file of [
       'scripts/ci/ios-ci-storage.py', 'scripts/release/test_ios_linked_bundle.py',
       'scripts/release/test_ios_profile_trust.py', 'scripts/release/test_development_signing.py',
@@ -561,6 +577,7 @@ test('paths select platforms and commit types select stage depth', () => {
       'apps/ios/scripts/private_test_subscription.py',
       'apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared/core.js',
       'apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/viewer.js',
+      'assets/site-panel/fixture.png',
     ]) assert.equal(pr(() => save(file, 'updated'), 'chore: change archive consumer').deep, true, file);
     for (const file of ['scripts/release/ios-action.py', 'scripts/release/test_ios_action.py',
       'scripts/release/cli.rb', 'scripts/release/verify-ios-dsyms.py',
@@ -843,6 +860,10 @@ ${rejectGitSelectors}pwd -P > "$ARCHIVE_TEST_LAUNCH"
 printf 'archive-compiler-diagnostic\\n' >&2
 exit "$ARCHIVE_TEST_EXIT"
 `);
+  writeFileSync(join(bin, 'ruby'), `#!/bin/bash
+${rejectGitSelectors}[[ "$1" == "$IOS_CI_SOURCE/scripts/release/ios-project-version.rb" && "$2" == "$IOS_CI_SOURCE" ]] || exit 99
+printf '1.1.0 48\\n'
+`, {mode: 0o755});
   chmodSync(join(bin, 'python3'), 0o755);
   chmodSync(join(bin, 'xcodebuild'), 0o755);
   const run = overrides => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', step.run], {
@@ -903,7 +924,7 @@ exit "$ARCHIVE_TEST_EXIT"
       const succeeded = compilerExit === 0 && !logFailure;
       assert.equal(console.includes('unsigned archive verification exited with status 0'), succeeded);
       assert(calls[0].startsWith(`-B ${source}/scripts/release/ios_embedded_core.py verify `));
-      assert.equal(calls.some(line => line.startsWith(`${source}/scripts/release/verify-ios-archive.py `)), succeeded);
+      assert.equal(calls.includes(`${source}/scripts/release/verify-ios-archive.py ${root}/Aegis.xcarchive 1.1.0 48`), succeeded);
       assert.equal(calls.some(line => line.startsWith(`-B ${source}/scripts/release/test_ios_linked_bundle.py `)), succeeded);
       assert.equal(calls.some(line => line.startsWith(`-I -B ${source}/scripts/ci/ios-ci-storage.py seal `)), succeeded);
     }

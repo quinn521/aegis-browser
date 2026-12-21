@@ -23,6 +23,7 @@ export interface SettingsRoutes {
   AEGIS_TOOLS: Route;
   AEGIS_SCRIPTS: Route;
   AEGIS_PROXY?: Route;
+  AEGIS_NETWORK?: Route;
   AEGIS_ENHANCEMENTS: Route;
   AEGIS_READING: Route;
   AEGIS_GESTURES: Route;
@@ -50,13 +51,16 @@ export interface SettingsRoutes {
   GEMINI: Route;
   GEMINI_LOGIN: Route;
   GEMINI_ENTERPRISE: Route;
+  GENERAL: Route;
   GLIC_SECTION: Route;
-  HISTORY_SEARCH: Route;
   IDENTITY_DOCS: Route;
   INLINE_CUE_MENU: Route;
   LANGUAGES: Route;
   MANAGE_PROFILE: Route;
   OFFER_WRITING_HELP: Route;
+  // <if expr="_google_chrome">
+  ON_DEVICE_AI: Route;
+  // </if>
   ON_STARTUP: Route;
   PASSKEYS: Route;
   PAYMENTS: Route;
@@ -205,6 +209,15 @@ export class Route {
    * Returns true if this route matches or is an ancestor of the parameter.
    */
   contains(route: Route): boolean {
+    if (loadTimeData.getString('settingsRefresh2026') !== '' &&
+        this.path === '/') {
+      // With settingsRefresh2026, r.BASIC ('/') hosts the Home section while
+      // remaining the parent of all other Basic sections. Match by non-empty
+      // section instead of walking |route.parent| so sibling sections (e.g.
+      // Appearance, Privacy) and empty-section routes (e.g. Advanced, or Basic
+      // in Guest mode) are not treated as descendants of Home.
+      return this.section !== '' && this.section === route.section;
+    }
     for (let r: Route|null = route; r != null; r = r.parent) {
       if (this === r) {
         return true;
@@ -319,6 +332,10 @@ export class Router {
     });
 
     this.updateTitle_();
+    // pushState 不产生 hashchange。同一分区复用原表单，单独通知锚点变化。
+    if (oldRoute === route && !isPopstate && window.location.hash) {
+      window.dispatchEvent(new Event('aegis-settings-anchor'));
+    }
   }
 
   /**
@@ -463,7 +480,14 @@ export class Router {
     assert(!this.initializeRouteFromUrlCalled_);
     this.initializeRouteFromUrlCalled_ = true;
 
-    const route = this.getRouteForPath(window.location.pathname);
+    const path = window.location.pathname;
+    let route = this.getRouteForPath(path);
+    // 跨平台打开旧书签时，只转到当前资料实际注册的网络页，不新增菜单项。
+    if (!route && /^\/aegis(Proxy|Network)\/?$/.test(path)) {
+      route = this.routes_.AEGIS_PROXY || this.routes_.AEGIS_NETWORK || null;
+      if (route) window.history.replaceState(window.history.state, '',
+          route.path + window.location.search + window.location.hash);
+    }
 
     // Record all correct paths entered on the settings page, and
     // as all incorrect paths are routed to the main settings page,

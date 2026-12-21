@@ -9,6 +9,7 @@ import {writeInputManifest} from './simulator-input-manifest.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const vectorPath = 'packages/core/src/agent/contracts/v1/agent-contract-v1.vectors.json';
+const cityPath = 'assets/site-panel/los_angeles-dark.png';
 const viewerPath = 'apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/viewer.js';
 const resourcePath = 'apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared/fixture.js';
 
@@ -68,7 +69,12 @@ function createFixture(t) {
   write(root, 'apps/ios/AegisApp/Main.swift', 'struct Main {}\n');
   write(root, vectorPath, '{"vector_version":1}\n');
   write(root, resourcePath, '// Shared browser resource.\n');
+  write(root, cityPath, 'PNG');
+  write(root, 'fixtures/access/share-links/sample.json', '{}');
   write(root, viewerPath, '// 本地文件阅读器资源。\n');
+  write(root, 'apps/browser/mobile-torrent/torrent.cc', '// 下载引擎\n');
+  write(root, 'apps/browser/scripts/bootstrap-torrent-deps.py', '# 固定下载依赖\n');
+  write(root, 'apps/browser/overlay/third_party/aegis_libtorrent/BUILD.gn', '# 源文件清单\n');
   write(root, 'packages/core/src/tracker/builtin-rules.ts', 'export const hosts = [];\n');
   for (const name of ['run-simulator-tests.sh', 'simulator-input-manifest.mjs', 'summarize-xccov.mjs']) {
     // eslint-disable-next-line security/detect-non-literal-fs-filename -- Paths belong to this test’s temporary fixtures and fixed repository resources.
@@ -82,11 +88,13 @@ function createFixture(t) {
   write(root, 'apps/ios/scripts/simulator-fixture-server.py', '# Fixture self-test.\n');
   write(root, 'apps/ios/scripts/geosite-https-fixture.py',
     'import subprocess, sys\nsys.exit(subprocess.call(sys.argv[sys.argv.index("--") + 1:]))\n');
-  // Upstream Access packaging calls this before xcodegen; keep the fixture self-contained.
   write(root, 'scripts/release/prepare-ios-package-core.sh',
     '#!/usr/bin/env bash\nset -euo pipefail\nmkdir -p "${2:?missing EmbeddedCore products}/AegisEmbeddedCore.xcframework"\n' +
     'for file in build-manifest.json embedded-core-lock.json build-inputs.xcfilelist; do printf fixture > "$2/$file"; done\n' +
-    'printf binary > "$2/AegisEmbeddedCore.xcframework/AegisEmbeddedCore"\n');
+    'printf binary > "$2/AegisEmbeddedCore.xcframework/AegisEmbeddedCore"\n' +
+    'test "$AEGIS_TORRENT_APPLE_TARGET" = iphonesimulator\n' +
+    'bt="$(dirname "$2")/AegisTorrent"\nmkdir -p "$bt/iphonesimulator"\n' +
+    'for file in aegis_torrent.h iphonesimulator/libAegisTorrent.a AegisTorrentNotices.txt; do printf fixture > "$bt/$file"; done\n');
   write(root, 'scripts/release/ios_embedded_core.py', '# Fixture verifier.\n');
   git(root, ['init', '-q']);
   git(root, ['add', '.']);
@@ -96,7 +104,7 @@ function createFixture(t) {
 }
 
 // Only the Apple tools and the HTTP readiness probe are synthetic. The runner,
-// Git snapshots, project version update, plist check and coverage writer are real.
+// Git snapshots, simulator spec, plist check and coverage writer are real.
 const toolFixture = `#!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
@@ -115,13 +123,14 @@ if (tool === 'python3') {
     process.exit(result.status ?? 1);
   }
 } else if (tool === 'xcodegen') {
-  fs.writeFileSync(path.join(ios, 'Aegis.xcodeproj/project.pbxproj'), 'generated project');
+  throw new Error('The simulator must not regenerate the source project');
 } else if (tool === 'xcodebuild') {
   if (args.includes('-version')) {
     console.log('Xcode fixture');
   } else if (args.includes('build-for-testing')) {
-    const version = process.env.EVIDENCE_APP_VERSION ??
-      fs.readFileSync(path.join(ios, 'project.yml'), 'utf8').match(/CURRENT_PROJECT_VERSION: (\\d+)/)[1];
+    const buildSetting = args.find(argument => argument.startsWith('CURRENT_PROJECT_VERSION='));
+    if (!buildSetting) throw new Error('Missing run-local simulator build setting');
+    const version = process.env.EVIDENCE_APP_VERSION ?? buildSetting.split('=')[1];
     const app = path.join(option('-derivedDataPath'), 'Build/Products/Debug-iphonesimulator/Aegis.app');
     fs.mkdirSync(app, {recursive: true});
     fs.writeFileSync(path.join(app, 'Info.plist'),
@@ -235,6 +244,11 @@ test('manifest includes shared and new inputs, deduplicates staged additions and
   assert.match(text, /packages\/core\/src\/tracker\/builtin-rules.ts/);
   assert.ok(text.includes(resourcePath));
   assert.ok(text.includes(viewerPath));
+  assert.ok(text.includes(cityPath));
+  assert.ok(text.includes('fixtures/access/share-links/sample.json'));
+  assert.ok(text.includes('apps/browser/mobile-torrent/torrent.cc'));
+  assert.ok(text.includes('apps/browser/scripts/bootstrap-torrent-deps.py'));
+  assert.ok(text.includes('apps/browser/overlay/third_party/aegis_libtorrent/BUILD.gn'));
   assert.equal(text.match(/packages\/core\/new.txt/g).length, 1);
   assert.ok(text.includes('apps/ios/new\\nfile.swift'));
   assert.ok(!text.includes('cache.ignored') && !text.includes('unrelated.txt'));
@@ -252,19 +266,28 @@ test('runner distinguishes clean source from generated inputs and binds coverage
   // eslint-disable-next-line security/detect-non-literal-fs-filename -- Paths belong to this test’s temporary fixtures and fixed repository resources.
   const metadata = fs.readFileSync(path.join(result.report, 'run-metadata.txt'), 'utf8');  // nosemgrep: javascript_pathtraversal_rule-non-literal-fs-filename
   assert.match(metadata, /^source_git_tree_state=clean$/m);
-  assert.match(metadata, /^git_tree_state=dirty$/m);
+  assert.match(metadata, /^git_tree_state=clean$/m);
   assert.match(metadata, /^build_number=35$/m);
   assert.match(metadata, /^built_app_build_number=35$/m);
+  const simulatorSpec = path.join(result.report, 'simulator-project.yml');
+  assert.ok(metadata.split('\n').includes(`simulator_spec_sha256=${digest(simulatorSpec)}`));
+  assert.notEqual(digest(simulatorSpec), digest(path.join(fixture.root, 'apps/ios/project.yml')));
+  assert.equal(git(fixture.root, ['status', '--porcelain']), '');
   const source = path.join(result.report, 'ios-input-sha256-source.txt');
   const before = path.join(result.report, 'ios-input-sha256-before.txt');
   const after = path.join(result.report, 'ios-input-sha256-after.txt');
   assert.notEqual(digest(source), digest(before));
   assert.equal(digest(before), digest(after));
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- 只读当前模拟器测试临时目录中的构建快照。
+  const manifest = fs.readFileSync(before, 'utf8');  // nosemgrep: javascript_pathtraversal_rule-non-literal-fs-filename
+  for (const name of ['aegis_torrent.h', 'iphonesimulator/libAegisTorrent.a', 'AegisTorrentNotices.txt']) {
+    assert.ok(manifest.includes(`@AegisTorrent/${name}`));
+  }
   assert.ok(metadata.split('\n').includes(`source_input_manifest_sha256=${digest(source)}`));
   assert.ok(metadata.split('\n').includes(`input_manifest_sha256=${digest(before)}`));
   // eslint-disable-next-line security/detect-non-literal-fs-filename -- Paths belong to this test’s temporary fixtures and fixed repository resources.
   const coverage = JSON.parse(fs.readFileSync(path.join(result.report, 'iPhone-swift-coverage.json'), 'utf8'));  // nosemgrep: javascript_pathtraversal_rule-non-literal-fs-filename
-  assert.equal(coverage.metadata.gitTreeState, 'dirty');
+  assert.equal(coverage.metadata.gitTreeState, 'clean');
   assert.equal(coverage.metadata.buildNumber, '35');
   assert.equal(coverage.metadata.inputManifestSha256, digest(before));
   for (const device of ['iPhone', 'iPad']) {

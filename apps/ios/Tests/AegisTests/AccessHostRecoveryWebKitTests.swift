@@ -14,6 +14,65 @@ import XCTest
 /// Failed page reloads through the app HTTP CONNECT listener, not a test-only proxy socket.
 @MainActor
 final class AccessHostRecoveryWebKitTests: XCTestCase {
+    #if DEBUG && targetEnvironment(simulator)
+    func testIsolatedTabRetryThroughMeteredCore() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["AEGIS_ACCESS_LOCAL_V2RAY_LIVE"] == "1", env["AEGIS_ACCESS_PAGE_URL"] != nil else {
+            throw XCTSkip("需要隔离的内嵌内核计量测试节点")
+        }
+        let path = try XCTUnwrap(env["AEGIS_ACCESS_LOCAL_V2RAY_CONFIG"])
+        let url = try XCTUnwrap(env["AEGIS_ACCESS_PAGE_URL"].flatMap(URL.init(string:)))
+        guard url.host == "paid-wire.invalid", url.scheme == "https", url.path == "/page",
+              url.port != nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
+            throw AccountQueryError.invalid
+        }
+        let core = try AccessGoEmbeddedCore(isolated: true)
+        let publisher = AccessEmbeddedProxyEntryFactory.makeProductPublisher(
+            configPath: path, verifiedCore: core, retireDocuments: { _, finish in finish() })
+        let coordinator = AccessHostStoreCoordinator(publisher: publisher)
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        try await tab.prepareContentRulesForTests()
+        let window = show(tab.webView)
+        defer { window.isHidden = true }
+        try await waitUntil { tab.liveCommittedDocumentURL?.absoluteString == "aegis://start" && !tab.isLoading }
+        let original = tab.websiteDataStore
+        // 原网络入口停机，WebKit 应向产品报告连接失败。
+        let offline = OriginReceipt(port: 0)
+        try await offline.start()
+        let port = offline.port
+        offline.stop()
+        let restore = try observeOriginalStore(of: tab, port: port)
+        defer { restore() }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        request.httpMethod = "GET"
+        tab.load(request)
+        try await waitUntil(seconds: 15, { tab.loadingErrorAllowsProxyRetry && !tab.isLoading }, message: "未提供重试入口")
+        XCTAssertEqual(tab.lastMainFrameFailure?.url, url)
+        XCTAssertEqual(tab.lastMainFrameFailure?.method, "GET")
+        XCTAssertFalse(core.isRunning)
+        _ = try XCTUnwrap(coordinator.retryViaProxy(tab: tab))
+        try await waitUntil(seconds: 25, {
+            self.attach(tab.webView, to: window)
+            return tab.liveCommittedDocumentURL == url && tab.webView.title == "Metered webpage" && !tab.isLoading
+        }, message: "原标签未收到计量网页")
+        XCTAssertTrue(browser.activeTab === tab && core.isRunning)
+        XCTAssertFalse(tab.websiteDataStore === original)
+        XCTAssertFalse(try XCTUnwrap(tab.websiteDataStore.proxyConfigurations.first).allowFailover)
+    }
+    #endif
+
+    func testInitialWindowDoesNotPublishUnchangedRecoveryState() throws {
+        let coordinator = AccessHostStoreCoordinator()
+        let original = coordinator.revision
+        let session = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), hostCoordinator: coordinator)
+        defer { session.closeWindow() }
+        let tab = try XCTUnwrap(session.activeTab)
+        coordinator.pendingRecoveryInvalidated(tab: tab)
+        XCTAssertEqual(coordinator.revision, original)
+    }
+
     func testCityFormatsStayWithinTheSelectedWebsite() async throws {
         let server = OriginReceipt(port: 0, body: "<title>站点格式</title>", echoRequestLanguage: true)
         try await server.start()
@@ -24,17 +83,28 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = BrowserPreferences(defaults: defaults)
-        try preferences.setPrivacyCity("paris", for: site)
         let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil), preferences: preferences)
         defer { browser.closeWindow() }
         let tab = try XCTUnwrap(browser.activeTab)
         let window = show(tab.webView)
         defer { window.isHidden = true }
 
-        func read(_ url: URL) async throws -> [String: String] {
-            tab.load(url)
-            try await waitUntil({ tab.liveCommittedDocumentURL == url && !tab.isLoading }, message: "等待站点提交")
+        func read(_ url: URL, landing: URL? = nil, fromLink: Bool = false) async throws -> [String: String] {
+            let tab = try XCTUnwrap(browser.activeTab)
+            if fromLink {
+                _ = try await tab.webView.callAsyncJavaScript("""
+                    const link = document.createElement('a');
+                    link.href = target;
+                    document.body.append(link);
+                    link.click();
+                    """, arguments: ["target": url.absoluteString], in: nil, contentWorld: .page)
+            } else {
+                tab.load(url)
+            }
+            try await waitUntil({ tab.liveCommittedDocumentURL == (landing ?? url) && !tab.isLoading }, message: "等待站点提交")
             let result = try await tab.webView.callAsyncJavaScript("""
+                const subresource = await fetch('/language', {cache:'no-store'});
+                const page = new DOMParser().parseFromString(await subresource.text(), 'text/html');
                 const workerURL = URL.createObjectURL(new Blob([
                     'onmessage=()=>postMessage([navigator.language,new Intl.DateTimeFormat().resolvedOptions().timeZone])'
                 ], {type: 'text/javascript'}));
@@ -46,9 +116,11 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
                         worker.onerror = e => { clearTimeout(timer); reject(Error(e.message)); };
                         worker.postMessage(1);
                     });
-                    return {language:navigator.language, zone:new Intl.DateTimeFormat().resolvedOptions().timeZone,
+                    return {language:navigator.language, languages:navigator.languages.join(','),
+                        zone:new Intl.DateTimeFormat().resolvedOptions().timeZone,
                         utc:new Intl.DateTimeFormat('en',{timeZone:'UTC'}).resolvedOptions().timeZone,
                         documentHeader:atob(document.querySelector('meta[name="request-language"]').content),
+                        fetchHeader:atob(page.querySelector('meta[name="request-language"]').content),
                         workerLanguage, workerZone};
                 } finally { worker.terminate(); URL.revokeObjectURL(workerURL); }
                 """, arguments: [:], in: nil, contentWorld: .page)
@@ -56,17 +128,48 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
         }
 
         let baseline = try await read(other.appendingPathComponent("baseline"))
-        let selected = try await read(site.appendingPathComponent("selected"))
+        var readings = ["baseline": baseline]
+        for (id, language, zone) in [("paris", "fr-FR", "Europe/Paris"),
+                                     ("los_angeles", "en-US", "America/Los_Angeles"),
+                                     ("london", "en-GB", "Europe/London")] {
+            try preferences.setPrivacyCity(id, for: site)
+            let selected = try await read(site.appendingPathComponent(id))
+            readings[id] = selected
+            XCTAssertEqual(selected["language"], language)
+            XCTAssertEqual(selected["languages"], language)
+            XCTAssertEqual(selected["documentHeader"], language)
+            XCTAssertEqual(selected["zone"], zone)
+            XCTAssertEqual(selected["utc"], "UTC")
+        }
+        let link = try await read(site.appendingPathComponent("link"), fromLink: true)
+        XCTAssertEqual(link, readings["london"])
+        readings["link"] = link
         let neighbor = try await read(other.appendingPathComponent("neighbor"))
         XCTAssertFalse(try XCTUnwrap(baseline["documentHeader"]).isEmpty)
-        XCTAssertEqual(selected["language"], "fr")
-        XCTAssertEqual(selected["zone"], "Europe/Paris")
-        XCTAssertEqual(selected["utc"], "UTC")
         XCTAssertEqual(neighbor, baseline)
+        let landing = other.appendingPathComponent("landing")
+        let redirect = OriginReceipt(port: 0, redirects: ["/redirect": landing])
+        try await redirect.start()
+        defer { redirect.stop() }
+        let source = try XCTUnwrap(URL(string: "http://127.0.0.1:\(redirect.port)/redirect"))
+        try preferences.setPrivacyCity("london", for: source)
+        let redirected = try await read(source, landing: landing)
+        XCTAssertEqual(redirected, baseline)
         try preferences.setPrivacyCity(nil, for: site)
         let restored = try await read(site.appendingPathComponent("restored"))
         XCTAssertEqual(restored, baseline)
-        let data = try JSONEncoder().encode(["baseline": baseline, "paris": selected, "neighbor": neighbor, "restored": restored])
+        readings["neighbor"] = neighbor
+        readings["redirected"] = redirected
+        readings["restored"] = restored
+        try preferences.setPrivacyCity("london", for: site)
+        browser.switchProfile(to: .privateMode)
+        let privateWindow = show(try XCTUnwrap(browser.activeTab).webView)
+        defer { privateWindow.isHidden = true }
+        let privateSite = try await read(site.appendingPathComponent("private"))
+        let privateBaseline = try await read(other.appendingPathComponent("private"))
+        XCTAssertEqual(privateSite, privateBaseline)
+        readings["private"] = privateSite
+        let data = try JSONEncoder().encode(readings)
         let receipt = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
         receipt.name = "iOS-站点与Worker格式"
         receipt.lifetime = .keepAlways
@@ -100,7 +203,7 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
             return {language:navigator.language, code};
             """, arguments: [:], in: nil, contentWorld: .page)
         let reading = try XCTUnwrap(result as? [String: Any])
-        XCTAssertEqual(reading["language"] as? String, "fr")
+        XCTAssertEqual(reading["language"] as? String, "fr-FR")
         XCTAssertEqual(reading["code"] as? Int, 1, "系统拒绝定位后，网页应收到权限拒绝")
     }
 
@@ -1877,7 +1980,8 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
         }
     }
 
-    private func makeListener(port: UInt16, tunnels: any AccessHTTPTunnelOpening) async throws -> AccessHTTPInboundListener {
+    private func makeListener(port: UInt16, tunnels: any AccessHTTPTunnelOpening,
+                              preparedSocket: NWListener? = nil) async throws -> AccessHTTPInboundListener {
         let registration = AccessRegistration(
             id: try AccessRegistrationID("reg-webkit-\(port)"),
             owner: try AccessOwner(channel: 1, profile: "ordinary", partition: "default"),
@@ -1886,6 +1990,9 @@ final class AccessHostRecoveryWebKitTests: XCTestCase {
             credentialSlot: try AccessCredentialSlot(id: "cred-webkit-\(port)"),
             lease: try AccessLease(generation: 1, expiresAt: Date().addingTimeInterval(60))
         )
+        if let preparedSocket {
+            return try AccessHTTPInboundListener(registration: registration, preparedSocket: preparedSocket, tunnels: tunnels)
+        }
         return try AccessHTTPInboundListener(registration: registration, tunnels: tunnels)
     }
 
@@ -5044,10 +5151,13 @@ extension AccessHostRecoveryWebKitTests {
     }
 
     private func checkOverseasPendingAddress(expire: Bool) async throws {
-        let host = "overseas-pending.invalid"
-        let port: UInt16 = 18_499
+        // WebKit 可能异步重试上次请求。分开监听端口，重复运行也只认本次目标。
+        let host = "overseas-\(UUID().uuidString.lowercased()).invalid"
+        let socket = try await AccessEmbeddedProxyEntrySession.reserveLoopbackSocket()
+        defer { socket.cancel() }
+        let port = try XCTUnwrap(socket.port?.rawValue)
         let tunnel = AnsweringOpener()
-        let listener = try await makeListener(port: port, tunnels: tunnel)
+        let listener = try await makeListener(port: port, tunnels: tunnel, preparedSocket: socket)
         try await listener.start(at: Date(timeIntervalSince1970: 1_700_000_000))
         defer { try? listener.stop() }
         let gate = WindowPrepareGate()
@@ -5082,7 +5192,7 @@ extension AccessHostRecoveryWebKitTests {
             gate.finish()
             try await Task.sleep(for: .milliseconds(120))
             XCTAssertEqual(tab.recoveryLoadCount, 0)
-            XCTAssertTrue(tunnel.authorities.isEmpty)
+            XCTAssertTrue(tunnel.authorities.isEmpty, "到期后不应新建连接，实测 \(tunnel.authorities)")
             let snapshot = coordinator.snapshot(for: tab)
             XCTAssertEqual(snapshot.intentStatus, .overseasUnavailable)
             XCTAssertEqual(snapshot.connection, .unavailable)

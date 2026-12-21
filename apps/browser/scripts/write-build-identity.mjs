@@ -385,6 +385,8 @@ function buildDriverEvidence(platform = 'desktop') {
     'scripts/patch-lineage.mjs',
     'scripts/ci/candidate.py',
     'scripts/release-contract.py',
+    'scripts/macos_sparkle.py',
+    'scripts/android_version.py',
     'scripts/status.sh',
     'scripts/verify-build-source.py',
     'scripts/write-build-identity.mjs',

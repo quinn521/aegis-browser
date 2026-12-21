@@ -33,7 +33,8 @@ test('actual settings bulk discovery saves more than 64 models and the official 
         const payload = JSON.parse(raw) as Record<string, unknown>; probes.push(payload);
         assert.equal(payload.model, advertised[0]!.id); assert.equal(payload.max_completion_tokens, 64);
         assert.equal(payload.max_tokens, undefined, 'the generic OpenAI adapter uses its declared completion cap field');
-        assert.deepEqual(payload.messages, [{role: 'user', content: 'Reply with OK.'}]);
+        assert.deepEqual((payload.tools as {function:{name:string}}[]).map(tool=>tool.function.name), ['connection_check']);
+        assert.deepEqual(payload.messages, [{role: 'user', content: [{type: 'text', text: 'Call connection_check with code 37.'}]}]);
         response.setHeader('content-type', 'text/event-stream');
         response.end('data: '+JSON.stringify({id: 'fixture-probe', object: 'chat.completion.chunk', model: payload.model,
           choices: [{index: 0, delta: {role: 'assistant', content: 'OK'}, finish_reason: 'stop'}]})+'\n\ndata: [DONE]\n\n');
@@ -65,7 +66,7 @@ test('actual settings bulk discovery saves more than 64 models and the official 
   const idle = async () => {const signal = AbortSignal.timeout(10000); while (element('editor').getAttribute('aria-busy') === 'true') await delay(5, undefined, {signal});};
   await idle(); button('new').click(); edit('url', `http://127.0.0.1:${(server.address() as {port: number}).port}/v1`); edit('key', 'TEST_ONLY_BULK_KEY');
   button('discover').click(); await idle();
-  assert.equal(element<HTMLInputElement>('name').value, ''); assert.equal(root.querySelectorAll('.assistant-model-row').length, 0);
+  assert.equal(element<HTMLInputElement>('name').value, '连接1'); assert.equal(root.querySelectorAll('.assistant-model-row').length, 0);
   assert.equal(element<HTMLDialogElement>('discovery-dialog').open, true); assert.equal(root.querySelectorAll('.assistant-discovery-choice input[type=checkbox]').length, 80);
   assert.equal(commands.filter(request => request.op === 'save').length, 0);
   const before = await manager.handle({op: 'state'}); assert.ok(before.ok && before.state); assert.deepEqual(before.state.providers, []);

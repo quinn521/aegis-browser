@@ -1,4 +1,5 @@
 """验证版本、补丁、平台隔离和产物验收约束。"""
+from contextlib import ExitStack
 from functools import partial
 import hashlib
 import importlib.util
@@ -352,7 +353,8 @@ finally:
                 self.assertEqual(stat.S_IMODE((out / 'args.gn').stat().st_mode), 0o644)
                 self.assertFalse((coordination / 'android-build-counter.json').exists())
                 self.assertEqual([row.args[2].name for row in invoke.call_args_list],
-                                 ['gn.log', 'android-access-core.log', 'build.log', 'acceptance.log'])
+                                 ['android-torrent.log', 'gn.log', 'android-access-core.log', 'build.log',
+                                  'product-resources.log', 'acceptance.log'])
                 result = json.loads((evidence / 'result.json').read_bytes())
                 self.assertEqual(result['status'], 'candidate_validated')
                 self.assertEqual(result['artifactSha256'], ci.sha256(evidence / 'candidate.apk'))
@@ -681,7 +683,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       'consume_android_number': lambda *a: None}
 
             def invoke(command, cwd, log, disk_path, minimum, **options):
-                if log.name in ('gn.log', 'android-access-core.log', 'build.log'):
+                if log.name in ('android-torrent.log', 'gn.log', 'android-access-core.log', 'build.log',
+                                'product-resources.log'):
                     self.assertEqual(options['site_fd'], 8)
                 if log.name == 'build.log':
                     self.assertEqual(command[-2:], ['chrome_public_apk', 'aegis_agent_core_unittests'])
@@ -731,10 +734,12 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     lambda job, site, verified, profile: {**verified, 'profile': profile})
                 ci.build('android', evidence)
 
-            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:3]],
-                             [job / 'src/buildtools/linux64/gn', '/bin/bash', job / 'src/third_party/ninja/ninja'])
-            self.assertEqual(run.call_args_list[1].args[0][1], evidence / 'build-android-access-core.sh')
-            self.assertEqual(run.call_args_list[1].args[0][-3:], ['--product', ci.ROOT, head])
+            self.assertEqual([invocation.args[0][0] for invocation in run.call_args_list[:5]],
+                             ['/bin/bash', job / 'src/buildtools/linux64/gn', '/bin/bash',
+                              job / 'src/third_party/ninja/ninja', sys.executable])
+            self.assertEqual(run.call_args_list[0].args[0][1], ci.BROWSER / 'scripts/build-android-torrent.sh')
+            self.assertEqual(run.call_args_list[2].args[0][1], evidence / 'build-android-access-core.sh')
+            self.assertEqual(run.call_args_list[2].args[0][-3:], ['--product', ci.ROOT, head])
             self.assertEqual(snapshot['create_snapshot'].call_args.kwargs['profile'], 'internal')
             snapshot['verify_private_inputs'].assert_called_once_with(job, site, identity, 'internal')
             inputs = {**identity, 'profile': 'internal'}
@@ -855,6 +860,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
 
     def test_desktop_stages_monitor_the_volume_they_write(self):
         gesture = next(f for f in ci.contract.load(ci.BROWSER)[0]['features'] if f['id'] == 'MouseGestures')
+        # 账号同步与助手工作页的筛选测试另有用例覆盖；此处只核对各阶段写入的卷。
+        filtered = [{'id': feature, 'platforms': ['mac-arm64', 'win-x64'], 'nativeTargets': []}
+                    for feature in ('aegis-link-desktop-sync', 'desktop-assistant-workpage')]
         for name, upstream in (('mac', False), ('mac', True), ('windows', False)):
             with self.subTest(platform=name, upstream=upstream), tempfile.TemporaryDirectory() as directory:
                 site = Path(directory).resolve()
@@ -866,10 +874,19 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 report = evidence / ('mac/latest.json' if upstream else 'upstream/latest.json')
                 ci.write_json(report, {})
                 (out / 'mini_installer.exe').write_bytes(b'fixture')
+                header = src / ci.contract.sparkle.PRODUCT_HEADER
+                header.parent.mkdir(parents=True)
+                header.write_text('fixture\n', encoding='utf-8')
+                app_info = out / 'Aegis Browser.app/Contents/Info.plist'
+                app_info.parent.mkdir(parents=True)
+                app_info.write_bytes(ci.plistlib.dumps({}))
                 monitored = {}
 
                 def invoke(command, cwd, log, disk_path, minimum, **_):
                     monitored[log.name] = disk_path
+                    for argument in command:
+                        if str(argument).startswith('--test-launcher-summary-output='):
+                            Path(str(argument).split('=', 1)[1]).write_text('{}', encoding='utf-8')
                     if log.name == 'build.log':
                         self.assertEqual(command[-2:], gesture['nativeTargets'])
                     if log.name == 'package.log':
@@ -885,38 +902,149 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(src)}),
                       patch.object(ci, 'git', side_effect=git), patch.object(ci, 'apply_if_base'),
                       patch.object(ci, 'verify_tree', return_value='d' * 40),
-                      patch.object(ci.contract, 'load', return_value=({'features': [gesture]}, 'digest')),
+                      patch.object(ci.contract, 'load', return_value=({'features': [*filtered, gesture]}, 'digest')),
                       patch.object(ci, 'candidate_pin', return_value=({'commit': 'a' * 40}, site)),
-                      patch.object(ci.platform, 'system', return_value=ci.PLATFORMS[name][1]),
-                      patch.object(ci.platform, 'machine', return_value=sorted(ci.PLATFORMS[name][2])[0]),
-                      patch.object(ci.contract, 'validate_version', return_value=('1.0.0.1', 1)),
-                      patch.object(ci, 'mac_product_version', return_value=('1.0.0.1', 1)),
+                      ExitStack() as desktop_checks,
                       patch.object(ci.shutil, 'disk_usage', side_effect=disk_usage),
                       patch.object(ci, 'run', side_effect=invoke),
                       patch.object(ci, 'run_gesture_tests', return_value={'executed': 1}) as gestures,
                       self.assertRaisesRegex(ValueError, '未配置真实运行验收命令')):
+                    # 单个 with 的上下文数量受 Python 静态嵌套上限约束。
+                    for check in (patch.object(ci.platform, 'system', return_value=ci.PLATFORMS[name][1]),
+                                  patch.object(ci.platform, 'machine', return_value=sorted(ci.PLATFORMS[name][2])[0]),
+                                  patch.object(ci.contract, 'validate_version', return_value=('1.0.0.1', 1)),
+                                  patch.object(ci, 'mac_product_version', return_value=('1.0.0.1', 1)),
+                                  patch.object(ci.contract.sparkle, 'read_product', return_value=('1.0.0.1', None)),
+                                  patch.object(ci.contract.sparkle, 'verify_product'),
+                                  patch.object(ci, 'check_mac_install_history', return_value=1),
+                                  patch.object(ci, 'torrent_cases', return_value=['fixture'])):
+                        desktop_checks.enter_context(check)
+                    suites = desktop_checks.enter_context(
+                        patch.object(ci, 'run_filtered_tests', return_value={'executed': 1}))
                     ci.build(name, evidence, mac_upstream=upstream)
                 gestures.assert_called_once_with(gesture, name, src, out, evidence, 100)
-                self.assertEqual(json.loads((evidence / 'result.json').read_bytes())['gestureTests'], {'executed': 1})
-                for target in ('aegis_agent_core_unittests', 'aegis_github_update_unittests'):
+                self.assertEqual(suites.call_count, 2)
+                result = json.loads((evidence / 'result.json').read_bytes())
+                self.assertEqual(result['gestureTests'], {'executed': 1})
+                self.assertEqual(result['torrentCases'], ['fixture'])
+                for target in ('aegis_agent_core_unittests', 'aegis_github_update_unittests', 'aegis_torrent_unittests'):
                     self.assertEqual(monitored[target + '.log'], out)
                 if name == 'mac':
                     self.assertEqual(monitored['candidate-sign-0.log' if upstream else 'gcsa-sign.log'], out)
                     self.assertEqual(monitored['package.log'], evidence)
+
+    def test_torrent_needs_safety_and_transfer_without_retries(self):
+        safety = 'AegisTorrentSafetyTest.RejectsSymlinkEntry'
+        transfer = 'AegisTorrentTransferTest.DownloadsIdenticalPayloadFromTwoLocalSeeds'
+
+        def summary(*cases):
+            return {'all_tests': list(cases), 'per_iteration_data': [
+                {case: [{'status': 'SUCCESS'}] for case in cases}]}
+
+        self.assertEqual(ci.torrent_cases(summary(safety, transfer)), [safety, transfer])
+        for invalid in [summary(), summary(safety), summary(transfer)]:
+            with self.assertRaises(ValueError):
+                ci.torrent_cases(invalid)
+        for attempts in [[], [{'status': 'SKIPPED'}], [{'status': 'FAILURE'}, {'status': 'SUCCESS'}]]:
+            invalid = summary(safety, transfer)
+            invalid['per_iteration_data'][0][transfer] = attempts
+            with self.assertRaises(ValueError):
+                ci.torrent_cases(invalid)
+
+    def test_windows_number_only_cache_still_rejects_reuse_with_mac_serial(self):
+        header = ('inline constexpr char kProductVersion[] = "9.2.0.378";\n'
+                  'inline constexpr char kProductVersionLabel[] = "Ver 9.2.0 (378)";\n'
+                  'inline constexpr unsigned kMacInstallSerial = 379;\n')
+        version, number, _ = ci.contract.read_version(header)
+        floor = ci.build_version_floor('windows', {'number': 378})
+        with self.assertRaisesRegex(ValueError, '递增'):
+            ci.contract.require_forward(version, number, floor)
+        ci.contract.require_forward('9.2.0.379', 379, floor)
+        ci.contract.require_forward('9.2.1.1', 1, ci.build_version_floor('windows', {'number': 378, 'version': version}))
+
+    def test_mac_install_history_handles_legacy_cache_and_existing_app(self):
+        cached = {'version': '9.2.0.378', 'number': 378}
+        app = {'AegisProductVersion': '9.2.0.378', 'CFBundleShortVersionString': '0.8.0',
+               'CFBundleVersion': '9000.3.78'}
+        self.assertEqual(ci.check_mac_install_history(('9.2.1.1', 379), cached, app), 379)
+        self.assertEqual(ci.check_mac_install_history(('9.2.1.1', 379), {'number': 378}, {}), 379)
+        for bad in (None, 377, 378):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, '安装序号'):
+                ci.check_mac_install_history(('9.2.1.1', bad), cached, app)
+        new = {'version': '9.2.1.1', 'number': 1, 'macInstallSerial': 379}
+        self.assertEqual(ci.check_mac_install_history(('9.2.1.2', 380), new, {}), 380)
+        with self.assertRaisesRegex(ValueError, '安装序号'):
+            ci.check_mac_install_history(('9.2.1.2', 379), new, {})
+        with self.assertRaisesRegex(ValueError, '安装序号'):
+            ci.check_mac_install_history(('9.2.1.2', 380), cached, dict(app, CFBundleVersion='9000.0.1'))
 
     def test_native_targets_follow_platform_and_deduplicate_shared_binaries(self):
         features = ci.contract.load(ci.BROWSER)[0]['features']
         mac, win, android = (ci.build_targets(name, features) for name in ('mac', 'windows', 'android'))
         for desktop in (mac, win):
             self.assertIn('aegis_gesture_unittests', desktop)
+            self.assertEqual(desktop.count('aegis_torrent_unittests'), 1)
             self.assertEqual(desktop.count('interactive_ui_tests'), 1)
         self.assertNotIn('aegis_gesture_unittests', android)
+        self.assertNotIn('aegis_torrent_unittests', android)
         self.assertIn('aegis_uninstall_view_unittests', win)
         self.assertNotIn('aegis_uninstall_view_unittests', mac)
         self.assertIn('access_internal_test_core_mac_unittests', mac)
         self.assertNotIn('access_internal_test_core_mac_unittests', win)
         future = [{'id': 'next', 'platforms': ['android-arm64'], 'nativeTargets': ['new_unittests']}]
         self.assertIn('new_unittests', ci.build_targets('android', future))
+
+    def test_link_requires_history_and_both_account_cases(self):
+        feature = next(f for f in ci.contract.load(ci.BROWSER)[0]['features'] if f['id'] == 'aegis-link-desktop-sync')
+        cases = {
+            'components_unittests': ['HistoryQueryResult.RangeCompletionRequiresExplicitFinalPage'],
+            'aegis_browser_unittests': ['AegisUIHandlerTest.LinkStorageBelongsToTheNativeAccountView',
+                                        'AegisUIHandlerTest.SettingsSignInRequiresAnActionAndKeepsTheDetailPage'],
+        }
+        self.assertEqual(set(feature['nativeTargets']), set(cases))
+        for tests in cases.values():
+            self.assertTrue(set(tests) <= set(feature['testFilters']))
+
+        def emit(argv, cwd, log, source, minimum):
+            tests = cases[Path(argv[0]).stem]
+            path = Path(next(a.split('=', 1)[1] for a in argv if str(a).startswith('--test-launcher-summary-output=')))
+            path.write_text(json.dumps({'all_tests': tests, 'per_iteration_data': [
+                {case: [{'status': 'SUCCESS'}] for case in tests}]}), encoding='utf-8')
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci, 'run', side_effect=emit):
+            root = Path(directory)
+            def verify(platform):
+                return ci.run_filtered_tests(feature, platform, root, root, root, 0, prefix='link-', suite='账号同步')
+
+            self.assertEqual(verify('windows')['executed'], 3)
+            cases['aegis_browser_unittests'].pop()
+            with self.assertRaisesRegex(ValueError, '未命中'):
+                verify('mac')
+            cases['components_unittests'].clear()
+            with self.assertRaisesRegex(ValueError, '清单为空'):
+                verify('windows')
+
+    def test_desktop_assistant_requires_conversation_and_capture(self):
+        feature = next(f for f in ci.contract.load(ci.BROWSER)[0]['features']
+                       if f['id'] == 'desktop-assistant-workpage')
+        self.assertEqual(set(feature['platforms']), {'mac-arm64', 'win-x64'})
+        self.assertEqual(feature['nativeTargets'], ['unit_tests'])
+        cases = ['AssistantConversationTest.Session', 'AssistantCaptureTest.Navigation']
+
+        def emit(argv, cwd, log, source, minimum):
+            self.assertIn('--test-launcher-retry-limit=0', argv)
+            path = next(arg.split('=', 1)[1] for arg in argv if str(arg).startswith('--test-launcher-summary-output='))
+            Path(path).write_text(json.dumps({'all_tests': cases, 'per_iteration_data': [
+                {case: [{'status': 'SUCCESS'}] for case in cases}]}), encoding='utf-8')
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci, 'run', side_effect=emit):
+            root = Path(directory)
+            for platform in ('mac', 'windows'):
+                report = ci.run_filtered_tests(feature, platform, root, root, root, 0, prefix='assistant-', suite='助手工作页')
+                self.assertEqual(report['cases'], sorted(cases))
+            cases.pop()
+            with self.assertRaisesRegex(ValueError, '未命中'):
+                ci.run_filtered_tests(feature, 'mac', root, root, root, 0, prefix='assistant-', suite='助手工作页')
 
     def test_gesture_summary_requires_all_selected_cases_once(self):
         case = 'AegisGestureSettingsTest.Practice'
@@ -2286,6 +2414,8 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 supervisor_contents = (ci.BROWSER / 'scripts/build_processes.py').read_text()
                 (browser / 'scripts/build_processes.py').write_text('raise SystemExit(99)')
                 (browser / 'scripts/build-android-access-core.sh').write_text('exit 97\n')
+                (browser / 'scripts/build-android-torrent.sh').write_text('exit 0\n')
+                (browser / 'scripts/verify-file-viewer-resources.py').write_text('import sys\nsys.exit(0)\n')
                 verifier = ci.BROWSER / 'scripts/android-build-profile.sh'
                 verifier_contents = verifier.read_bytes()
                 (browser / 'scripts' / verifier.name).write_text('echo changed-helper >&2; exit 99\n')
@@ -2343,6 +2473,10 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                         self.assertEqual(source_path, ci.ROOT)
                         self.assertTrue(binary)
                         return template.encode()
+                    if args == ('show', f'{commit}:./args/android-delivery-version.json'):
+                        self.assertEqual(source_path, browser)
+                        self.assertTrue(binary)
+                        return b'{"productVersion":"12.0.0.455"}'
                     if args == ('show', f'{commit}:apps/browser/scripts/build_processes.py'):
                         return supervisor_contents
                     if args == ('show', f'{commit}:apps/browser/scripts/build-android-access-core.sh'):
@@ -2391,7 +2525,7 @@ fi
 
                 validate_version.assert_called_once_with(
                     source, browser, 0, enforce_history=True, platform='android', android_args=template,
-                    android_patches=browser / 'patches')
+                    android_patches=browser / 'patches', android_metadata=b'{"productVersion":"12.0.0.455"}')
                 self.assertEqual((evidence / 'gn-profile-input.gn').read_bytes(), template.encode())
                 self.assertEqual((evidence / verifier.name).read_bytes(), verifier_contents)
                 if (source / 'generated-args.gn').exists():

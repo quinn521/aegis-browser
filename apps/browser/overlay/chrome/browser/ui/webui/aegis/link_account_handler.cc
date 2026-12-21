@@ -16,6 +16,7 @@
 #include "chrome/browser/ui/webui/aegis/link_collections.h"  // nogncheck
 #include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"  // nogncheck
 #include "chrome/browser/ui/webui/aegis/link_history.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_login_tab.h"  // nogncheck
 #include "chrome/browser/ui/webui/aegis/link_profile_data.h"  // nogncheck
 #include "chrome/browser/ui/webui/aegis/link_signout_dialog.h"  // nogncheck
 #include "chrome/browser/ui/webui/aegis/link_signout_extensions.h"  // nogncheck
@@ -23,6 +24,12 @@
 #include "components/history/core/common/pref_names.h"  // nogncheck
 #endif
 #include "chrome/common/aegis/link_account.h"
+#include "chrome/common/aegis/link_vault_buildflags.h"
+#if BUILDFLAG(AEGIS_LINK_NATIVE_VAULT)
+#include "chrome/browser/ui/webui/aegis/link_vault_consent.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_vault_passwords.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_vault_resume.h"  // nogncheck
+#endif
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/storage_partition.h"
@@ -82,6 +89,7 @@ void LinkAccountHandler::OnJavascriptDisallowed() {
 #endif
   request_.reset();
   active_page_ = GURL();
+  offline_email_.clear();
   pending_callback_.clear();
   csrf_.clear();
   user_id_.clear();
@@ -99,6 +107,14 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
   if (page != GURL(aegis::link::kAndroidSettingsPage)) {
     return;
   }
+#else
+  const bool settings_account = page == GURL(aegis::link::kSettingsPage);
+  if (!settings_account && page != GURL(aegis::link::kPage) &&
+      page != GURL(aegis::link::kProxyPage) &&
+      page != GURL(aegis::link::kPortalProfilePage) &&
+      page != GURL(aegis::link::kSignoutPage)) {
+    return;
+  }
 #endif
   AllowJavascript();
   if (active_page_ != page) {
@@ -111,6 +127,7 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
     user_id_.clear();
     csrf_.clear();
     active_page_ = page;
+    offline_email_.clear();
   }
   const auto& callback = args[0];
   const auto& action = args[1].GetString();
@@ -144,18 +161,16 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
   }
   RejectJavascriptCallback(callback, base::Value("unavailable"));
 #else
-  const bool settings_account = page == GURL(aegis::link::kSettingsPage);
-  if (!settings_account && page != GURL(aegis::link::kPage) &&
-      page != GURL(aegis::link::kProxyPage) &&
-      page != GURL(aegis::link::kPortalProfilePage) &&
-      page != GURL(aegis::link::kSignoutPage)) {
-    RejectJavascriptCallback(callback, base::Value("unavailable"));
+  // 代理与账号页的快捷入口也必须遵守本机解绑，仍允许登录和切回手动模式。
+  if ((action == "session" || action == "subscription") &&
+      profile->GetPrefs()->GetBoolean(aegis::link::kLocallyUnlinked)) {
+    RejectJavascriptCallback(callback, base::Value("signin"));
     return;
   }
-  // 原生设置路由仅承载前台账号表单。后台完成、专用退出窗和门户跳转各有自己的入口。
+  // 设置页仅管理账号和开关。密钥与集合读写不再经由设置页转发，退出窗仍独立核验扩展清单。
   if (settings_account && action != "session" && action != "login" &&
-      action != "requestSync" && action != "openSignout" && action != "key" &&
-      action != "profile" && action != "read" && action != "write") {
+      action != "requestSync" && action != "openSignout" &&
+      action != "passwordSync") {
     RejectJavascriptCallback(callback, base::Value("unavailable"));
     return;
   }
@@ -171,8 +186,8 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
     }
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
     if (action == "proxy") {
-      ResolveJavascriptCallback(callback,
-          aegis::link::ProxyAction(profile, user_id_, input));
+      ResolveJavascriptCallback(
+          callback, aegis::link::ProxyAction(profile, user_id_, input));
       return;
     }
 #endif
@@ -253,6 +268,71 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
     RejectJavascriptCallback(callback, base::Value("busy"));
     return;
   }
+#if BUILDFLAG(IS_MAC)
+  if (action == "unlinkLocal") {
+    const auto expected = aegis::link::SignoutDialog::ExpectedEpoch(contents);
+    if (page != GURL(aegis::link::kSignoutPage) ||
+        !aegis::link::SignoutDialog::IsOpen(contents) ||
+        offline_email_.empty() ||
+        offline_email_ != profile->GetPrefs()->GetString(aegis::link::kEmail) ||
+        (!expected.empty() && expected != Field(input, "epoch")) ||
+        contents->GetVisibility() != content::Visibility::VISIBLE ||
+        !contents->GetPrimaryMainFrame()->ConsumeTransientUserActivation()) {
+      RejectJavascriptCallback(callback, base::Value("account"));
+      return;
+    }
+    offline_email_.clear();
+    user_id_.clear();
+    csrf_.clear();
+    profile->GetPrefs()->SetBoolean(aegis::link::kLocallyUnlinked, true);
+    aegis::link::ClearSession(profile);
+    ResolveJavascriptCallback(callback, base::Value(true));
+    return;
+  }
+#endif
+  // 已打开的旧页面也不能沿用解除关联前的身份读写同步集合。
+  if (profile->GetPrefs()->GetBoolean(aegis::link::kLocallyUnlinked)) {
+    RejectJavascriptCallback(callback, base::Value("signin"));
+    return;
+  }
+#if BUILDFLAG(AEGIS_LINK_NATIVE_VAULT)
+  if (action == "passwordSync") {
+    // 只接受前台设置页的真实点击。WebUI
+    // 只能关闭或请求原生确认，不能授权、传入口令或条目。
+    auto session =
+        aegis::link::VaultPasswords::ForAccount(profile, user_id_, csrf_);
+    const auto enabled = input.FindBool("enabled");
+    if (!settings_account || !session || !enabled.has_value() ||
+        Field(input, "account") != user_id_ ||
+        contents->GetVisibility() != content::Visibility::VISIBLE ||
+        !contents->GetPrimaryMainFrame()->ConsumeTransientUserActivation()) {
+      RejectJavascriptCallback(callback, base::Value("unavailable"));
+      return;
+    }
+    if (!*enabled) {
+      session->SetSyncEnabled(false);
+      ResolveJavascriptCallback(callback, base::Value(true));
+      return;
+    }
+    if (session->SyncEnabled()) {
+      ResolveJavascriptCallback(callback, base::Value(true));
+      return;
+    }
+    auto offer = std::make_unique<aegis::link::VaultSyncOffer>();
+    offer->session = session;
+    aegis::link::ShowVaultConsent(
+        *contents, std::move(offer),
+        base::BindOnce(
+            [](base::WeakPtr<LinkAccountHandler> handler,
+               std::string callback) {
+              if (handler && handler->IsJavascriptAllowed())
+                handler->ResolveJavascriptCallback(base::Value(callback),
+                                                   base::Value(true));
+            },
+            weak_.GetWeakPtr(), callback.GetString()));
+    return;
+  }
+#endif
   if (action == "openSignout") {
     const auto& url = contents->GetLastCommittedURL();
     const auto epoch = Field(input, "epoch");
@@ -294,19 +374,21 @@ void LinkAccountHandler::Dispatch(const base::ListValue& args) {
     return;
   }
   if (action == "logout" || action == "signoutExtensions") {
-    if (page != GURL(aegis::link::kSignoutPage) ||
-        user_id_.empty() || csrf_.empty() || Field(input, "account") != user_id_) {
+    if (page != GURL(aegis::link::kSignoutPage) || user_id_.empty() ||
+        csrf_.empty() || Field(input, "account") != user_id_) {
       RejectJavascriptCallback(callback, base::Value("account"));
       return;
     }
     if (action == "signoutExtensions") {
-      ResolveJavascriptCallback(callback, aegis::link::PreviewSignoutExtensions(
-          contents, user_id_, input.FindList("ids")));
+      ResolveJavascriptCallback(callback,
+                                aegis::link::PreviewSignoutExtensions(
+                                    contents, user_id_, input.FindList("ids")));
       return;
     }
     // 退出只接受对本弹窗快照的选择，不能在提交阶段追加待卸载 ID。
     if (!aegis::link::SelectSignoutExtensions(
-            contents, user_id_, input.FindBool("removeExtensions").value_or(false))) {
+            contents, user_id_,
+            input.FindBool("removeExtensions").value_or(false))) {
       RejectJavascriptCallback(callback, base::Value("account"));
       return;
     }
@@ -371,12 +453,13 @@ void LinkAccountHandler::HistoryReady(std::string callback,
                                       base::DictValue input,
                                       history::QueryResults rows) {
   const base::Value id(callback);
-  if (web_ui()->GetWebContents()->GetLastCommittedURL().GetWithoutRef() != source_page) {
+  if (web_ui()->GetWebContents()->GetLastCommittedURL().GetWithoutRef() !=
+      source_page) {
     RejectJavascriptCallback(id, base::Value("unavailable"));
     return;
   }
-  // 账号必须仍然有效，查询也必须到达历史起点。不完整的结果不得参与合并或写回。
-  if (account != user_id_ || !rows.reached_beginning()) {
+  // 账号必须仍然有效，后端也必须明确返回最后一页。查询失败或截断时禁止合并和写回。
+  if (account != user_id_ || !rows.is_range_complete()) {
     RejectJavascriptCallback(
         id, base::Value(account == user_id_ ? "unavailable" : "account"));
     return;
@@ -401,8 +484,9 @@ void LinkAccountHandler::Fetch(std::string callback,
     request->headers.SetHeader("X-Aegis-Browser-Account", user_id_);
   }
   if (action == "write") {
-    // WebUI 已生成带整数 token 的 JSON。保留原文以免 base::Value 经 double 舍入 int64。
-    // 路径、账号、CSRF 和正文上限仍由原生桥控制，门户严格解码允许的字段。
+    // WebUI 已生成带整数 token 的 JSON。保留原文以免 base::Value 经 double 舍入
+    // int64。 路径、账号、CSRF
+    // 和正文上限仍由原生桥控制，门户严格解码允许的字段。
     const auto* change = input.FindString("change");
     if (!change || change->empty() || change->size() > 3 * 1024 * 1024 ||
         csrf_.empty()) {
@@ -447,8 +531,14 @@ void LinkAccountHandler::Fetch(std::string callback,
 }
 
 void LinkAccountHandler::StartLogin(const base::Value& callback) {
+  // 切换标签或离开 WebUI 前先应答，所有入口都直接进入同一原生登录流程。
   ResolveJavascriptCallback(callback, base::Value(true));
+#if BUILDFLAG(IS_ANDROID)
+  // Android 账号页没有标签栏入口，直接在当前原生页发起登录。
   aegis::link::BeginBrowserLogin(web_ui()->GetWebContents());
+#else
+  aegis::link::OpenBrowserLoginFrom(web_ui()->GetWebContents());
+#endif
 }
 
 void LinkAccountHandler::Received(std::string action,
@@ -456,7 +546,8 @@ void LinkAccountHandler::Received(std::string action,
   auto loader = std::move(request_);
   const base::Value id(std::move(pending_callback_));
   // 侧栏切换不一定销毁 WebUI；回包只属于发起它的账号或代理路由。
-  const auto page = web_ui()->GetWebContents()->GetLastCommittedURL().GetWithoutRef();
+  const auto page =
+      web_ui()->GetWebContents()->GetLastCommittedURL().GetWithoutRef();
   auto* profile = Profile::FromWebUI(web_ui());
   const bool quota_route =
 #if BUILDFLAG(IS_ANDROID)
@@ -472,6 +563,22 @@ void LinkAccountHandler::Received(std::string action,
   }
   const auto* info = loader->ResponseInfo();
   const int status = info && info->headers ? info->headers->response_code() : 0;
+  if (profile->GetPrefs()->GetBoolean(aegis::link::kLocallyUnlinked)) {
+    RejectJavascriptCallback(id, base::Value("signin"));
+    return;
+  }
+#if BUILDFLAG(IS_MAC)
+  offline_email_.clear();
+  if (status == 0 && (action == "session" || action == "logout") &&
+      page == GURL(aegis::link::kSignoutPage) &&
+      aegis::link::SignoutDialog::IsOpen(web_ui()->GetWebContents())) {
+    offline_email_ = profile->GetPrefs()->GetString(aegis::link::kEmail);
+    if (!offline_email_.empty()) {
+      RejectJavascriptCallback(id, base::Value("offlineSignout"));
+      return;
+    }
+  }
+#endif
   const bool signed_out = action == "logout" && status == 200;
   if (action == "logout" && !signed_out && status != 401) {
     // 请求被拒绝或断网时保留会话与扩展，允许用户重新核验后重试。
@@ -482,8 +589,9 @@ void LinkAccountHandler::Received(std::string action,
 #if BUILDFLAG(IS_ANDROID)
     const bool cleaned = true;
 #else
-    const bool cleaned = !signed_out || aegis::link::FinishSignoutExtensions(
-        web_ui()->GetWebContents(), user_id_);
+    const bool cleaned =
+        !signed_out || aegis::link::FinishSignoutExtensions(
+                           web_ui()->GetWebContents(), user_id_);
 #endif
     user_id_.clear();
     csrf_.clear();
@@ -542,15 +650,34 @@ void LinkAccountHandler::Received(std::string action,
     const auto* principal = data->FindDict("principal");
     user_id_ = Field(*principal, "id");
     csrf_ = Field(*data, "csrf_token");
+#if BUILDFLAG(AEGIS_LINK_NATIVE_VAULT)
+    // 只使用后台同步刚刚向 Link 核验的身份。WebUI
+    // 无权指定账号、种子或解密操作。
+    if (web_ui()->GetWebContents()->GetLastCommittedURL() ==
+        GURL(aegis::link::kBackgroundPage)) {
+      aegis::link::ResumeVaultSession(*profile, user_id_, csrf_);
+    }
+#endif
     base::DictValue result;
     result.Set("id", user_id_);
 #if BUILDFLAG(IS_ANDROID)
     result.Set("proxyControls", false);
 #else
-    if (page == GURL(aegis::link::kPage) || page == GURL(aegis::link::kSettingsPage))
-      result.Set("signoutLabel", base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));
+#if BUILDFLAG(AEGIS_LINK_NATIVE_VAULT)
+    if (page == GURL(aegis::link::kSettingsPage)) {
+      auto session =
+          aegis::link::VaultPasswords::ForAccount(profile, user_id_, csrf_);
+      if (session)
+        result.Set("passwordSync", session->SyncEnabled());
+    }
+#endif
+    if (page == GURL(aegis::link::kPage) ||
+        page == GURL(aegis::link::kSettingsPage))
+      result.Set("signoutLabel",
+                 base::UTF16ToUTF8(aegis::link::SignoutDialog::Label()));
     if (page == GURL(aegis::link::kSignoutPage))
-      result.Set("expectedEpoch", aegis::link::SignoutDialog::ExpectedEpoch(web_ui()->GetWebContents()));
+      result.Set("expectedEpoch", aegis::link::SignoutDialog::ExpectedEpoch(
+                                      web_ui()->GetWebContents()));
     if (page == GURL(aegis::link::kProxyPage)) {
 #if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
       result.Set("proxyControls", true);

@@ -19,7 +19,28 @@ const views = new WeakMap<HTMLElement, View>();
 
 export interface MarkdownActions {
   /** Called only by link activation. Rendering never navigates or fetches. */
-  openLink(url: string): void;
+  openLink(url: string, newTab?: boolean): void;
+}
+
+function bareUrlBoundary(value: string): number {
+  const start = value.match(/^https?:\/\//i)?.[0].length ?? 0;
+  const delimiter = value.slice(start).search(/[/?#]/u);
+  const authorityEnd = delimiter < 0 ? value.length : start + delimiter;
+  const host = value.slice(start, authorityEnd).match(/^[\p{L}\p{N}\p{M}.。．｡-]+/u)?.[0] ?? '';
+  const lastHostDot = start + Math.max(host.lastIndexOf('.'), host.lastIndexOf('．'), host.lastIndexOf('｡'));
+  const punctuation = /[，。；！？、：（）【】《》「」『』〈〉]/gu;
+  for (let match = punctuation.exec(value); match; match = punctuation.exec(value)) {
+    const index = match.index;
+    if (match[0] === '。' && index < authorityEnd) {
+      const remainder = value.slice(index + 1, authorityEnd);
+      // U+3002 inside the DNS labels can be a host separator even without
+      // a path. Beyond those labels, it can end a URL before Chinese prose.
+      if (/^[\p{L}\p{N}]/u.test(remainder) &&
+          (index < lastHostDot || delimiter >= 0 || /^[a-z0-9]/iu.test(remainder))) continue;
+    }
+    return index;
+  }
+  return -1;
 }
 
 /** Presentation cache only. The official journal remains the message owner. */
@@ -46,7 +67,7 @@ export function renderMarkdown(target: HTMLElement, source: string, actions: Mar
     const activate = (event: MouseEvent) => {
       // Never navigate this side-panel contents, including unpaired previews.
       event.preventDefault();
-      if (anchor.isConnected && (event.type === 'click' && event.button === 0 || event.type === 'auxclick' && event.button === 1)) actions.openLink(url);
+      if (anchor.isConnected && (event.type === 'click' && event.button === 0 || event.type === 'auxclick' && event.button === 1)) actions.openLink(url, event.ctrlKey || event.metaKey || event.button === 1);
     };
     anchor.addEventListener('click', activate); anchor.addEventListener('auxclick', activate);
     return anchor;
@@ -56,12 +77,12 @@ export function renderMarkdown(target: HTMLElement, source: string, actions: Mar
     const header = element('div'); header.className = 'code-heading';
     const language = element('span'); language.className = 'code-language';
     // Language info is a plain label; never a class name or an interpreter.
-    language.textContent = token.lang?.trim().split(/\s/)[0]?.slice(0, 40) || uiText('代码');
+    language.textContent = token.lang?.trim().split(/\s/)[0]?.slice(0, 40) || uiText('code.name');
     language.title = language.textContent;
-    const pre = element('pre'); pre.tabIndex = 0; pre.setAttribute('aria-label', `${language.textContent}代码`);
+    const pre = element('pre'); pre.tabIndex = 0; pre.setAttribute('aria-label', token.lang?.trim() ? uiText('code.language', {0: language.textContent}) : language.textContent);
     const code = element('code'); code.textContent = token.text; pre.append(code);
     spend(); spend();
-    const { button: copy, notice } = createCopyControl(document, { label: uiText('复制代码'), text: () => token.text, success: uiText('代码已复制。'), selectTarget: pre });
+    const { button: copy, notice } = createCopyControl(document, { label: uiText('code.copy'), text: () => token.text, success: uiText('code.copied'), selectTarget: pre });
     header.append(language, copy); card.append(header, pre, notice); return card;
   };
   const render = (tokens: readonly Token[], depth = 0): Node[] => {
@@ -94,16 +115,44 @@ export function renderMarkdown(target: HTMLElement, source: string, actions: Mar
         case 'em': nodes.push(container('em', token)); break;
         case 'del': nodes.push(container('del', token)); break;
         case 'blockquote': nodes.push(container('blockquote', token)); break;
-        case 'link': nodes.push(link(token.autolink ? token.href : decodeHTMLStrict(token.href), children(token), token.title)); break;
+        case 'link': {
+          // GFM's bare URL matcher accepts CJK sentence punctuation and can
+          // swallow the entire next sentence. Delimited/explicit destinations
+          // remain exact, including Unicode punctuation inside real paths.
+          if (token.autolink && token.raw === token.text && /^(?:https?:\/\/|www\.)/i.test(token.raw)) {
+            const boundary = bareUrlBoundary(token.text);
+            if (boundary >= 0) {
+              let end = boundary;
+              let parentheses = 0, brackets = 0;
+              for (const char of token.text.slice(0, end)) {
+                if (char === '(') parentheses--;
+                else if (char === '[') brackets--;
+                else if (char === ')') parentheses++;
+                else if (char === ']') brackets++;
+              }
+              while (end > 0) {
+                const last = token.text.charAt(end - 1);
+                if (last === ')' && parentheses > 0) parentheses--;
+                else if (last === ']' && brackets > 0) brackets--;
+                else break;
+                end--;
+              }
+              const suffix = token.text.slice(end);
+              nodes.push(link(token.href.slice(0, -suffix.length), [text(decodeHTMLStrict(token.text.slice(0, end)))], token.title), text(decodeHTMLStrict(suffix)));
+              break;
+            }
+          }
+          nodes.push(link(token.autolink ? token.href : decodeHTMLStrict(token.href), children(token), token.title)); break;
+        }
         case 'image': {
           // No remote-image fetch, beacon or arbitrary src. Explicit activation
           // may open its HTTP(S) source just like any other visible link.
-          nodes.push(link(decodeHTMLStrict(token.href), [text(`图片：${decodeHTMLStrict(token.text) || '查看图片'}`)], token.title));
+          nodes.push(link(decodeHTMLStrict(token.href), [text(uiText('image.named', {0: decodeHTMLStrict(token.text) || uiText('action.viewImage')}))], token.title));
           break;
         }
         case 'checkbox': {
           const checkbox = element('input'); checkbox.type = 'checkbox'; checkbox.checked = token.checked; checkbox.disabled = true;
-          checkbox.setAttribute('aria-label', token.checked ? '已完成' : '未完成'); nodes.push(checkbox, text(' ')); break;
+          checkbox.setAttribute('aria-label', token.checked ? uiText('common.done') : uiText('common.incomplete')); nodes.push(checkbox, text(' ')); break;
         }
         case 'list': {
           const list = element(token.ordered ? 'ol' : 'ul');
@@ -125,7 +174,7 @@ export function renderMarkdown(target: HTMLElement, source: string, actions: Mar
         }
         case 'table': {
           const wrapper = element('div'); wrapper.className = 'table-scroll'; wrapper.tabIndex = 0;
-          wrapper.setAttribute('role', 'region'); wrapper.setAttribute('aria-label', '表格，可横向滚动');
+          wrapper.setAttribute('role', 'region'); wrapper.setAttribute('aria-label', uiText('table.scrollable'));
           const table = element('table'); const head = element('thead'); const body = element('tbody');
           const row = (cells: Tokens.TableCell[], header: boolean) => {
             const tr = element('tr');

@@ -133,16 +133,23 @@ hold_for_cancellation() {
 case "$tool:$1" in
   curl:--disable)
     [[ "$2 $3 $4 $5 $6" == '--proto =https --fail --silent --show-error' ]]
+    curl_args=" $* "
+    [[ "$curl_args" == *' --http1.1 '* ]] || fail 16
+    [[ "$curl_args" == *' --connect-timeout 20 '* && "$curl_args" == *' --retry 2 '* ]]
+    [[ "$curl_args" == *' --retry-max-time 360 '* ]]
     diagnostic
     printf '%s\n' "$HTTPS_PROXY" > "$TMPDIR/download-diagnostics"
     while [[ "$1" != --output ]]; do shift; done
     case "$3" in
       'https://go.dev/dl/?mode=json&include=all')
+        [[ "$curl_args" == *' --max-time 180 '* ]]
         printf 'catalog\n' >> "$PREP_CALLS"
         [[ "$PREP_SCENARIO" == catalog-error ]] && fail 22
         cp "$PREP_CATALOG" "$2"
         ;;
       "https://dl.google.com/go/$PREP_ARCHIVE_NAME")
+        [[ "$curl_args" == *' --max-time 900 '* ]]
+        [[ "$curl_args" == *' --speed-time 180 '* && "$curl_args" == *' --speed-limit 1024 '* ]]
         printf 'archive\n' >> "$PREP_CALLS"
         if [[ "$PREP_SCENARIO" == download-cancel ]]; then
           hold_for_cancellation
@@ -321,6 +328,8 @@ function fixture(t, scenario) {
     mkdirSync(join(source, file, '..'), {recursive: true});
     copyFileSync(file, join(source, file));
   }
+  mkdirSync(join(source, 'apps/browser/mobile-torrent'), {recursive: true});
+  copyFileSync('scripts/ci/tests/ios-torrent-fixture.py', join(source, 'apps/browser/mobile-torrent/build.py'));
   const fixtureRuntime = {...runtime, goNotices: [goLicense], modules: [{...noticeRecord, notices: [moduleLicense]}]};
   writeFileSync(join(source, noticeRoot, 'go-runtime.json'), JSON.stringify(fixtureRuntime));
   mkdirSync(noticeModuleDir);
@@ -404,6 +413,20 @@ function assertPrivate({job, trace, foreignTemp, globalPair, globalToolBytes}, s
 const starting = 'EmbeddedCore preparation starting (tool diagnostics withheld)\n';
 const setupExited = code => `locked Go setup exited with status ${code}\n`;
 const exited = code => `EmbeddedCore preparation exited with status ${code}\n`;
+const failedAt = phase => `iOS 归档准备失败阶段为 ${phase}\n`;
+
+function failurePhase(scenario) {
+  if (scenario.startsWith('version-')) return '';
+  if (scenario === 'tidy') return failedAt('Go 模块准备');
+  if (['missing-module', 'wrong-module-notice'].includes(scenario)) return failedAt('Go 模块声明校验');
+  if (['bind', 'redirected-framework', 'unexpected-version'].includes(scenario)) return failedAt('gomobile bind');
+  if (scenario.startsWith('changed-')) return failedAt('EmbeddedCore 切片校验');
+  if (['record', 'metadata-go', 'metadata-commit'].includes(scenario)) return failedAt('EmbeddedCore 构建回执');
+  if (['metadata-xcode', 'metadata-iphoneos', 'metadata-iphonesimulator'].includes(scenario)) {
+    return failedAt('EmbeddedCore 初始化与工具链检查');
+  }
+  return failedAt('Go 绑定工具安装与验证');
+}
 
 for (const [scenario, phase, status] of [
   ['version-failure', 'go version', 42],
@@ -437,7 +460,8 @@ for (const [scenario, phase, status] of [
     assert.ifError(result.error);
     assertPrivate(setup, result.stdout, result.stderr);
     assert.equal(result.status, status, result.stderr);
-    assert.equal(result.stderr, starting + setupExited(scenario.startsWith('version-') ? status : 0) + exited(status));
+    assert.equal(result.stderr, starting + setupExited(scenario.startsWith('version-') ? status : 0) +
+      failurePhase(scenario) + exited(status));
     assert(readFileSync(setup.calls, 'utf8').includes(phase), `fixture must reach ${phase}`);
     assert(!existsSync(join(setup.products, 'build-manifest.json')));
     assert(!existsSync(join(setup.products, 'embedded-core-lock.json')));
@@ -463,6 +487,26 @@ for (const [scenario, status, reachesArchive] of [
   });
 }
 
+test('真机归档准备仅公开下载阶段和白名单错误类别', t => {
+  const setup = fixture(t, 'bt-download');
+  const result = spawnSync('bash', bash, {...setup.options, timeout: fullPreparationTimeoutMs});
+  assert.ifError(result.error);
+  assertPrivate(setup, result.stdout, result.stderr);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stderr, starting + setupExited(0) + failedAt('Boost 下载与校验 (http-403)') + exited(1));
+});
+
+test('真机归档准备拒绝缺少 BT 依赖声明的产物', t => {
+  const setup = fixture(t, 'missing-bt-notices');
+  const result = spawnSync('bash', bash, {...setup.options, timeout: fullPreparationTimeoutMs});
+  assert.ifError(result.error);
+  assertPrivate(setup, result.stdout, result.stderr);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stderr, starting + setupExited(0) + failedAt('BT 产物复制与检查') + exited(1));
+  assert(existsSync(join(setup.job, 'AegisTorrent/iphoneos/libAegisTorrent.a')));
+  assert(!existsSync(join(setup.job, 'AegisTorrent/AegisTorrentNotices.txt')));
+});
+
 for (const scenario of ['cold-install', 'installed-gomobile', 'wrong-gobind']) {
   test(`EmbeddedCore preparation retains the archive inputs on ${scenario}`, t => {
     const setup = fixture(t, scenario);
@@ -471,6 +515,9 @@ for (const scenario of ['cold-install', 'installed-gomobile', 'wrong-gobind']) {
     assertPrivate(setup, result.stdout, result.stderr);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, starting + setupExited(0) + exited(0));
+    assert.equal(readFileSync(join(setup.job, 'AegisTorrent/iphoneos/libAegisTorrent.a'), 'utf8'), 'archive');
+    assert.equal(readFileSync(join(setup.job, 'AegisTorrent/aegis_torrent.h'), 'utf8'), 'bridge');
+    assert.equal(readFileSync(join(setup.job, 'AegisTorrent/AegisTorrentNotices.txt'), 'utf8'), 'notices');
     const calls = readFileSync(setup.calls, 'utf8');
     assert.match(calls, /catalog\n/u);
     assert.match(calls, /archive\n/u);

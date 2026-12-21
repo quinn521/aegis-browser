@@ -15,6 +15,8 @@ class ReleaseFixture < Minitest::Test
           sys.exit(2)
     PY
     git('init', '-q')
+    # 测试结束后立即删除临时仓库，避免后台维护同时移除锁文件。
+    git('config', '--local', 'maintenance.auto', 'false')
     git('config', 'user.name', 'Fixture')
     git('config', 'user.email', 'fixture@example.invalid')
     git('add', '.')
@@ -60,6 +62,22 @@ class ReleaseFixture < Minitest::Test
 end
 
 class ReleaseTest < ReleaseFixture
+  def test_receipt_records_four_part_product_version_for_new_packages
+    req, = package(version: '1.1.0', build: '48')
+    assert_equal '1.1.0.48', JSON.parse(File.read(req.manifest_path)).fetch('productVersion')
+  end
+
+  def test_new_package_requires_the_project_identity
+    assert_nil request.validate_stage!('package')
+    [{version: '3.3'}, {build: '70'}].each do |options|
+      mismatch = request(destination: 'testflight', **options)
+      error = assert_raises(AegisRelease::Error) { mismatch.validate_stage!('package') }
+      assert_includes error.message, '3.2 (69) from apps/ios/project.yml'
+      assert_raises(AegisRelease::Error) { AegisRelease::Pipeline.new(mismatch, Object.new).package }
+      mismatch.validate_stage!('status')
+    end
+  end
+
   def test_native_identity_accepts_quoted_and_unquoted_scalars_in_supported_schemas
     ['1.0', '1.10', '1.0.1', '"1.0"', "'1.0'"].each do |version|
       ['127', '"127"', "'127'"].each do |build|
@@ -639,6 +657,7 @@ class ReleaseTest < ReleaseFixture
       'RELEASE_RECOVERABLE' => 'true', 'RELEASE_STAGE' => 'package',
       'RELEASE_VERSION' => '3.2', 'RELEASE_BUILD' => '69', 'RELEASE_RUN_ID' => 'ios-gh-1-1',
       'AEGIS_APPLE_TEAM_ID' => 'ABCDEFGHIJ', 'AEGIS_IOS_CERT_SHA1' => 'A' * 40,
+      'AEGIS_LINK_PRODUCTION_PORTAL' => 'https://link.example.com',
       'AEGIS_IOS_PROFILES' => AegisRelease::IOS_TARGETS.values.to_h { |id| [id, 'fixture'] }.to_json,
       'AEGIS_IOS_BETA_TEST_NODE_ENABLED' => nil, 'AEGIS_IOS_EXTERNAL_BETA' => nil
     )
@@ -648,8 +667,10 @@ class ReleaseTest < ReleaseFixture
       FileUtils.mkdir_p(private_root)
       events = []
       builder = Object.new
+      checks = self
       builder.define_singleton_method(:update_code_signing_settings) { |**_options| events << :signing }
-      builder.define_singleton_method(:build_app) do |**_options|
+      builder.define_singleton_method(:build_app) do |**options|
+        checks.assert_includes Shellwords.split(options.fetch(:xcargs)), 'AEGIS_LINK_PRODUCTION_PORTAL=https://link.example.com'
         events << :build
         raise AegisRelease::Error, 'fixture Fastlane boundary'
       end
@@ -664,6 +685,7 @@ class ReleaseTest < ReleaseFixture
       end
       flow.define_singleton_method(:admit_source!) { events << :source }
       flow.define_singleton_method(:run) do |*args, **_options|
+        events << :portal if args[2].to_s.end_with?('/ios_link_portal.py')
         case args[2]
         when 'check-manual-archive'
           events << :guard
@@ -676,7 +698,7 @@ class ReleaseTest < ReleaseFixture
       end
       error = assert_raises(AegisRelease::Error, &archive)
       assert_equal(deny_late ? 'late archive guard rejected the run' : 'fixture Fastlane boundary', error.message)
-      expected = [:source, :guard, :firebase, :core] + [:signing] * 4 + [:source, :guard]
+      expected = [:source, :portal, :guard, :firebase, :core] + [:signing] * 4 + [:source, :guard]
       expected << :build unless deny_late
       assert_equal expected, events
     end
@@ -733,10 +755,11 @@ class ReleaseTest < ReleaseFixture
         checks.assert_includes(build_options.fetch(:xcargs).split, "AEGIS_ACCESS_RELEASE_CHANNEL=#{profile}")
         File.write(File.join(build_options.fetch(:output_directory), build_options.fetch(:output_name)), 'fixture IPA')
       end
-      keys = %w[AEGIS_APPLE_TEAM_ID AEGIS_IOS_PROFILES AEGIS_IOS_CERT_SHA1 AEGIS_IOS_BETA_TEST_NODE_ENABLED
+      keys = %w[AEGIS_APPLE_TEAM_ID AEGIS_IOS_PROFILES AEGIS_IOS_CERT_SHA1 AEGIS_IOS_BETA_TEST_NODE_ENABLED AEGIS_LINK_PRODUCTION_PORTAL
                 AEGIS_IOS_TEST_NODE_BASE64 AEGIS_IOS_TEST_SUBSCRIPTION_BASE64 AEGIS_IOS_EXTERNAL_BETA]
       previous = keys.to_h { |key| [key, ENV[key]] }
       ENV['AEGIS_APPLE_TEAM_ID'] = 'ABCDEFGHIJ'
+      ENV['AEGIS_LINK_PRODUCTION_PORTAL'] = 'https://link.example.com'
       ENV['AEGIS_IOS_CERT_SHA1'] = 'A' * 40
       ENV['AEGIS_IOS_PROFILES'] = AegisRelease::IOS_TARGETS.values.to_h { |id| [id, 'fixture'] }.to_json
       if private_beta
@@ -758,6 +781,9 @@ class ReleaseTest < ReleaseFixture
     shared = 'apps/browser/overlay/chrome/browser/resources/aegis/enhancements_shared'
     viewer = 'apps/browser/overlay/chrome/browser/resources/aegis/file_viewer/viewer.js'
     write(viewer, '// 本地文件阅读器')
+    write('assets/site-panel/fixture.png', 'city')
+    write('fixtures/access/share-links/fixture.json', '{}')
+    write('apps/browser/mobile-torrent/torrent.cc', 'torrent')
     write('scripts/release/ios_embedded_core.py', '# tracked Xcode verifier')
     write("#{shared}/viewer.html", '<html>committed viewer</html>')
     write("#{shared}/vendor/purify.min.js", 'committed sanitizer')
@@ -765,6 +791,12 @@ class ReleaseTest < ReleaseFixture
     write(vectors, '{"vectors":[]}')
     git('add', '.')
     git('commit', '-qm', 'shared iOS resource inputs')
+    original_digest = AegisRelease.native_inputs_digest(@root)
+    write('apps/browser/mobile-torrent/torrent.cc', 'changed torrent')
+    refute_equal original_digest, AegisRelease.native_inputs_digest(@root)
+    write('apps/browser/mobile-torrent/torrent.cc', 'torrent')
+    write('assets/site-panel/local-only.png', '不得进入归档')
+    assert_equal original_digest, AegisRelease.native_inputs_digest(@root)
     write("#{shared}/local-only.js", 'must not enter the archive')
     req = request(signing_mode: 'manual')
     builder = Object.new
@@ -774,16 +806,20 @@ class ReleaseTest < ReleaseFixture
       snapshot = File.expand_path('../..', File.dirname(options.fetch(:project)))
       checks.assert File.file?(File.join(snapshot, 'scripts/release/ios_embedded_core.py'))
       checks.assert_equal '// 本地文件阅读器', File.read(File.join(snapshot, viewer))
+      checks.assert_equal 'city', File.read(File.join(snapshot, 'assets/site-panel/fixture.png'))
+      checks.assert_equal '{}', File.read(File.join(snapshot, 'fixtures/access/share-links/fixture.json'))
+      checks.refute File.exist?(File.join(snapshot, 'assets/site-panel/local-only.png'))
       checks.assert_equal '<html>committed viewer</html>', File.read(File.join(snapshot, shared, 'viewer.html'))
       checks.assert_equal 'committed sanitizer', File.read(File.join(snapshot, shared, 'vendor/purify.min.js'))
       checks.assert_equal '{"vectors":[]}', File.read(File.join(snapshot, vectors))
       checks.refute File.exist?(File.join(snapshot, shared, 'local-only.js'))
       File.write(File.join(options.fetch(:output_directory), options.fetch(:output_name)), 'fixture IPA')
     end
-    keys = %w[AEGIS_APPLE_TEAM_ID AEGIS_IOS_PROFILES AEGIS_IOS_CERT_SHA1]
+    keys = %w[AEGIS_APPLE_TEAM_ID AEGIS_IOS_PROFILES AEGIS_IOS_CERT_SHA1 AEGIS_LINK_PRODUCTION_PORTAL]
     previous = keys.to_h { |key| [key, ENV[key]] }
     ENV['AEGIS_APPLE_TEAM_ID'] = 'ABCDEFGHIJ'
-      ENV['AEGIS_IOS_CERT_SHA1'] = 'A' * 40
+    ENV['AEGIS_LINK_PRODUCTION_PORTAL'] = 'https://link.example.com'
+    ENV['AEGIS_IOS_CERT_SHA1'] = 'A' * 40
     ENV['AEGIS_IOS_PROFILES'] = AegisRelease::IOS_TARGETS.values.to_h { |id| [id, 'fixture'] }.to_json
     fixture_pipeline(req, builder).package_ios
   ensure

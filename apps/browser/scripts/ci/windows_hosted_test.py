@@ -1,9 +1,13 @@
 """付费编排的失败边界；用真实子进程和临时 Git 仓库验证。"""
+import base64
+import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import runpy
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -23,6 +27,55 @@ class HostedTrialTest(unittest.TestCase):
     def test_real_process_output_is_retained(self):
         self.runner.run('success', [sys.executable, '-c', 'print("representative input")'], self.root)
         self.assertIn('representative input', (self.logs / 'success.log').read_text())
+
+    def test_installed_torrent_headers_keep_source_clean(self):
+        source = self.root / 'src'
+        deps = source / 'third_party/aegis_libtorrent'
+        deps.mkdir(parents=True)
+        ignore = hosted.BROWSER / 'overlay/third_party/aegis_libtorrent/.gitignore'
+        (deps / '.gitignore').write_bytes(ignore.read_bytes())
+        hosted.candidate.git(source, 'init', '-q')
+        hosted.candidate.git(source, 'add', 'third_party/aegis_libtorrent/.gitignore')
+        hosted.candidate.git(source, '-c', 'user.name=测试', '-c',
+                             'user.email=test@example.invalid', 'commit', '-qm', '固定输入')
+        packages = runpy.run_path(str(hosted.BROWSER / 'scripts/bootstrap-torrent-deps.py'))
+        for filename, _, _, _, destination in packages['PACKAGES']:
+            for path in (deps / 'dist' / filename, deps / destination / 'test.hpp'):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+        self.assertFalse(hosted.candidate.git(source, 'status', '--porcelain'))
+        # 依赖树之外的文件仍然需要触发源码变更检查。
+        (deps / packages['BOOST'] / 'unrelated.hpp').touch()
+        self.assertIn('unrelated.hpp', hosted.candidate.git(
+            source, 'status', '--porcelain', '--untracked-files=all'))
+
+    def test_reuse_torrent_headers_with_windows_paths(self):
+        install = runpy.run_path(str(hosted.BROWSER / 'scripts/bootstrap-torrent-deps.py'))['install']
+        package = self.root / 'headers.tar'
+        original = self.root / 'a.hpp'
+        original.write_bytes(b'original')
+        with tarfile.open(package, 'w') as archive:
+            archive.add(original, 'pkg/include/a.hpp')
+        destination = self.root / 'installed'
+        install(package, 'pkg', destination)
+        relative = Path.relative_to
+
+        # 让非 Windows 主机也实际比较两种路径类型。
+        def windows_relative(item, *args, **kwargs):
+            result = relative(item, *args, **kwargs)
+            return PureWindowsPath(result) if args == (destination,) else result
+
+        with patch.object(Path, 'relative_to', windows_relative):
+            install(package, 'pkg', destination)
+            header = destination / 'include/a.hpp'
+            header.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, '现有源码与固定版本不同'):
+                install(package, 'pkg', destination)
+            self.assertEqual(header.read_bytes(), b'changed')
+            header.write_bytes(b'original')
+            (destination / 'extra.hpp').touch()
+            with self.assertRaisesRegex(ValueError, '现有源码与固定版本不同'):
+                install(package, 'pkg', destination)
 
     def test_fixed_source_has_origin_before_gclient_takeover(self):
         upstream = self.root / 'upstream'
@@ -48,6 +101,63 @@ class HostedTrialTest(unittest.TestCase):
         git(source, 'remote', 'set-url', 'origin', 'https://example.invalid/wrong.git')
         with self.assertRaisesRegex(ValueError, 'origin'):
             hosted.verify_source_identity(source, upstream.as_uri(), base)
+
+    def preflight_repository(self):
+        source = self.root / 'chromium'
+        source.mkdir()
+        git = hosted.candidate.git
+        git(source, 'init', '-q')
+        data = b'fixed sparse input'
+        for path in hosted.PREFLIGHT_PATHS:
+            entry = source / path
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_bytes(data)
+        git(source, 'add', '.')
+        git(source, '-c', 'user.name=CI', '-c', 'user.email=test@example.invalid',
+            '-c', 'commit.gpgSign=false', 'commit', '-qm', '固定预检清单')
+        base = git(source, 'rev-parse', 'HEAD')
+        git(source, 'fetch', '-q', '.', base)
+        return source, base, data
+
+    def test_preload_restores_verified_blobs_for_git_checkout(self):
+        source, base, data = self.preflight_repository()
+        blob = hosted.candidate.git(source, 'rev-parse', base + ':DEPS')
+        # 五个文件共享一个对象，从临时仓库删除它，以检验真实的对象恢复。
+        loose = source / '.git/objects' / blob[:2] / blob[2:]
+        loose.chmod(0o600)
+        loose.unlink()
+        with patch.object(hosted.http.client, 'HTTPSConnection') as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = base64.b64encode(data)
+            hosted.preload_preflight_blobs(source, base, None, self.logs)
+        receipt = json.loads((self.logs / 'source-prefetch.json').read_bytes())
+        self.assertEqual(receipt, {'commit': base, 'inputs': {
+            path: {'blob': blob, 'sha256': hashlib.sha256(data).hexdigest()}
+            for path in hosted.PREFLIGHT_PATHS}})
+        self.assertEqual(hosted.candidate.git(source, 'cat-file', 'blob', blob), data.decode())
+
+    def test_preload_rejects_wrong_commit_and_corrupt_blob(self):
+        source, base, _ = self.preflight_repository()
+        with patch.object(hosted.http.client, 'HTTPSConnection') as connection:
+            with self.assertRaisesRegex(ValueError, '固定提交'):
+                hosted.preload_preflight_blobs(source, '0' * 40, None, self.logs)
+            connection.assert_not_called()
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = base64.b64encode(b'wrong content')
+            with self.assertRaisesRegex(ValueError, 'Git 对象不匹配'):
+                hosted.preload_preflight_blobs(source, base, None, self.logs)
+        self.assertFalse((self.logs / 'source-prefetch.json').exists())
+
+    def test_preload_records_fallback_on_upstream_http_failure(self):
+        source, base, _ = self.preflight_repository()
+        with patch.object(hosted.http.client, 'HTTPSConnection') as connection:
+            connection.return_value.getresponse.return_value.status = 502
+            hosted.preload_preflight_blobs(source, base, None, self.logs)
+        receipt = json.loads((self.logs / 'source-prefetch.json').read_bytes())
+        self.assertEqual(receipt['inputs'], {
+            path: {'gitFallback': True, 'httpStatus': 502} for path in hosted.PREFLIGHT_PATHS})
 
     def test_nonzero_exit_preserves_log_and_fails(self):
         with self.assertRaisesRegex(RuntimeError, '退出码 3'):
@@ -170,6 +280,12 @@ class HostedTrialTest(unittest.TestCase):
                 r'TEST(?:_F)?\((\w+),\s*(\w+)\)', access)
         })
         self.assertIn(hosted.ACCESS_CORE_TESTS, hosted.TARGETS)
+        self.assertIn(hosted.TORRENT_TESTS, hosted.TARGETS)
+        windows_bt = (source / 'aegis_torrent_win_browsertest.cc').read_text(encoding='utf-8')
+        self.assertEqual(hosted.TORRENT_BROWSER_CASES, {
+            'AegisTorrentWinBrowserTest.' + name for name in re.findall(
+                r'IN_PROC_BROWSER_TEST_F\(AegisTorrentWinBrowserTest,\s*(\w+)\)', windows_bt)
+        })
 
     def test_selected_assistant_gate_cases_exist_in_the_actual_native_sources(self):
         source = hosted.BROWSER / 'overlay/chrome/browser/ui/webui/aegis_agent'
@@ -181,6 +297,37 @@ class HostedTrialTest(unittest.TestCase):
                         hosted.ASSISTANT_NATIVE_CASES - actual)
         self.assertIn('assistant_action_browsertests', hosted.TARGETS)
         self.assertIn('assistant_page_text_tests', hosted.TARGETS)
+        self.assertIn(hosted.ASSISTANT_CONTENT_TESTS, hosted.TARGETS)
+        content_cases = hosted.assistant_content_cases(hosted.BROWSER / 'overlay' / hosted.ASSISTANT_CONTENT_SOURCE)
+        self.assertIn('FindNodeAtPointTest.TargetInMainDocumentBasic', content_cases)
+        self.assertIn('PageContentProtoUtilTestWithWebContents.ConvertPopup', content_cases)
+
+    def test_content_receipt_requires_each_parameterized_case(self):
+        cases = hosted.assistant_content_cases(hosted.BROWSER / 'overlay' / hosted.ASSISTANT_CONTENT_SOURCE)
+        first_suite_case = 'All/PageContentProtoUtilTestIframeSilentFail.IframeDestroyed/1'
+        second_suite_case = ('All/PageContentProtoUtilAutofillRedactionTest.'
+                             'ConvertFormControlDataWithAutofill_RedactsOtpFields/3')
+        self.assertEqual(sum(name.startswith('All/') for name in cases), 42)
+        self.assertIn(first_suite_case, cases)
+        self.assertIn(second_suite_case, cases)
+        receipt = self.root / 'assistant_content_tests.json'
+        for missing in (None, first_suite_case, second_suite_case):
+            iteration = {name: [{'status': 'SUCCESS'}] for name in cases if name != missing}
+            receipt.write_text(json.dumps({'per_iteration_data': [iteration]}))
+            if missing is None:
+                self.assertEqual(hosted.check_test_summary(receipt, cases), len(cases))
+            else:
+                with self.assertRaisesRegex(ValueError, '清单'):
+                    hosted.check_test_summary(receipt, cases)
+
+    def test_incremental_assistant_build_includes_native_settings_dependencies(self):
+        script = (hosted.BROWSER / 'scripts/assistant-dev.ps1').read_text(encoding='utf-8')
+        native_files = script.split('$nativeFiles = @(', 1)[1].split('\n)', 1)[0]
+        for name in ('chrome/browser/ui/webui/settings/settings_ui.cc',
+                     'chrome/browser/ui/webui/settings/BUILD.gn',
+                     'chrome/browser/resources/aegis/enhancements_shared/i18n.js'):
+            self.assertIn(f"'{name}'", native_files)
+            self.assertTrue((hosted.BROWSER / 'overlay' / name).is_file())
 
     def test_plain_gtest_receipt_rejects_missing_partial_duplicate_and_skipped_cases(self):
         expected = {'Text.A', 'Text.B'}

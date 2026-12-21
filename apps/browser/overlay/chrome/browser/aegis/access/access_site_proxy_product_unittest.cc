@@ -53,6 +53,12 @@
 #include "services/network/test/test_network_context.h"
 #include "services/network/test/test_url_loader_client.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+#include "base/values.h"
+#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
+#include "chrome/common/aegis/pref_names.h"  // nogncheck
+#include "components/prefs/scoped_user_pref_update.h"
+#endif
 #if BUILDFLAG(IS_MAC)
 #include <map>
 
@@ -62,13 +68,9 @@
 #include "base/test/simple_test_tick_clock.h"
 #include "base/test/task_environment.h"
 #include "base/uuid.h"
-#include "base/values.h"
 // 手动节点用例及其服务和测试数据均由 is_mac 分支启用。
 #include "chrome/browser/aegis/access/access_options_service.h"  // nogncheck
-#include "chrome/browser/aegis/access/access_strict_site_proxy_mac.h"
-#include "chrome/common/aegis/pref_names.h"  // nogncheck
 #include "components/aegis_access/access_test_node_test_fixture.h"  // nogncheck
-#include "components/prefs/scoped_user_pref_update.h"
 #endif
 
 namespace aegis::access {
@@ -586,7 +588,7 @@ class AccessSiteProxyProductTest : public testing::Test {
   OwnershipKey owner_;
 };
 
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 namespace {
 class AccessFixedHttpsSiteProductTest : public AccessSiteProxyProductTest {
  protected:
@@ -616,6 +618,17 @@ TEST_F(AccessFixedHttpsSiteProductTest, SavesExactHostAndKeepsPinAfterProxyFault
   ASSERT_TRUE(bubble_->SetFixedHttpsProxyForSite(host, endpoint, bound.GetCallback()));
   const auto group = StrictSiteProxyGroupForUrl(profile_.get(), site);
   ASSERT_TRUE(group);
+  const auto* binding =
+      profile_->GetPrefs()->GetDict(aegis::prefs::kStrictSiteProxyNodes)
+          .FindDict(host.value);
+  ASSERT_TRUE(binding);
+  ASSERT_TRUE(binding->FindString("group"));
+  EXPECT_EQ(*binding->FindString("group"), *group);
+  EXPECT_EQ(binding->FindInt("contract_version"),
+            static_cast<int>(aegis_access::kCurrentSiteBindingContractVersion));
+  ASSERT_TRUE(binding->FindString("core_id"));
+  EXPECT_EQ(*binding->FindString("core_id"),
+            aegis_access::kDefaultSiteBindingCoreId);
   EXPECT_EQ(bubble_->SavedFixedHttpsProxy(*group), endpoint);
   EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), GURL("https://other.example.com/")));
   ASSERT_TRUE(bound.Wait());
@@ -746,7 +759,21 @@ TEST_F(AccessFixedHttpsSiteProductTest,
   EXPECT_TRUE(bubble_->SetStrictSiteProxy(host, std::nullopt, {}));
   EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(), site));
 }
+#if BUILDFLAG(IS_WIN)
+TEST_F(AccessFixedHttpsSiteProductTest,
+       RejectsNonFixedHttpsStrictSiteBindingOnWindows) {
+  const AccessSiteHost host{"app.example.com"};
+  EXPECT_FALSE(bubble_->SetStrictSiteProxy(
+      host, std::string("internal-test-profile:node-1"), {}));
+  EXPECT_FALSE(StrictSiteProxyGroupForUrl(profile_.get(),
+                                          GURL("https://app.example.com/")));
+}
+#endif
+}  // namespace
+#endif
 
+#if BUILDFLAG(IS_MAC)
+namespace {
 class SavedProfileTestVault final : public AccessTestNodeVaultMac::Backend {
  public:
   using Rows = std::map<std::pair<std::string, std::string>, std::string>;

@@ -237,6 +237,11 @@ class AccountCore final
 
   void RefreshSession() {
     session_retry_timer_.Stop();
+    // 本机解除关联后门户 Cookie 可能仍然有效。只有显式登录能恢复关联。
+    if (profile_->GetPrefs()->GetBoolean(kLocallyUnlinked)) {
+      RevokeSession();
+      return;
+    }
     if (!IsAccountAccelerationAdmitted(profile_) || session_loader_) {
       return;
     }
@@ -560,6 +565,10 @@ class AccountCore final
 
   void SessionReceived(std::optional<std::string> body) {
     auto loader = std::move(session_loader_);
+    if (profile_->GetPrefs()->GetBoolean(kLocallyUnlinked)) {
+      RevokeSession();
+      return;
+    }
     const auto* info = loader->ResponseInfo();
     const int code =
         info && info->headers ? info->headers->response_code() : 0;

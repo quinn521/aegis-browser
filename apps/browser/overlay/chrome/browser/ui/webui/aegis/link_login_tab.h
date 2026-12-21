@@ -1,11 +1,16 @@
-// 桌面菜单的显式登录入口，标签的查找和创建均限于调用方所在的窗口。
+// 桌面菜单和账号 WebUI 共用窗口内的原生登录标签，不跨窗口或资料查找。
 #ifndef CHROME_BROWSER_UI_WEBUI_AEGIS_LINK_LOGIN_TAB_H_
 #define CHROME_BROWSER_UI_WEBUI_AEGIS_LINK_LOGIN_TAB_H_
 
 class BrowserWindowInterface;
+namespace content {
+class WebContents;
+}
 
 namespace aegis::link {
-// 激活该窗口正在进行的原生登录，或保留原标签并从新标签直接打开门户。
+// 头像和盾牌聚焦同窗的原生登录标签，没有时新建前台标签，保留当前页面。
 void OpenBrowserLoginTab(BrowserWindowInterface* browser);
+// 账号和代理设置沿用同一窗口规则。仅独立首启欢迎窗在自身内登录。
+void OpenBrowserLoginFrom(content::WebContents* source);
 }  // namespace aegis::link
 #endif

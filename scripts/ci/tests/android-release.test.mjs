@@ -36,6 +36,18 @@ test('public Android release keeps write permission on the publisher only', () =
   }
 });
 
+test('管理员验证失败后不解析空计划，缺少计划时也不能进入源码预检', () => {
+  const {steps} = parse(readFileSync('.github/workflows/android-delivery-backend.yml', 'utf8')).jobs.admission;
+  const source = steps.find(step => step.id === 'source');
+  const runner = steps.find(step => step.id === 'runner');
+  for (const value of [source.env.RELEASE_DESTINATION, source.env.RELEASE_TAG,
+    runner.env.ANDROID_SIGNING_ROUTE, runner.env.ANDROID_PACKAGE_SOURCE_SHA]) {
+    assert(value.startsWith('${{ steps.plan.outputs.plan && fromJSON(steps.plan.outputs.plan).'));
+  }
+  assert(source.run.startsWith('test -n "$ANDROID_DELIVERY_PLAN"\n'));
+  assert.equal(spawnSync('bash', ['-e', '-c', source.run], {env: {ANDROID_DELIVERY_PLAN: ''}}).status, 1);
+});
+
 test('Android delivery runs on canonical main and records the sealed package before Play', () => {
   const simple = parse(readFileSync('.github/workflows/android-delivery.yml', 'utf8'));
   const full = parse(readFileSync('.github/workflows/android-delivery-full.yml', 'utf8'));
@@ -172,14 +184,30 @@ test('preflight stays closed until Android release is enabled on current main', 
   assert.equal((await androidReleasePreflight(sha, options)).line, 'main');
   await assert.rejects(androidReleasePreflight(sha, {...options, environment: {...environment, AEGIS_ANDROID_RELEASE_ENABLED: 'false'}}), /enabled/iu);
   await assert.rejects(androidReleasePreflight(sha, {...options, quality: async () => false}), /quality/iu);
-  await assert.rejects(androidReleasePreflight(sha, {...options, environment: {...environment, RELEASE_DESTINATION: 'github-draft', RELEASE_TAG: 'candidate/android/7.2.0.339-release.1'}}), /tag/iu);
   await assert.rejects(androidReleasePreflight(sha, {...options, environment: {...environment, GITHUB_REPOSITORY: 'quinn521/aegis-browser'}}), /canonical upstream/iu);
-  const admitted = await androidReleasePreflight(sha, {...options, environment: {...environment, RELEASE_DESTINATION: 'github-draft',
-    RELEASE_TAG: 'candidate/android/7.2.0.339-release.2007000339'}});
-  assert.equal(admitted.releaseReady, false);
-  const semantic = await androidReleasePreflight(sha, {...options, environment: {...environment, RELEASE_DESTINATION: 'github-draft',
-    RELEASE_TAG: 'candidate/android/0.8.0-alpha.1'}});
-  assert.equal(semantic.releaseReady, false);
+  const draft = (suffix, read = api) => androidReleasePreflight(sha, {...options, api: read,
+    environment: {...environment, RELEASE_DESTINATION: 'github-draft', RELEASE_TAG: 'candidate/android/' + suffix}});
+  for (const suffix of ['7.2.0.339-release.2007000339', '0.8.0-alpha.1',
+    'v12.0.0.453-alpha', 'v12.0.1.1-beta', 'v99.9.9.9999-release']) {
+    assert.equal((await draft(suffix)).releaseReady, false, suffix);
+  }
+  for (const suffix of ['7.2.0.339-release.1', '0.8.0.1-alpha', 'v0.8.0-alpha', 'v12.0.0.453-alpha.2007800001',
+    'v11.0.0.1-alpha', 'v12.10.0.1-beta', 'v12.0.10.1-beta', 'v12.08.0.1-alpha', 'v12.0.0.01-alpha',
+    'v12.0.0.0-release', 'v12.0.0.10000-release', 'v0.8.0.1-stable']) {
+    await assert.rejects(draft(suffix), /Exact Android candidate tag/u, suffix);
+  }
+  const movedTag = (repo, path) => path.startsWith('/commits/') ? {sha: 'b'.repeat(40)} : api(repo, path);
+  await assert.rejects(draft('v12.0.0.453-alpha', movedTag), /points to another source/u);
+});
+
+test('Android 四段版本兼容已有安装码并拒绝错配', async () => {
+  const {validAndroidCoordinate} = await import('../android-operator.mjs');
+  assert.ok(validAndroidCoordinate('12.0.0.452', '2007000452'));
+  assert.ok(validAndroidCoordinate('12.0.0.453', '2008000453'));
+  assert.ok(validAndroidCoordinate('12.0.1.1', '2008010001'));
+  assert.ok(validAndroidCoordinate('13.0.0.1', '2009000001'));
+  assert.equal(validAndroidCoordinate('12.0.0.453', '2007000453'), false);
+  assert.equal(validAndroidCoordinate('12.0.0.453', '2008010453'), false);
 });
 
 test('a pinned Package continues after a protected main fast-forward', async () => {
@@ -190,7 +218,7 @@ test('a pinned Package continues after a protected main fast-forward', async () 
     GITHUB_SHA: sha, GITHUB_WORKFLOW_SHA: sha, GITHUB_REF: 'refs/heads/main',
     GITHUB_EVENT_NAME: 'workflow_dispatch', ANDROID_DELIVERY_MODE: 'simple',
     AEGIS_ANDROID_RELEASE_ENABLED: 'true', RELEASE_DESTINATION: 'artifacts',
-    ANDROID_DELIVERY_PLAN: JSON.stringify({operation: 'package', profile: 'alpha', version: '0.8.0', build: '1',
+    ANDROID_DELIVERY_PLAN: JSON.stringify({operation: 'package', profile: 'alpha', version: '12.0.0.453', build: '2008000453',
       destination: 'artifacts', package_source_sha: sha})};
   const authorized = {authorized: true, runId: 41, attempt: 1, workflowPath: '.github/workflows/android-delivery.yml',
     principals: [{id: 9001, login: 'admin'}]};

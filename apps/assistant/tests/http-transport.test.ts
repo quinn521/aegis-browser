@@ -21,6 +21,27 @@ import type { NativeSurfaceState } from '../src/browser/session-contract.ts';
 
 const token = 'transport-test-token-only-not-a-production-secret';
 
+test('重新回答的已登记错误按界面语言显示，未知错误使用安全提示', async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {configurable: true, value: {documentElement: {lang: 'en-US'}}});
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'document', previous);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  let text = '重新回答请求无效。';
+  const carrier = await createAssistantHttpTransport({token, baseURL: 'http://127.0.0.1', fetch: async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/bridge/view/open') return Response.json({viewId: 'ready-view'});
+    if (path === '/bridge/answer/retry') return Response.json({kind: 'error', text}, {status: 409});
+    return Response.json({ok: true});
+  }});
+  t.after(() => carrier.dispose());
+  const retry = () => carrier.retryAnswer('chat', {actionId: 'retry-test', endedTurn: 1, endSeq: 8}, new AbortController().signal);
+  await assert.rejects(retry(), {message: 'Invalid request for a new answer.'});
+  for (text of ['服务商原始诊断 SECRET', 'retry.invalid', 'chat.send', '发送', '标签页已切换，请在当前页面重新发送。'])
+    await assert.rejects(retry(), {message: 'Could not start a new answer. Try again.'});
+});
+
 for (const action of ['edit', 'retry'] as const) {
   const path = action === 'edit' ? '/bridge/question/edit' : '/bridge/answer/retry';
   const invoke = (carrier: Awaited<ReturnType<typeof createAssistantHttpTransport>>, signal: AbortSignal) => action === 'edit'
@@ -113,7 +134,11 @@ test('model directory discovers missing thinking controls without changing the a
   const state=await(await post('/bridge/browser/state',{},view)).json();const resolved=await h.host.sessionController.resolveAgent(state.sessionId);assert.ok('agent'in resolved);
   resolved.agent.model.select({provider,model:'surface-model'});await h.host.agentDefaultModel.saveSelection({provider,model:'different-default'});
   const before=resolved.agent.session.snapshotEvents(),revision=h.host.settings.describe().find(row=>row.ns==='model-providers')!.revision;requested.length=0;enriched=true;
-  const catalog=()=>post('/bridge/api/session/modelCatalog',{type:'client-request',rpcId:'metadata-directory',method:'session/modelCatalog',payload:{args:{}}},view);
+  for(const method of ['models/initializeDefaultModel','settings/describe','credentials/list','session/modelCatalog']){
+    const response=await post('/bridge/api/'+method,{type:'client-request',rpcId:'blocked',method,payload:{args:{}}},view);
+    assert.equal(response.status,403,method);
+  }
+  const catalog=()=>post('/bridge/api/models/catalog',{type:'client-request',rpcId:'metadata-directory',method:'models/catalog',payload:{args:{}}},view);
   const response=await catalog();assert.equal(response.status,200);const result=await response.json();assert.equal(result.result.ok,true);
   assert.deepEqual(requested.sort(),['different-default','surface-model']);
   const models=result.result.value.groups.find((group:{id:string})=>group.id===provider).models;
@@ -327,7 +352,7 @@ test('official Client works through HTTP envelopes and logical streams; closing 
   let binding = await reference.ready;
   const request = binding.session.beginSubmission({ mode: 'queue', text: 'hold-for-stop', attachments: [] });
   assert.equal((await binding.session.prompt([{ type: 'text', text: 'hold-for-stop' }], 'queue', undefined, request.requestId)).ok, true);
-  await waitFor(binding.session, state => state.running && harness.fixture.calls.length === 1);
+  await waitFor(binding.eventSource, () => binding.session.getSnapshot().running && harness.fixture.calls.length === 1);
   reference.release(); reference = undefined;
   await client.dispose(); await transport.dispose();
   assert.equal(harness.fixture.calls[0]?.signal?.aborted, false);
@@ -508,7 +533,13 @@ test('a view reads past a slow stream and cancels it without ending its sibling'
   assert.equal(slowPursuits, 1, 'idle reads must not start another upstream next');
   assert.equal((await post('/bridge/stream/cancel', { id: 'late-open' }, view)).status, 200);
   assert.equal((await open('late-open')).status, 409, 'a late open cannot revive a retired ID');
+  // During first binding, the browser watch may already own the only pending read.
+  const previous = read('slow');
+  await delay(10);
   assert.equal((await open('fast')).status, 200);
+  const stale = await Promise.race([previous, delay(500, undefined, { ref: false })]);
+  assert.ok(stale, 'new stream data must wake the old read before its idle timeout');
+  assert.deepEqual(await stale.json(), [], 'the earlier request cannot consume a new stream');
   const first = await (await read('slow', 'fast')).json();
   assert.equal(first.length, 1); assert.equal(first[0].id, 'fast'); assert.equal(first[0].type, 'data');
   assert.deepEqual(first[0].values ?? [first[0].value], ['first']);
@@ -1141,4 +1172,39 @@ test('browser state codec is per view and covers state, share, old new, watch an
   const created = await carrier.createWindowConversation(stamp);
   assert.equal(parseBrowserSurfaceState(created).sharedTabs.length, 32, 'normalized modern-create can be parsed again');
   assert.equal(state.sharedTabs.length, 32, 'wire projection never mutates internal state');
+});
+
+for (const rejectSeal of [false, true]) test('截图停止选择与关闭按请求顺序处理，停止失败时仍释放资源 ' + rejectSeal, async t => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const paths: string[] = [];
+  const carrier = await createAssistantHttpTransport({token, baseURL: 'http://127.0.0.1', fetch: async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/bridge/view/open') return Response.json({viewId: 'ready-view'});
+    if (path.startsWith('/bridge/browser/regions/')) paths.push(path.split('/').at(-1)!);
+    if (path.endsWith('/start')) return Response.json({captureId: 'capture-1'});
+    if (path.endsWith('/seal')) {
+      entered.resolve();
+      await release.promise;
+      if (rejectSeal) return Response.json({code: 'selector-ended'}, {status: 409});
+    }
+    if (path.endsWith('/end')) return Response.json({removedRegionIds: ['removed-1']});
+    return Response.json({ok: true});
+  }});
+  t.after(() => carrier.dispose());
+  const signal = new AbortController();
+  const picker = await carrier.beginBrowserRegions('chat', 'key', 1, signal.signal);
+  const stopping = picker.seal();
+  await entered.promise;
+  const ending = picker.dispose();
+  try {
+    await delay(0);
+    assert.deepEqual(paths, ['start', 'seal']);
+  } finally { release.resolve(); }
+  if (rejectSeal) await assert.rejects(stopping, BrowserCaptureError);
+  else await stopping;
+  assert.deepEqual(await ending, ['removed-1']);
+  await picker.seal();
+  signal.abort();
+  await assert.rejects(picker.seal(), {name: 'AbortError'});
+  assert.deepEqual(paths, ['start', 'seal', 'end']);
 });

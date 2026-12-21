@@ -19,6 +19,8 @@ apps/browser/patches-android/archive/main-20261026/*.patch whitespace=-blank-at-
 # Assistant SDK patches are byte-pinned by the runtime manifest. Keep LF on
 # Windows checkouts; leading context markers before upstream tabs are patch data.
 apps/assistant/patches/*.patch text eol=lf whitespace=-space-before-tab
+# This pinned diff also has a single-space context line for an upstream blank line.
+apps/assistant/patches/@deepseek-ai__dsh-api-session-controller@0.3.0-rc.2.patch whitespace=-space-before-tab,-blank-at-eol
 
 # 订阅规则保留上游原始字节，包括注释末尾空格，便于核对来源与哈希。
 apps/ios/BrowserKit/Resources/easylist.txt whitespace=-blank-at-eol

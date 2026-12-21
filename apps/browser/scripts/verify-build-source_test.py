@@ -150,6 +150,15 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(result['built'])
         self.assertFalse(result['runtimeTested'])
 
+    def test_overlay_skips_python_cache_but_checks_sources(self):
+        cache = self.browser / 'overlay/__pycache__'
+        cache.mkdir()
+        (cache / 'local.cpython-314.pyc').write_bytes(b'cache')
+        self.assertEqual(check.verify_source(self.src, self.browser)['overlayFilesChecked'], 1)
+        (cache / 'unexpected.py').write_text('pass\n')
+        with self.assertRaisesRegex(ValueError, 'unexpected.py'):
+            check.verify_source(self.src, self.browser)
+
     def prepare_android(self):
         (self.src.parent / '.gclient').write_text('solutions = [{"name": "src"}]\ntarget_os = ["android"]\n')
         from ci.candidate import android_sync_record
@@ -167,6 +176,33 @@ class SourceTests(unittest.TestCase):
         }))
         self.git(self.browser, 'add', 'ci-pins', 'config', 'patches-android')
         self.git(self.browser, 'commit', '-qm', 'Commit Android inputs')
+
+    def test_android_package_metadata_tracks_the_same_commit_as_gn_and_patches(self):
+        self.prepare_android()
+        args = self.browser / 'args'
+        args.mkdir()
+        metadata = args / 'android-delivery-version.json'
+        patches = self.browser / 'patches-android'
+        header = 'chrome/browser/ui/webui/help/aegis_github_update.h'
+        (patches / 'series').write_text('0001-version.patch\n')
+        (patches / '0001-version.patch').write_text(
+            f'diff --git a/{header} b/{header}\nnew file mode 100644\n'
+            f'--- /dev/null\n+++ b/{header}\n@@ -0,0 +1,2 @@\n'
+            '+inline constexpr char kProductVersion[] = "12.0.0.451";\n'
+            '+inline constexpr char kProductVersionLabel[] = "Ver 12.0 (451)";\n')
+        for name, code in [('Ver 12.0 (451)', 2007000451), ('12.0.0.451', 2008000451)]:
+            if name == '12.0.0.451':
+                metadata.write_text(json.dumps({'productVersion': name}))
+            (args / 'aegis-android.gn').write_text(
+                f'android_override_version_name = "{name}"\nandroid_override_version_code = "{code}"\n')
+            self.git(self.browser, 'add', 'args', 'patches-android')
+            self.git(self.browser, 'commit', '-qm', 'Commit version inputs')
+            commit = self.git(self.browser, 'rev-parse', 'HEAD')
+            metadata.write_text('{"productVersion":"12.0.0.455"}')
+            with self.assertRaisesRegex(ValueError, '产品版本来源不一致'):
+                check.android_package_inputs(self.browser)
+            pinned = check.android_package_inputs(self.browser, product_commit=commit)
+            self.assertEqual((pinned['versionName'], pinned['versionCode']), (name, code))
 
     def test_android_uses_its_pin_and_complete_patch_tree(self):
         self.prepare_android()

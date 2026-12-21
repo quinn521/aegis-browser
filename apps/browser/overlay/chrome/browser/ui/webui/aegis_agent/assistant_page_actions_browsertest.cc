@@ -31,6 +31,11 @@
 #include "ui/events/keycodes/dom/dom_code.h"
 #include "ui/events/keycodes/dom/dom_key.h"
 #include "components/viz/common/frame_sinks/copy_output_result.h"
+#include "base/files/file.h"
+#include "net/log/net_log_capture_mode.h"
+#include "net/log/file_net_log_observer.h"
+#include "services/network/public/mojom/net_log.mojom.h"
+#include "services/network/public/mojom/network_context.mojom.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/files/important_file_writer.h"
@@ -2309,6 +2314,7 @@ IN_PROC_BROWSER_TEST_F(AssistantSettingsBrowserTest, NativeSettingsRoutesAndEdit
   ASSERT_TRUE(base::test::RunUntil([&]{return SettingsReady(page);}))<<SettingsSnapshot(page);
   RecordProperty("direct_settings",SettingsSnapshot(page));
   EXPECT_FALSE(frames.failed_legacy())<<"AI settings embeds an unavailable legacy agent frame";
+  EXPECT_FALSE(frames.saw_legacy())<<"Native model settings must not create legacy assistant frames";
   EXPECT_TRUE(content::ExecJs(page,SettingsScript("control('#assistant-new').click();")));
   const auto editor=content::EvalJs(page,SettingsScript(R"JS(
     return (async()=>{const samples=[];
@@ -2895,7 +2901,7 @@ IN_PROC_BROWSER_TEST_F(AssistantSettingsBrowserTest, MANUAL_ConfigureRealModelFr
   )JS",static_cast<int>(model_ids.size())))));
   ASSERT_EQ(true,content::EvalJs(page,SettingsScript(content::JsReplace(R"JS(
     const expected=$1,ids=[...aiRoot().querySelectorAll('.assistant-model-id')].map(input=>input.value);
-    return control('#assistant-name').value===''&&ids.length===expected.length&&JSON.stringify([...ids].sort())===JSON.stringify([...expected].sort());
+    return control('#assistant-name').value==='连接1'&&ids.length===expected.length&&JSON.stringify([...ids].sort())===JSON.stringify([...expected].sort());
   )JS",model_ids.Clone()))))<<SettingsSnapshot(page);
   const auto layout=content::EvalJs(page,SettingsScript(R"JS(
     const list=control('#assistant-model-list');list.scrollIntoView({block:'center'});list.scrollTop=0;
@@ -3206,7 +3212,7 @@ IN_PROC_BROWSER_TEST_F(AssistantSettingsBrowserTest, MANUAL_ConfigureRealModelFr
   ASSERT_TRUE(final_default);ASSERT_TRUE(final_model);ASSERT_EQ("",*final_default);ASSERT_EQ("",*final_model);
   ASSERT_EQ(true,content::EvalJs(other_page.get(),SettingsScript(R"JS(
     control('#assistant-new').click();
-    const clean=control('#assistant-name').value===''&&control('#assistant-url').value===''&&control('#assistant-key').value===''&&aiRoot().querySelectorAll('.assistant-model-row').length===0;
+    const clean=control('#assistant-name').value==='连接1'&&control('#assistant-url').value===''&&control('#assistant-key').value===''&&aiRoot().querySelectorAll('.assistant-model-row').length===0;
     control('#assistant-close-editor').click();return clean&&control('#assistant-editor').hidden;
   )JS")));
   SaveSettingsScreenshot(other_page,"settings-after-default-removal.png");
@@ -4739,7 +4745,7 @@ IN_PROC_BROWSER_TEST_F(AssistantScenarioBrowserTest, MANUAL_ScenarioDriver) {
       const auto* data = target ? AssistantTabData::FromWebContents(target) : nullptr;
       const auto has_picker_layer = [](const auto& self, ui::Layer* layer) -> bool {
         if (!layer || !layer->visible()) return false;
-        if (layer->name() == "ScreenshotRegionSelectionLayer") return true;
+        if (layer->name() == "ScreenshotFlow:RegionSelection") return true;
         for (const auto& child : layer->children())
           if (self(self, child.get())) return true;
         return false;
@@ -6093,6 +6099,43 @@ IN_PROC_BROWSER_TEST_F(AssistantActionsBrowserTest,
 
 // A test-only pause exposes the pressed interval deterministically; no product
 // request deadline or normal click delay changes.
+IN_PROC_BROWSER_TEST_F(AssistantActionsBrowserTest,
+                       DistinguishesUnlabelledSiblingControlsByVisibleBounds) {
+  ASSERT_TRUE(content::ExecJs(page(), R"JS(
+    document.body.innerHTML = `<style>
+      .icon {position:absolute;top:40px;width:56px;height:56px;cursor:pointer}
+      #left {left:20px;background:orange} #right {left:160px;background:green}
+      </style><div id="left" class="icon"></div>
+      <div id="right" class="icon"></div>
+      <input type="password" value="private">`;
+    for (const el of document.querySelectorAll('.icon')) {
+      el.onclick = e => { if (e.isTrusted) window.clickedId = el.id; };
+    }
+  )JS"));
+  const auto observed = observe();
+  std::map<int, int> candidates;
+  for (const auto& item : *observed.FindList("nodes")) {
+    const auto& row = item.GetDict();
+    const auto* bounds = row.FindDict("visible_click_bounds_apc");
+    if (!bounds) continue;
+    EXPECT_FALSE(row.FindBool("is_sensitive_control").value_or(false));
+    EXPECT_FALSE(row.contains("form_control_type"));
+    EXPECT_TRUE(row.FindBool("in_viewport").value_or(false));
+    ASSERT_GT(bounds->FindInt("width").value_or(0), 0);
+    ASSERT_GT(bounds->FindInt("height").value_or(0), 0);
+    candidates.emplace(bounds->FindInt("x").value_or(-1),
+                       row.FindInt("node_id").value_or(0));
+  }
+  ASSERT_EQ(2u, candidates.size());
+  const int left = candidates.begin()->second;
+  ASSERT_GT(left, 0);
+  ASSERT_NE(left, candidates.rbegin()->second);
+  call(base::DictValue().Set("operation", "click")
+      .Set("ref", *observed.FindString("ref")).Set("nodeId", left));
+  EXPECT_EQ("left", content::EvalJs(page(), "window.clickedId"));
+  finish();
+}
+
 // Real renderer/Actor tests, not the original benchmark or model acceptance.
 class AssistantOwnedDragBrowserTest : public AssistantActionsBrowserTest {
  protected:
@@ -6739,9 +6782,64 @@ class AssistantTextFocusBrowserTest : public AssistantActionsBrowserTest {
     }
     finish();
   }
+  void CheckMenuHandoff() {
+    ASSERT_TRUE(content::ExecJs(page(), R"JS(
+      document.body.innerHTML =
+        '<button type="button" id="toggle">Options</button>' +
+        '<section id="options" hidden>Options shown</section>';
+      window.menuClicks = 0;
+      window.focusChanges = [];
+      const menu = document.getElementById('options');
+      document.getElementById('toggle').onclick = e => {
+        if (e.isTrusted) ++window.menuClicks;
+        menu.hidden = !menu.hidden;
+      };
+      window.addEventListener('focus', () => focusChanges.push('focus'));
+      window.addEventListener('blur', () => {
+        focusChanges.push('blur');
+        menu.hidden = true;
+      });
+    )JS"));
+    auto* peer = peer_view_->web_contents();
+    ASSERT_TRUE(peer);
+    BrowserActiveStateManager::From(browser())->DidBecomeActive();
+    peer_view_->RequestFocus();
+    peer->Focus();
+    ASSERT_TRUE(content::ExecJs(peer, "document.getElementById('peer').focus()"));
+    ASSERT_TRUE(base::test::RunUntil([&] {
+      return content::EvalJs(peer,
+          "document.hasFocus() && document.activeElement.id==='peer'") == true &&
+          content::EvalJs(page(), "document.hasFocus()") == false;
+    }));
+    ASSERT_TRUE(content::ExecJs(page(), "window.focusChanges.length = 0"));
+    const auto observed = observe();
+    ASSERT_EQ("observed", *observed.FindString("status"));
+    const int button = node(observed,
+        optimization_guide::proto::FORM_CONTROL_TYPE_BUTTON_BUTTON);
+    ASSERT_GT(button, 0);
+    const auto clicked = call(base::DictValue().Set("operation", "click")
+        .Set("ref", *observed.FindString("ref")).Set("nodeId", button));
+    ASSERT_TRUE(clicked.FindString("status"));
+    ASSERT_EQ("applied", *clicked.FindString("status"));
+    const char visible[] =
+        "document.getElementById('options').getClientRects().length > 0";
+    ASSERT_EQ(true, content::EvalJs(page(), visible));
+    finish();
+    EXPECT_EQ(true, content::EvalJs(page(), visible));
+    EXPECT_EQ(1, content::EvalJs(page(), "window.menuClicks"));
+    EXPECT_EQ("", content::EvalJs(page(), "window.focusChanges.join(',')"));
+    EXPECT_EQ(true, content::EvalJs(peer,
+        "document.hasFocus() && document.activeElement.id==='peer'"));
+    EXPECT_EQ(false, content::EvalJs(page(), "document.hasFocus()"));
+  }
  private:
   raw_ptr<views::WebView> peer_view_ = nullptr;
 };
+
+IN_PROC_BROWSER_TEST_F(AssistantTextFocusBrowserTest,
+                       MenuRemainsVisibleAfterControlEndsWithSidebarFocused) {
+  CheckMenuHandoff();
+}
 
 IN_PROC_BROWSER_TEST_F(AssistantTextFocusBrowserTest,
                        OtherWebContentsFocusedTextAscii) {
@@ -8985,7 +9083,10 @@ IN_PROC_BROWSER_TEST_F(AssistantActionsBrowserTest,
   const auto refused = call(base::DictValue().Set("operation", "click")
       .Set("ref", *observed.FindString("ref")).Set("nodeId", text_id));
   ASSERT_TRUE(refused.FindString("status"));
-  EXPECT_EQ("unknown", *refused.FindString("status"));
+  EXPECT_EQ("not-applied", *refused.FindString("status"));
+  ASSERT_TRUE(refused.FindString("failureCode"));
+  EXPECT_EQ("kInvalidDomNodeId", *refused.FindString("failureCode"));
+  EXPECT_EQ(true, refused.FindBool("inputStopped"));
   EXPECT_EQ(0, content::EvalJs(page(), "window.mixedClicks"));
   finish();
 }
@@ -13444,19 +13545,9 @@ IN_PROC_BROWSER_TEST_F(AssistantSubmitApprovalBrowserTest,
         return response;
       }));
   ASSERT_TRUE(form_server.Start());
+  const GURL accepted_url = form_server.GetURL("/accepted");
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), form_server.GetURL("/form")));
   RefreshDocumentGrant();
-  const GURL accepted_url = form_server.GetURL("/accepted");
-  std::atomic<bool> protected_post{false};
-  content::URLLoaderInterceptor submission_policy(base::BindLambdaForTesting(
-      [&](content::URLLoaderInterceptor::RequestParams* params) {
-        const auto& request = params->url_request;
-        if (request.url == accepted_url && request.method == "POST") {
-          protected_post.store(request.load_flags &
-                               net::LOAD_DISABLE_POST_RETRY_ON_IO_ERROR);
-        }
-        return false;
-      }));
   ASSERT_EQ(Permission("grant").FindInt("revision"), 1);
   ASSERT_EQ(Begin("ordinary-real-post", 1).FindBool("accepted"), true);
   const auto observed = ObserveSubmission("ordinary-real-post", 1);
@@ -13477,6 +13568,24 @@ IN_PROC_BROWSER_TEST_F(AssistantSubmitApprovalBrowserTest,
   EXPECT_EQ("0", content::EvalJs(page(), "sessionStorage.getItem('mousedown')"));
   EXPECT_EQ("0", content::EvalJs(page(), "sessionStorage.getItem('submit')"));
   EXPECT_EQ("0", content::EvalJs(page(), "sessionStorage.getItem('formdata')"));
+  // Navigation factories may terminate through the Access proxy's fresh
+  // NetworkContext, outside URLLoaderInterceptor. Observe the actual network
+  // request instead, without replacing its factory or changing its policy.
+  base::ScopedAllowBlockingForTesting allow_file_io;
+  base::ScopedTempDir net_log_dir;
+  ASSERT_TRUE(net_log_dir.CreateUniqueTempDir());
+  const auto net_log_path = net_log_dir.GetPath().AppendASCII("approved-post.json");
+  base::File net_log_file(net_log_path,
+                          base::File::FLAG_CREATE | base::File::FLAG_WRITE);
+  ASSERT_TRUE(net_log_file.IsValid());
+  mojo::Remote<network::mojom::NetLogExporter> net_log;
+  page()->GetPrimaryMainFrame()->GetStoragePartition()->GetNetworkContext()
+      ->CreateNetLogExporter(net_log.BindNewPipeAndPassReceiver());
+  base::test::TestFuture<int32_t> log_started;
+  net_log->Start(std::move(net_log_file), base::DictValue(),
+                 net::NetLogCaptureMode::kDefault, net::NetLogFileFormat::kJson,
+                 4 * 1024 * 1024, log_started.GetCallback());
+  ASSERT_EQ(net::OK, log_started.Get());
   auto envelope = Envelope("ordinary-real-post", 1, base::DictValue()
       .Set("operation", "approved-submit").Set("challenge", *prepared.FindString("challenge"))
       .Set("callId", "post-call"));
@@ -13504,7 +13613,36 @@ IN_PROC_BROWSER_TEST_F(AssistantSubmitApprovalBrowserTest,
   EXPECT_TRUE(*result.Get<0>().FindString("status") == "applied" ||
               *result.Get<0>().FindString("status") == "document-changed");
   EXPECT_EQ(net::test_server::METHOD_POST, method);
-  EXPECT_TRUE(protected_post.load());
+  base::test::TestFuture<int32_t> log_stopped;
+  net_log->Stop(base::DictValue(), log_stopped.GetCallback());
+  ASSERT_EQ(net::OK, log_stopped.Get());
+  std::string net_log_bytes;
+  ASSERT_TRUE(base::ReadFileToStringWithMaxSize(net_log_path, &net_log_bytes,
+                                              4 * 1024 * 1024));
+  const auto log = base::JSONReader::ReadDict(net_log_bytes, base::JSON_PARSE_RFC);
+  ASSERT_TRUE(log);
+  const auto* event_types = log->FindDictByDottedPath("constants.logEventTypes");
+  ASSERT_TRUE(event_types);
+  const auto start_job = event_types->FindInt("URL_REQUEST_START_JOB");
+  ASSERT_TRUE(start_job);
+  const auto* events = log->FindList("events");
+  ASSERT_TRUE(events);
+  int actual_posts = 0;
+  for (const auto& value : *events) {
+    const auto* event = value.GetIfDict();
+    if (!event || event->FindInt("type") != start_job) continue;
+    const auto* params = event->FindDict("params");
+    if (!params || !params->FindString("url") ||
+        *params->FindString("url") != accepted_url.spec() ||
+        !params->FindString("method") || *params->FindString("method") != "POST")
+      continue;
+    ++actual_posts;
+    const auto flags = params->FindInt("load_flags");
+    ASSERT_TRUE(flags);
+    EXPECT_TRUE(*flags & net::LOAD_DISABLE_POST_RETRY_ON_IO_ERROR);
+    RecordProperty("approved_post_load_flags", *flags);
+  }
+  EXPECT_EQ(1, actual_posts);
   EXPECT_NE(std::string::npos, body.find("display=Alice"));
   EXPECT_NE(std::string::npos, body.find("mode=save"));
   EXPECT_NE(std::string::npos, body.find("notify=yes"));
@@ -15231,6 +15369,9 @@ IN_PROC_BROWSER_TEST_F(AssistantDurationBrowserTest,
   EXPECT_EQ(true, ended.Get<0>().FindBool("inputStopped"));
   ASSERT_TRUE(base::test::RunUntil([&] { return !interruptions_.empty(); }));
   EXPECT_EQ((std::vector<std::string>{"session-test/" + request}), interruptions_);
+  ASSERT_TRUE(base::test::RunUntil([&] {
+    return content::EvalJs(owned_page, "document.getElementById('name').value") == "m";
+  }));
   EXPECT_EQ("m", content::EvalJs(owned_page, "document.getElementById('name').value"));
 }
 
@@ -20593,6 +20734,9 @@ IN_PROC_BROWSER_TEST_F(AssistantConversationViewBrowserTest,
   EXPECT_EQ("user-link", created->creation().kind);
   EXPECT_EQ(true, created->creation().user_initiated);
   EXPECT_EQ("chat-A", created->creation().source_session_id);
+  EXPECT_TRUE(created->CanShareCreated(context_, "chat-A", 0));
+  EXPECT_FALSE(created->CanShareCreated(context_, "page-B", 0));
+  EXPECT_FALSE(created->CanShareCreated(context_, "chat-A", 1));
   EXPECT_EQ(source_id, created->creation().source_tab_id);
   EXPECT_TRUE(created->workspace_owner().empty());
   ASSERT_TRUE(source);

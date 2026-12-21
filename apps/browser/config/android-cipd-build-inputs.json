@@ -26,9 +26,6 @@
   "src/third_party/android_build_tools/manifest_merger/cipd": [
     "chromium/third_party/android_build_tools/manifest_merger"
   ],
-  "src/third_party/android_build_tools/nullaway/cipd": [
-    "chromium/third_party/android_build_tools/nullaway"
-  ],
   "src/third_party/android_build_tools/protoc/cipd": [
     "chromium/third_party/android_build_tools/protoc/linux-amd64"
   ],

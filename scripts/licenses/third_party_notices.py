@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import struct
 import subprocess  # nosec B404 - fixed /usr/bin/codesign verification with argument list.
 import sys
@@ -34,6 +35,8 @@ MAC_CORE_DEFAULT_BUILD_REQUIREMENT = (
     f'=anchor apple generic and certificate leaf = H"{MAC_CORE_BUILD_CERT_SHA1}" '
     f'and certificate leaf[subject.OU] = "{MAC_CORE_BUILD_TEAM_ID}"'
 )
+MAC_CORE_DEVELOPER_ID_SCRIPT = "scripts/release/macos-developer-id.py"
+MAC_CORE_DEVELOPER_ID_TYPE_CLAUSE = "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
 MACHO_LC_CODE_SIGNATURE = 0x1d
 CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0
 CSMAGIC_CODEDIRECTORY = 0xfade0c02
@@ -1027,6 +1030,43 @@ def build_signing_requirement(identity, team):
     )
 
 
+def _load_pinned_developer_id_requirement(root=ROOT):
+    base = Path(root)
+    script = base / MAC_CORE_DEVELOPER_ID_SCRIPT
+    if (
+        (base / "scripts").is_symlink()
+        or script.parent.is_symlink()
+        or script.is_symlink()
+        or not script.is_file()
+    ):
+        raise ValueError("Missing pinned macOS Developer ID signing policy")
+    try:
+        namespace = runpy.run_path(str(script))
+    except (OSError, ValueError, SyntaxError, RuntimeError) as error:
+        raise ValueError("Invalid pinned macOS Developer ID signing policy") from error
+    identity = namespace.get("DEVELOPER_ID_SHA1")
+    team = namespace.get("DEVELOPER_ID_TEAM")
+    requirement = namespace.get("DEVELOPER_ID_REQUIREMENT")
+    if (
+        not isinstance(identity, str)
+        or identity != identity.upper()
+        or not isinstance(team, str)
+        or not isinstance(requirement, str)
+    ):
+        raise ValueError("Invalid pinned macOS Developer ID signing policy")
+    expected = f"{build_signing_requirement(identity, team)} and {MAC_CORE_DEVELOPER_ID_TYPE_CLAUSE}"
+    if requirement != expected:
+        raise ValueError("Invalid pinned macOS Developer ID signing policy")
+    return requirement
+
+
+def default_build_signing_requirements(root=ROOT):
+    developer_id_requirement = _load_pinned_developer_id_requirement(root)
+    if developer_id_requirement == MAC_CORE_DEFAULT_BUILD_REQUIREMENT:
+        return (MAC_CORE_DEFAULT_BUILD_REQUIREMENT,)
+    return (developer_id_requirement, MAC_CORE_DEFAULT_BUILD_REQUIREMENT)
+
+
 def verify_framework_xray_codesign(
     version_dir,
     binary,
@@ -1034,8 +1074,8 @@ def verify_framework_xray_codesign(
     *,
     codesign_bin="/usr/bin/codesign",
 ):
-    if not requirements:
-        requirements = (MAC_CORE_DEFAULT_BUILD_REQUIREMENT,)
+    if requirements is not None and isinstance(requirements, (str, bytes)):
+        raise ValueError("Bundled macOS Xray has no authenticated signing provenance")
     codesign_path = Path(codesign_bin)
     if not codesign_path.is_absolute() or not codesign_path.is_file():
         raise ValueError("Bundled macOS Xray has no authenticated signing provenance")
@@ -1045,6 +1085,8 @@ def verify_framework_xray_codesign(
             not framework_dir.name.endswith(".framework") or
             framework_dir.is_symlink() or not framework_dir.is_dir()):
         raise ValueError("Invalid bundled macOS Xray path")
+    if requirements is None:
+        requirements = default_build_signing_requirements(ROOT)
     for requirement in requirements:
         if not isinstance(requirement, str) or not requirement:
             continue

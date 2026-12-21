@@ -1,4 +1,5 @@
-import type {ModelCatalogModel, ModelSelection} from '@deepseek-ai/dsh-api-session-controller/types';
+import type { ModelCatalogModel } from '@deepseek-ai/dsh-api-settings-controller/types';
+import type { ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types';
 import {uiText} from '../ui-locale.ts';
 
 export function isThinkingToggle(model: ModelCatalogModel | undefined): boolean {
@@ -11,9 +12,11 @@ export function reasoningLabel(model: ModelCatalogModel | undefined, id: string 
     if (id === 'off') return 'Off';
     if (id === 'medium') return 'On';
   }
-  const names: Record<string, string> = {off: '关闭', none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高'};
-  if (id === 'off' || id === 'none') return uiText('reasoning.off');
-  return id ? names[id] ? uiText(names[id]) : model?.reasoning?.efforts.find(level => level.id === id)?.name ?? id : uiText('默认');
+  const names = {off: 'reasoning.off', none: 'reasoning.off', minimal: 'reasoning.minimal', low: 'reasoning.low',
+    medium: 'reasoning.medium', high: 'reasoning.high', xhigh: 'reasoning.extraHigh', max: 'reasoning.max'} as const;
+  if (!id) return uiText('common.default');
+  if (Object.hasOwn(names, id)) return uiText(names[id as keyof typeof names]);
+  return model?.reasoning?.efforts.find(level => level.id === id)?.name ?? id;
 }
 
 /** Embedded presentation only. The model picker owns the one popup, focus,
@@ -33,19 +36,19 @@ export function createReasoningControl(options: {
     ++generation; gesture = undefined;
     const version = generation, levels = model!.reasoning!.efforts;
     const slider = document.createElement('input'); slider.type = 'range'; slider.id = 'reasoning-range';
-    slider.min = '0'; slider.max = String(levels.length - 1); slider.step = 'any'; slider.setAttribute('aria-label', uiText('思考强度'));
+    slider.min = '0'; slider.max = String(levels.length - 1); slider.step = 'any'; slider.setAttribute('aria-label', uiText('reasoning.strength'));
     const control = document.createElement('div'); control.className = 'reasoning-control';
     const track = document.createElement('div'); track.className = 'reasoning-track'; track.setAttribute('aria-hidden', 'true');
-    const ticks = document.createElement('div'); ticks.className = 'reasoning-ticks'; ticks.setAttribute('role', 'group'); ticks.setAttribute('aria-label', uiText('思考档位'));
+    const ticks = document.createElement('div'); ticks.className = 'reasoning-ticks'; ticks.setAttribute('role', 'group'); ticks.setAttribute('aria-label', uiText('reasoning.level'));
     ticks.style.setProperty('--interval-count', String(levels.length - 1));
     const active = () => !disposed && visible && !disabled && generation === version && range === slider && slider.isConnected;
     const currentIndex = () => levels.findIndex(level => level.id === (selection?.reasoningEffort ?? model?.reasoning?.defaultEffort));
     const position = () => Math.min(levels.length - 1, Math.max(0, slider.valueAsNumber));
     const paint = (raw: number) => {
       const index = raw < 0 ? -1 : Math.round(raw), level = levels[index];
-      const text = level ? reasoningLabel(model, level.id) : uiText('默认');
+      const text = level ? reasoningLabel(model, level.id) : uiText('common.default');
       control.dataset.reasoningTone = level?.id ?? 'default';
-      slider.dataset.unset = String(!level); slider.setAttribute('aria-valuetext', level ? text : uiText('默认，尚未指定档位'));
+      slider.dataset.unset = String(!level); slider.setAttribute('aria-valuetext', level ? text : uiText('reasoning.unspecified'));
       track.style.setProperty('--reasoning-progress', `${raw < 0 ? 0 : raw / (levels.length - 1) * 100}%`);
       for (const [at, tick] of [...ticks.children].entries()) {
         tick.setAttribute('aria-pressed', String(at === index)); (tick as HTMLElement).dataset.active = String(at === index);
@@ -54,6 +57,7 @@ export function createReasoningControl(options: {
     };
     const begin = () => {if (active() && !gesture) gesture = {generation, selection: {...selection!}};};
     let pointer: number | undefined, keyboard: string | undefined;
+    let pointerOrigin = {x: 0, y: 0}, pointerMoved = false;
     const commit = () => {
       const pending = gesture; gesture = undefined; pointer = undefined; keyboard = undefined; control.dataset.dragging = 'false';
       if (!active() || !pending || pending.generation !== generation) return;
@@ -78,9 +82,19 @@ export function createReasoningControl(options: {
     const index = currentIndex(); slider.value = String(Math.max(0, index)); paint(index);
     slider.addEventListener('pointerdown', event => {
       if (event.button !== 0 || event.isPrimary === false || !active()) return;
-      begin(); pointer = event.pointerId; control.dataset.dragging = 'true';
+      begin(); pointer = event.pointerId; pointerOrigin = {x: event.clientX, y: event.clientY}; pointerMoved = false; control.dataset.dragging = 'true';
     });
-    slider.addEventListener('input', () => {if (active()) {begin(); paint(position());}});
+    slider.addEventListener('pointermove', event => {
+      if (pointer === event.pointerId && Math.hypot(event.clientX - pointerOrigin.x, event.clientY - pointerOrigin.y) > 3) pointerMoved = true;
+    });
+    slider.addEventListener('input', () => {
+      if (!active()) return;
+      begin();
+      // A track tap into another tier goes straight there. Genuine dragging
+      // remains continuous; a same-tier miss keeps its existing return motion.
+      if (pointer !== undefined && !pointerMoved && Math.round(position()) !== currentIndex()) slider.value = String(Math.round(position()));
+      paint(position());
+    });
     slider.addEventListener('pointerup', event => {if (pointer === event.pointerId) commit();});
     slider.addEventListener('pointercancel', () => {if (active()) rollback();});
     slider.addEventListener('change', () => {if (pointer === undefined && keyboard === undefined) commit();});

@@ -1,3 +1,4 @@
+import {uiText, uiLocale} from '../ui-locale.ts';
 import { normalizeBrowserLink } from '../browser/links.ts';
 
 export interface SearchDisplay {
@@ -29,20 +30,20 @@ export function searchDisplay(meta: unknown, completedAt: number, error?: string
   return { sources, truncated: value.truncated, completedAt, ...value.answer ? { notice: value.answer as string } : {} };
 }
 
-export function renderSearchDisplay(target: HTMLElement, display: SearchDisplay, openLink: (url: string) => void, embedded = false): void {
+export function renderSearchDisplay(target: HTMLElement, display: SearchDisplay, openLink: (url: string, newTab?: boolean) => void, embedded = false): void {
   const document = target.ownerDocument;
   const details = document.createElement(embedded ? 'section' : 'details'); details.className = 'search-sources';
   const summary = document.createElement(embedded ? 'h3' : 'summary');
-  summary.textContent = display.error ? '联网检索未完成' : `联网检索 · ${display.sources.length} 个来源`;
+  summary.textContent = display.error ? uiText('search.incomplete') : uiText('search.sourceCount', {0: display.sources.length});
   details.append(summary);
   const notice = document.createElement('p');
-  notice.textContent = display.error ? '本次检索未成功，请稍后重试；不能据此认定网上没有资料。'
-    : `搜索服务摘要，非全文。检索完成于 ${new Date(display.completedAt).toLocaleString('zh-CN')}`;
+  notice.textContent = display.error ? uiText('search.failedHint')
+    : uiText('search.summaryAt', {0: new Date(display.completedAt).toLocaleString(uiLocale())});
   details.append(notice);
   if (!display.error && display.sources.length === 0) {
-    const empty = document.createElement('p'); empty.textContent = '本次搜索没有返回匹配结果。'; details.append(empty);
+    const empty = document.createElement('p'); empty.textContent = uiText('search.noMatches'); details.append(empty);
   }
-  if (display.notice) { const extra = document.createElement('p'); extra.textContent = `搜索服务说明：${display.notice}`; details.append(extra); }
+  if (display.notice) { const extra = document.createElement('p'); extra.textContent = uiText('search.serviceNote', {0: display.notice}); details.append(extra); }
   const list = document.createElement('ol');
   for (const source of display.sources) {
     const row = document.createElement('li'); const anchor = document.createElement('a');
@@ -50,11 +51,11 @@ export function renderSearchDisplay(target: HTMLElement, display: SearchDisplay,
     anchor.textContent = source.title || new URL(source.url).hostname;
     const activate = (event: MouseEvent) => {
       event.preventDefault();
-      if (anchor.isConnected && (event.type === 'click' && event.button === 0 || event.type === 'auxclick' && event.button === 1)) openLink(source.url);
+      if (anchor.isConnected && (event.type === 'click' && event.button === 0 || event.type === 'auxclick' && event.button === 1)) openLink(source.url, event.ctrlKey || event.metaKey || event.button === 1);
     };
     anchor.addEventListener('click', activate); anchor.addEventListener('auxclick', activate); row.append(anchor);
     if (source.snippet) { const snippet = document.createElement('p'); snippet.textContent = source.snippet; row.append(snippet); }
-    if (source.publishedAt) { const time = document.createElement('small'); time.textContent = `来源标注日期：${source.publishedAt}`; row.append(time); }
+    if (source.publishedAt) { const time = document.createElement('small'); time.textContent = uiText('search.sourceDate', {0: source.publishedAt}); row.append(time); }
     list.append(row);
   }
   details.append(list); target.replaceChildren(details);

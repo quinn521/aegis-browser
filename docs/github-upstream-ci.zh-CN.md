@@ -15,9 +15,10 @@
 
 规范仓库 main 的定时检查比较 Mac 官方版本和固定提交，只有正式 Stable 前进才创建升级 PR。各平台读取自己的 pin，Android、Windows 独有的采集故障不影响有效的 Mac 结果。Mac 沿用共享桌面 pin；本流程仅构建、验收、交付 Mac ARM64。
 
-- 在仓库创建仅允许 `main` 部署的环境 `aegis-macos-upstream`。配置环境变量 `AEGIS_MACOS_UPSTREAM_APP_ID` 和环境 Secret `AEGIS_MACOS_UPSTREAM_APP_PRIVATE_KEY`。该 GitHub App 只安装在本仓库，授权 Contents 和 Pull requests 写入，不授予主线规则绕过权限。两个 GitHub 托管的 Ubuntu 控制任务在有新版本时分别申请限本仓库的短期令牌，读取验收证据与状态使用只读工作流令牌。可复用权限、安装范围符合要求的已有 App。无需个人访问令牌。
-- 规范仓库 `main` 每次核查都报告 Mac 自动更新的凭据缺失。两项都缺失时，保留三平台核查证据并在作业摘要标明 Mac 自动更新尚未配置。只配置一项或 App ID 格式错误时，Mac 更新任务报错。只有凭据已配置且 Mac 有新版本时才申请令牌并进入升级 PR、候选验收和合并流程。恢复自动更新前先核对 App 的安装范围和权限。
+- 可复用符合要求的 GitHub App，或[按所需权限预填新应用](https://github.com/organizations/gcsagroup/settings/apps/new?name=GCSA%20Aegis%20Upstream&url=https%3A%2F%2Fgithub.com%2Fgcsagroup%2Faegis-browser&public=false&webhook_active=false&contents=write&pull_requests=write)。仅安装到 `gcsagroup/aegis-browser`，允许 Contents 和 Pull requests 读写，不授予主线规则绕过权限，无需个人访问令牌。将数字 App ID 存入仅允许 `main` 部署的环境 `aegis-macos-upstream` 的变量 `AEGIS_MACOS_UPSTREAM_APP_ID`，将该应用生成的 PEM 私钥存入该环境的 Secret `AEGIS_MACOS_UPSTREAM_APP_PRIVATE_KEY`。不要将私钥提交到代码或放入普通变量。两个 GitHub 托管的 Ubuntu 控制任务在有新版本时分别申请限本仓库的短期令牌，读取验收证据与状态使用只读工作流令牌。
+- 规范仓库 `main` 每次核查都会检查 Mac 自动更新的凭据。两项都缺失且无升级时，保留三平台核查证据并在作业摘要标明 Mac 自动更新尚未配置；只配置一项或 App ID 格式错误时，Mac 更新任务报错。有升级但缺少任一配置或 App ID 无效时，控制任务会在临时副本生成 `mac-preview-*` 附件并报告失败。附件中的 `preview.json` 记录主线提交、目标、预览构建号、补丁摘要和预期 Git 树，`candidate.patch` 供离线检查。预览不占用构建号，也不推送分支、创建 PR 或产生验收收据。只有凭据已配置且 Mac 有新版本时才申请令牌并进入升级 PR、候选验收和合并流程。恢复自动更新前先核对 App 的安装范围和权限；补齐配置后，在受保护的 `main` 上重新运行「Chromium 三平台上游检查」。
 - 设置仓库变量 `AEGIS_MACOS_STABLE_RUNNER_LABEL`、`AEGIS_MACOS_STABLE_CHROMIUM_ROOT`、`AEGIS_MACOS_STABLE_DEPOT_TOOLS_DIR` 和 `AEGIS_LINK_PRODUCTION_PORTAL`。首个路径是可信 Mac 上专用于该流水线的**空目录**，第二个是已有 depot_tools。可选 `AEGIS_MACOS_STABLE_SEED_ROOT` 指定现有可信 Chromium 工作区的根，仅复用该仓库的 Git 对象；需要让该种子持续可读。新的工作树、依赖和编译输出仍占用独立空间。候选与正式构建固定使用同一源码及输出目录，并由同一并发组串行执行。runner 应已安装 Chromium 所需的 Xcode、Homebrew Boost 和下文的真实验收程序。runner 服务环境 `AEGIS_CI_CONFIG` 的 `sourceRoot` 应等于上述根目录的 `src`。
+- 新建 Mac 分支前，先核对本仓库指向 `main` 的开放跨平台 PR，分支格式为 `codex/upstream-主版本-stable-八位日期`。只有 Mac 版本和 Chromium 提交均与官方目标相同时才跳过重复建单，优先读取独立 Mac 版本文件。工作流摘要会注明原 PR，构建、原生验收和合并检查仍由原 PR 完成。已有自动分支按原流程继续。
 - 机器人先开草稿 PR。相同官方提交复用同一分支；主线前进时核对旧候选内容并快进刷新。新构建号高于主线和现存自动候选。自托管 Mac 核对受保护主线生成的完整 Git 树后才检出候选，依次核对官方 tag、同步 DEPS、重放 Chromium/V8 补丁、编译、运行原生测试和隔离验收。写令牌和发布证书均不传给候选。如果候选含人工改动，控制器会停止提交；可经普通受保护 PR 审核修复，将修正后的补丁纳入主线再继续。
 - 成功收据绑定候选的精确提交。控制器将 PR 转为可审查，在正常的主线检查全部通过后以该 SHA 合并；主线合入事件启动独立 Mac 稳定发行。验证或 GitHub 合并检查失败时，保留草稿或待处理的 PR 及 Actions 记录。同一失败候选不会每天重复构建。故障修复后在 **main** 手动重新运行上游检查，会为下一次真实构建分配新编号。主线检查仍在等待时可复用成功收据，继续正常合并。已合入的提交由下游处理签名和发布。
 - 补丁冲突会保留在专用目录及本轮运行日志中的 `chromiumHead-patches.log` 或 `v8Head-patches.log`。维护者先保存冲突补丁和 Git 现场，再处理冲突并恢复已登记基线；脚本遇到人工改动或未完成的 `git am` 会停止，防止下次运行覆盖现场。
@@ -99,6 +100,16 @@ Android runner 的配置文件须由 root 或构建账号持有，且仅属主�
 每次真实构建前，升级执行器必须先同步修改并提交源码/overlay产品版本头、package.sh默认版本和Android的versionName/versionCode，并导出对应补丁。候选脚本只验证完整版本一致性，编号必须高于固定out中的既有构建号及Mac实际App版本；不再临时只改一处头文件。已完成候选且无相关源码或实际失败变化时不重复构建。跨平台发行使用同一个已准备的产品版本，各平台官方Chromium pin可以不同。
 
 ## 真实验收接口
+
+桌面候选会串行执行 `unit_tests` 的 `AssistantConversationTest.*` 和 `AssistantCaptureTest.*`，把用例与摘要记入 `assistantTests`。任一组未命中、漏跑、跳过、重试或失败都会阻止通过。Android 沿用移动端助手验收。
+
+Mac 和 Windows 的验收程序还要从 `--baseline` 读取 `desktop-assistant-workpage`。核对本次安装包与安装路径后，将 `AEGIS_TEST_PLAYWRIGHT_EXECUTABLE` 指向隔离安装的浏览器可执行文件。在同一产品提交的 `apps/assistant` 目录按项目锁定的依赖构建测试，再运行以下命令。
+
+```sh
+node --test --test-concurrency=1 dist/tests/workpage-clear.test.js dist/tests/workpage-cu.test.js dist/tests/workpage-popup.test.js dist/tests/workpage-shadow.test.js dist/tests/task-continuation-app.test.js dist/tests/pending-continuation-recovery.test.js
+```
+
+逐项确认运行日志中没有跳过、取消或失败，保留单击与遮挡、拖动、会话中断和撤销授权的记录。部分恢复测试使用测试模型，仍需在实际安装包中核对授权提示、跨文档失效和恢复后不重复提交。全部通过后才能提交该功能的 `featureChecks` 和日志摘要。
 
 候选会按平台编译功能清单声明的 `nativeTargets`，并把目标列表写入 `feature-baseline.json`。Mac 和 Windows 会串行运行手势单元测试及原生交互测试，分别核对 GuestView 和 OOPIF 两种 PDF 模式。每次调用保留独立的 Chromium 测试摘要。`result.json` 中的 `gestureTests` 记录用例、摘要路径和 SHA-256。平台包装器仍须启动本次产物，完成其余功能和权限验收。
 

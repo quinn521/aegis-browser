@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -596,15 +597,86 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 )
             self.assertEqual(provenance_calls, [(version_dir.resolve(), binary.resolve())])
 
-            # 6. verify_framework_xray_codesign checks both Helpers/xray and enclosing .framework.
+            # 6. verify_framework_xray_codesign checks both Helpers/xray and enclosing .framework
+            #    against a single pinned requirement (reusing macos-developer-id.py plus legacy pin).
+            dev_id_policy = runpy.run_path(str(notices.ROOT / "scripts/release/macos-developer-id.py"))
+            dev_id_req = dev_id_policy["DEVELOPER_ID_REQUIREMENT"]
+            legacy_req = notices.MAC_CORE_DEFAULT_BUILD_REQUIREMENT
+            self.assertEqual(notices.default_build_signing_requirements(), (dev_id_req, legacy_req))
+            self.assertIn(f'H"{dev_id_policy["DEVELOPER_ID_SHA1"]}"', dev_id_req)
+            self.assertIn(f'subject.OU] = "{dev_id_policy["DEVELOPER_ID_TEAM"]}"', dev_id_req)
+            self.assertIn("certificate leaf[field.1.2.840.113635.100.6.1.13] exists", dev_id_req)
             with patch.object(notices.subprocess, "run") as mock_run:
                 mock_run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
                 notices.verify_framework_xray_codesign(version_dir, binary, codesign_bin=str(binary))
                 self.assertEqual(mock_run.call_count, 2)
                 verified_targets = [call.args[0][-1] for call in mock_run.call_args_list]
                 self.assertEqual(verified_targets, [str(binary), str(version_dir.parent.parent)])
+                self.assertEqual(
+                    [call.args[0][call.args[0].index("--test-requirement") + 1] for call in mock_run.call_args_list],
+                    [dev_id_req, dev_id_req],
+                )
+            with patch.object(notices.subprocess, "run") as mock_run:
+                def accept_only(allowed_req):
+                    def _runner(cmd, **_kwargs):
+                        req = cmd[cmd.index("--test-requirement") + 1]
+                        return subprocess.CompletedProcess(cmd, 0 if req == allowed_req else 1, b"", b"")
+                    return _runner
+
+                # Legacy pinned build certificate remains accepted when Developer ID check fails.
+                mock_run.side_effect = accept_only(legacy_req)
+                notices.verify_framework_xray_codesign(version_dir, binary, codesign_bin=str(binary))
+                self.assertEqual(
+                    [(c.args[0][c.args[0].index("--test-requirement") + 1], c.args[0][-1])
+                     for c in mock_run.call_args_list],
+                    [(dev_id_req, str(binary)), (legacy_req, str(binary)), (legacy_req, str(version_dir.parent.parent))],
+                )
+
+                # Explicit custom requirement must not fall back to either pinned default.
+                custom_req = notices.build_signing_requirement("b" * 40, "LOCALDEV01")
+                for pinned_req in (dev_id_req, legacy_req):
+                    with self.subTest(rejected_pinned_under_custom=pinned_req):
+                        mock_run.reset_mock()
+                        mock_run.side_effect = accept_only(pinned_req)
+                        with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
+                            notices.verify_framework_xray_codesign(
+                                version_dir, binary, (custom_req,), codesign_bin=str(binary),
+                            )
+                        self.assertEqual(mock_run.call_count, 1)
+                        self.assertEqual(
+                            mock_run.call_args.args[0][mock_run.call_args.args[0].index("--test-requirement") + 1],
+                            custom_req,
+                        )
+
+                # Empty/string requirements fail closed instead of falling back to defaults.
+                for empty_reqs in ((), [], ("",), dev_id_req):
+                    with self.subTest(empty_reqs=empty_reqs):
+                        mock_run.reset_mock()
+                        mock_run.side_effect = None
+                        mock_run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+                        with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
+                            notices.verify_framework_xray_codesign(
+                                version_dir, binary, empty_reqs, codesign_bin=str(binary),
+                            )
+                        mock_run.assert_not_called()
+
+                # Split signatures (binary matches one pin, framework matches the other) are rejected.
+                def split_pins(cmd, **_kwargs):
+                    req = cmd[cmd.index("--test-requirement") + 1]
+                    target = cmd[-1]
+                    ok = (req == dev_id_req and target == str(binary)) or (
+                        req == legacy_req and target == str(version_dir.parent.parent)
+                    )
+                    return subprocess.CompletedProcess(cmd, 0 if ok else 1, b"", b"")
+
+                mock_run.reset_mock()
+                mock_run.side_effect = split_pins
+                with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
+                    notices.verify_framework_xray_codesign(version_dir, binary, codesign_bin=str(binary))
             with patch.object(notices.subprocess, "run") as mock_run:
                 mock_run.side_effect = [
+                    subprocess.CompletedProcess([], 0, b"", b""),
+                    subprocess.CompletedProcess([], 1, b"", b"sealed resource modified"),
                     subprocess.CompletedProcess([], 0, b"", b""),
                     subprocess.CompletedProcess([], 1, b"", b"sealed resource modified"),
                 ]
@@ -733,6 +805,85 @@ print("Validated \(document.notices.count) notice sections and \(data.count) ori
                 notices.build_signing_requirement("not-hex", team)
             with self.assertRaisesRegex(ValueError, "signing team"):
                 notices.build_signing_requirement(identity, "bad-team")
+
+            # CLI explicit --signing-identity/--signing-team must reject default pinned identities,
+            # while default CLI mode accepts both pinned Developer ID and legacy build cert.
+            dev_id_req, legacy_req = notices.default_build_signing_requirements()
+            real_verify = notices.verify_framework_xray_codesign
+            for allowed_req in (dev_id_req, legacy_req):
+                with self.subTest(cli_default_accepts=allowed_req), \
+                        patch.object(notices, "read", side_effect=read_fixture), \
+                        patch.object(notices, "verify_framework_xray_codesign",
+                                     side_effect=lambda vd, b, reqs=None: real_verify(vd, b, reqs, codesign_bin=str(binary))), \
+                        patch.object(notices.subprocess, "run",
+                                     side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(
+                                         cmd, 0 if cmd[cmd.index("--test-requirement") + 1] == allowed_req else 1, b"", b"")):
+                    notices.main(["install-macos", "--allow-signed-xray", str(app)])
+                    with self.assertRaisesRegex(ValueError, "no authenticated signing provenance"):
+                        notices.main([
+                            "install-macos", "--allow-signed-xray",
+                            "--signing-identity", identity, "--signing-team", team,
+                            str(app),
+                        ])
+                    # Tampered/incomplete manifest must still be rejected even with matching pinned cert.
+                    manifest_path = version_dir / "Resources/AegisAccessCore/core-manifest.json"
+                    original_manifest = manifest_path.read_bytes()
+                    try:
+                        bad_manifest = json.loads(original_manifest)
+                        bad_manifest.pop("sourceArtifactSha256")
+                        manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, "no matching license and source record"):
+                            notices.main(["install-macos", "--allow-signed-xray", str(app)])
+                    finally:
+                        manifest_path.write_bytes(original_manifest)
+
+    def test_default_build_signing_requirements_rejects_missing_or_weakened_developer_id_policy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fake_root = Path(temp)
+            with self.assertRaisesRegex(ValueError, "Missing pinned macOS Developer ID"):
+                notices.default_build_signing_requirements(fake_root)
+            release_dir = fake_root / "scripts/release"
+            release_dir.mkdir(parents=True)
+            policy = release_dir / "macos-developer-id.py"
+            real_policy = (notices.ROOT / "scripts/release/macos-developer-id.py").read_text("utf-8")
+            # Symlinked policy script is rejected.
+            target = fake_root / "outside.py"
+            target.write_text(real_policy, encoding="utf-8")
+            policy.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "Missing pinned macOS Developer ID"):
+                notices.default_build_signing_requirements(fake_root)
+            policy.unlink()
+            # Missing Developer ID OID, wrong team, lowercase SHA-1, mismatched SHA-1, or syntax error fail closed.
+            sha = "1" * 40
+            team = "TEAM123456"
+            for label, content, err in (
+                ("missing-oid",
+                 f'DEVELOPER_ID_SHA1 = "{sha}"\nDEVELOPER_ID_TEAM = "{team}"\n'
+                 f'DEVELOPER_ID_REQUIREMENT = \'=anchor apple generic and certificate leaf = H"{sha}" and certificate leaf[subject.OU] = "{team}"\'\n',
+                 "Invalid pinned macOS Developer ID"),
+                ("wrong-sha-in-req",
+                 f'DEVELOPER_ID_SHA1 = "{sha}"\nDEVELOPER_ID_TEAM = "{team}"\n'
+                 f'DEVELOPER_ID_REQUIREMENT = \'=anchor apple generic and certificate leaf = H"{"2" * 40}" and certificate leaf[subject.OU] = "{team}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists\'\n',
+                 "Invalid pinned macOS Developer ID"),
+                ("wrong-team-in-req",
+                 f'DEVELOPER_ID_SHA1 = "{sha}"\nDEVELOPER_ID_TEAM = "{team}"\n'
+                 f'DEVELOPER_ID_REQUIREMENT = \'=anchor apple generic and certificate leaf = H"{sha}" and certificate leaf[subject.OU] = "OTHER00000" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists\'\n',
+                 "Invalid pinned macOS Developer ID"),
+                ("lowercase-sha",
+                 f'DEVELOPER_ID_SHA1 = "{"a" * 40}"\nDEVELOPER_ID_TEAM = "{team}"\nDEVELOPER_ID_REQUIREMENT = ""\n',
+                 "Invalid pinned macOS Developer ID"),
+                ("bad-sha",
+                 f'DEVELOPER_ID_SHA1 = "NOTHEX"\nDEVELOPER_ID_TEAM = "{team}"\nDEVELOPER_ID_REQUIREMENT = ""\n',
+                 "Invalid signing identity"),
+                ("bad-team",
+                 f'DEVELOPER_ID_SHA1 = "{sha}"\nDEVELOPER_ID_TEAM = "bad"\nDEVELOPER_ID_REQUIREMENT = ""\n',
+                 "Invalid signing team"),
+                ("syntax-error", "def broken(:\n", "Invalid pinned macOS Developer ID"),
+            ):
+                with self.subTest(case=label):
+                    policy.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, err):
+                        notices.default_build_signing_requirements(fake_root)
 
 
     def test_macos_notices_include_ffmpeg_lgpl_terms_and_match_current_gn_profiles(self):

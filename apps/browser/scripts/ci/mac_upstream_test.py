@@ -1,7 +1,7 @@
 """用临时仓库跑真实的分支、双 pin、补丁和 Git 冲突。"""
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 # 仅用于断言 Git 调用失败。
 import subprocess  # nosec B404
 import tempfile
@@ -118,6 +118,89 @@ class SourceTest(unittest.TestCase):
 
 
 class PullRequestTest(unittest.TestCase):
+    def test_matching_desktop_pr_does_not_publish_or_promote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, remote = root / "product", root / "remote.git"
+            init(repo)
+            git(root, "init", "--bare", str(remote))
+            git(repo, "remote", "add", "origin", str(remote))
+            browser = repo / pr.BROWSER
+            browser.mkdir(parents=True)
+            (browser / "CHROMIUM_VERSION").write_text("1.0.0.1\n")
+            (browser / "CHROMIUM_COMMIT").write_text("a" * 40)
+            base = commit(repo, "主线")
+            git(repo, "push", "origin", "main")
+            branch = "codex/upstream-1-stable-20261217"
+            git(repo, "checkout", "-b", branch)
+            version, revision = "1.0.0.2", "b" * 40
+            (browser / "CHROMIUM_VERSION").write_text(version + "\n")
+            (browser / "CHROMIUM_COMMIT").write_text(revision + "\n")
+            sha = commit(repo, "已有跨平台适配")
+            git(repo, "push", "origin", branch)
+            git(repo, "checkout", "main")
+            head = {"repo": {"full_name": pr.REPO}, "ref": branch, "sha": sha}
+            pull = {"number": 17, "state": "open", "head": head, "base": {"ref": "main"}}
+            report = {"status": "checked", "candidates": {"Mac": {"version": version, "commit": revision}}}
+
+            def query(action, path):
+                self.assertEqual(action, "api")
+                return json.dumps([pull] if f":{branch}&state=open" in path else [])
+
+            original = Path.cwd()
+            os.chdir(repo)
+            try:
+                summary = root / "summary.md"
+                with patch.dict(os.environ, GH_TOKEN=os.urandom(16).hex(), GITHUB_STEP_SUMMARY=str(summary)), \
+                        patch.object(pr, "gh", side_effect=query), patch.object(pr, "output") as output:
+                    before = git(repo, "ls-remote", "--heads", "origin")
+                    pr.ensure_pr(report)
+                    output.assert_called_once_with(changed="false")
+                    self.assertIn("#17", summary.read_text())
+                    self.assertEqual(git(repo, "ls-remote", "--heads", "origin"), before)
+                    self.assertEqual(git(repo, "rev-parse", "HEAD"), base)
+                    with patch.object(pr, "BROWSER", PureWindowsPath(pr.BROWSER)):
+                        self.assertEqual(pr.matching_desktop_pr(version, revision), 17)
+                    self.assertIsNone(pr.matching_desktop_pr(version, "c" * 40))
+                    self.assertIsNone(pr.matching_desktop_pr("1.0.0.3", revision))
+                    with patch.dict(head, repo={"full_name": "fork/browser"}):
+                        self.assertIsNone(pr.matching_desktop_pr(version, revision))
+                    with patch.dict(head, sha=base), self.assertRaisesRegex(ValueError, "期间更新"):
+                        pr.matching_desktop_pr(version, revision)
+                    with patch.dict(pull, state="closed"):
+                        self.assertIsNone(pr.matching_desktop_pr(version, revision))
+                    git(repo, "checkout", branch)
+                    override = browser / "ci-pins/mac.json"
+                    override.parent.mkdir()
+                    override.write_text(json.dumps({"version": version, "commit": "c" * 40}))
+                    head["sha"] = commit(repo, "独立 Mac 版本")
+                    git(repo, "push", "origin", branch)
+                    git(repo, "checkout", "main")
+                    self.assertIsNone(pr.matching_desktop_pr(version, revision))
+                    with patch.object(pr, "BROWSER", PureWindowsPath(pr.BROWSER)):
+                        self.assertEqual(pr.matching_desktop_pr(version, "c" * 40), 17)
+            finally:
+                os.chdir(original)
+
+    def test_next_product_only_uses_build_numbers_from_current_train(self):
+        old, current = "a" * 40, "b" * 40
+        refs = [f"refs/heads/codex/chromium-mac-1.0.0.{i}-{sha[:12]}" for i, sha in enumerate((old, current), 1)]
+        fetched = None
+
+        def lookup(*args):
+            nonlocal fetched
+            if args[0] == "ls-remote":
+                return f"{old}\t{refs[0]}\n{current}\t{refs[1]}\n"
+            if args[0] == "fetch":
+                fetched = old if args[-1] == refs[0] else current
+                return ""
+            self.assertEqual(args, ("rev-parse", "FETCH_HEAD"))
+            return fetched
+
+        identities = {"main": ("9.2.1.1", 379), old: ("9.2.0.401", None), current: ("9.2.1.2", 380)}
+        with patch.object(pr, "git", side_effect=lookup), patch.object(pr, "product_identity", side_effect=identities.get):
+            self.assertEqual(pr.next_product("main"), ("9.2.1.3", 402))
+
     def test_only_the_validated_head_can_merge(self):
         head = "a" * 40
         state = {"headRefOid": head, "baseRefName": "main", "isCrossRepository": False,
@@ -203,6 +286,25 @@ class PullRequestTest(unittest.TestCase):
             original = Path.cwd()
             os.chdir(repo)
             try:
+                # 无授权只能生成本地补丁。真实重放产生的 Git 树必须与后续授权提交一致。
+                with patch.object(pr, "gh", side_effect=AssertionError("预览不得调用 GitHub 写接口")), \
+                        patch.dict(os.environ):
+                    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_READ_TOKEN"):
+                        os.environ.pop(name, None)
+                    before = git(remote, "show-ref")
+                    pr.preview(report("1.0.0.2", new))
+                    self.assertEqual(git(remote, "show-ref"), before)
+                    self.assertFalse(candidate.product_status(repo))
+                    folder = repo / "ci-evidence/mac-preview"
+                    info = json.loads((folder / "preview.json").read_text())
+                    self.assertEqual(info["status"], "preview_only")
+                    self.assertEqual((info["product"], info["installSerial"]), pr.next_product(info["base"]))
+                    self.assertEqual(info["base"], git(repo, "rev-parse", "HEAD"))
+                    self.assertEqual(info["sha256"], candidate.sha256(folder / "candidate.patch"))
+                    with patch.dict(os.environ, {"GIT_INDEX_FILE": str(root / "preview.index")}):
+                        git(repo, "read-tree", "HEAD")
+                        git(repo, "apply", "--cached", str(folder / "candidate.patch"))
+                        self.assertEqual(git(repo, "write-tree"), info["tree"])
                 with patch.object(pr, "gh", side_effect=api), patch.object(pr, "receipt", return_value=False), \
                         patch.object(pr, "output", side_effect=lambda **kw: results.append(kw)), \
                         patch.dict(os.environ, {"GH_TOKEN": os.urandom(16).hex(), "GITHUB_EVENT_NAME": "schedule"}):
@@ -212,6 +314,7 @@ class PullRequestTest(unittest.TestCase):
                     pr.ensure_pr(report("1.0.0.2", new))
                     head = results[-1]["head"]
                     self.assertEqual(git(remote, "rev-parse", branch), head)
+                    self.assertEqual(git(remote, "rev-parse", head + "^{tree}"), info["tree"])
                     git(repo, "checkout", "--detach", "main")
                     pr.ensure_pr(report("1.0.0.2", new))
                     self.assertEqual(results[-1]["head"], head)
@@ -224,7 +327,7 @@ class PullRequestTest(unittest.TestCase):
                             pr.ensure_pr(report("1.0.0.2", new))
                         retried = results[-1]["head"]
                         self.assertNotEqual(retried, head)
-                        self.assertEqual(pr.product_version(retried), "7.5.0.351")
+                        self.assertEqual(pr.product_identity(retried), ("7.5.0.351", None))
                         head = retried
                     git(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
                     git(repo, "checkout", "main")

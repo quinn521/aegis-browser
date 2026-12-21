@@ -721,6 +721,18 @@ def linux_mounts():
         yield b'0:0', Path('/'), fixture_src
 """)
         (self.scripts / 'fix-vpython-network.sh').write_text(':\n')
+        (self.scripts / 'verify-build-source.py').write_text(
+            'import os, sys\n'
+            'src = os.path.realpath(os.path.join(os.environ["CHROMIUM_ROOT"], "src"))\n'
+            'if not sys.dont_write_bytecode or sys.argv[1:] != ["--source", src]:\n'
+            '    sys.exit(f"Unexpected verify-build-source args: {sys.argv!r}")\n')
+        (self.scripts / 'verify-file-viewer-resources.py').write_text(
+            'import os, sys\n'
+            'src = os.path.realpath(os.path.join(os.environ["CHROMIUM_ROOT"], "src"))\n'
+            'out = os.path.join(src, "out", "AegisRelease")\n'
+            'if not sys.dont_write_bytecode or sys.argv[1:] != [\n'
+            '        "--product", "--src", src, "--out", out, os.path.join(out, "Aegis Browser.app")]:\n'
+            '    sys.exit(f"Unexpected verify-file-viewer-resources args: {sys.argv!r}")\n')
         self.pin = 'a' * 40
         (self.scripts.parent / 'CHROMIUM_COMMIT').write_text(self.pin + '\n')
         (self.scripts.parent / 'CHROMIUM_VERSION').write_text('158.0.0.0\n')
@@ -942,7 +954,7 @@ else:
         v8 = self.source / 'v8'
         v8.mkdir()
         product = self.scripts.parent
-        for name in ('ci/candidate.py', 'release-contract.py'):
+        for name in ('ci/candidate.py', 'release-contract.py', 'macos_sparkle.py', 'android_version.py'):
             shutil.copyfile(Path(cipd.__file__).resolve().parents[1] / name, self.scripts / name)
 
         def git(repo, *args):
@@ -2868,8 +2880,17 @@ class AndroidCipdTests(unittest.TestCase):
         node = self.job / 'node'
         node.write_text('#!/bin/sh\nexit 0\n')
         node.chmod(0o755)
+        python3 = self.job / 'python3'
+        python3.write_text(
+            '#!/bin/sh\n'
+            'if [ "$#" -eq 4 ] && [ "$1" = -B ] && [ "$2" = "$VERIFY_SOURCE" ] '
+            '&& [ "$3" = --source ] && [ "$4" = "$VERIFY_SRC" ]; then exit 0; fi\n'
+            'exec "$REAL_PYTHON" "$@"\n')
+        python3.chmod(0o755)
         env = {**os.environ, 'PATH': str(self.job) + os.pathsep + os.environ['PATH'],
-               'DEPOT_TOOLS_DIR': str(self.job), 'CHROMIUM_ROOT': str(self.site), 'CALLS': str(marker)}
+               'DEPOT_TOOLS_DIR': str(self.job), 'CHROMIUM_ROOT': str(self.site), 'CALLS': str(marker),
+               'REAL_PYTHON': sys.executable, 'VERIFY_SOURCE': str(scripts / 'verify-build-source.py'),
+               'VERIFY_SRC': str(self.source.resolve())}
         env.pop('OUT_DIR', None)
         for script in ('build.sh', 'build-release.sh'):
             command = ['bash', str(scripts / script)]
@@ -3676,7 +3697,7 @@ exec "$REAL_PYTHON" "$@"''',
         source_scripts = Path(cipd.__file__).resolve().parents[1]
         for script in ('fetch-chromium.sh', 'fetch-chromium-detached.sh', 'common.sh',
                        'rotate-android-checkout.sh', 'build-android.sh', 'package-android.sh',
-                       'release-contract.py', 'verify-build-source.py'):
+                       'release-contract.py', 'macos_sparkle.py', 'android_version.py', 'verify-build-source.py'):
             shutil.copy(source_scripts / script, scripts / script)
         (scripts / 'ci').mkdir()
         for module in ('android_apk.py', 'android_cipd.py', 'candidate.py', 'gclient_sync.py'):
@@ -4026,8 +4047,8 @@ PYTHON"""),
                     '--- /dev/null\n'
                     '+++ b/chrome/browser/ui/webui/help/aegis_github_update.h\n'
                     '@@ -0,0 +1,2 @@\n'
-                    '+constexpr char kProductVersion[] = "7.5.0.346";\n'
-                    '+// Ver 7.5 (346)\n', encoding='utf-8')
+                    '+inline constexpr char kProductVersion[] = "7.5.0.346";\n'
+                    '+inline constexpr char kProductVersionLabel[] = "Ver 7.5 (346)";\n', encoding='utf-8')
                 subprocess.run(['git', 'init', '-q', str(product)], check=True)
                 subprocess.run(['git', '-C', str(product), 'add', 'ci-pins/android.json',
                                 'args/aegis-android.gn', 'patches-android'], check=True)

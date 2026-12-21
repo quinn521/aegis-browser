@@ -31,7 +31,13 @@ func From(ctx context.Context) *Flow {
 	return f
 }
 
+// UserCounter 与 Xray 的用户流量统计接口兼容。
+type UserCounter interface {
+	Add(int64) int64
+}
+
 type Flow struct {
+	userUp, userDown UserCounter
 	// Finish waits for both directions' in-flight writes, and fences new ones.
 	lifetime    sync.RWMutex
 	finished    bool
@@ -48,7 +54,25 @@ type Flow struct {
 	tickets     [2]int64
 }
 
-func Open(ctx context.Context, client string, inbound net.Conn) (context.Context, *Flow, error) {
+// BindUserCounters 在分发前接管用户统计，避免把排队但未交付的数据计入面板。
+func (f *Flow) BindUserCounters(up, down UserCounter) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userUp, f.userDown = up, down
+}
+
+// 持有 mu 时调用。重报结算和重放回执不再增加面板计数。
+func (f *Flow) countUser(direction string, n int64) {
+	counter := f.userDown
+	if direction == "up" {
+		counter = f.userUp
+	}
+	if counter != nil && n > 0 {
+		counter.Add(n)
+	}
+}
+
+func Open(ctx context.Context, client string, inbound net.Conn, current func() bool) (context.Context, *Flow, error) {
 	socket := os.Getenv(socketEnv)
 	dir, err := recoveryDirectory(socket)
 	if err != nil {
@@ -77,7 +101,7 @@ func Open(ctx context.Context, client string, inbound net.Conn) (context.Context
 		return ctx, nil, err
 	}
 	if quotaRequested() {
-		f.quota, err = startGuard(ctx, os.Getenv(socketEnv), f.id, inbound, ack.ExpiresAt)
+		f.quota, err = startGuard(ctx, os.Getenv(socketEnv), f.id, inbound, ack.ExpiresAt, current)
 		if err != nil {
 			return ctx, nil, errors.Join(err, f.Finish())
 		}
@@ -181,6 +205,7 @@ func (f *Flow) Write(w io.Writer, p []byte, start, end int, path string) (int, e
 			return n, errors.New("meter overflow")
 		}
 		*total += delta
+		f.countUser(direction, delta)
 		f.paths[path] += delta
 		frame := map[string]any{"op": "sample", "direction": direction, "bytes": *total, "path": path, "pathBytes": f.paths[path], "measuredAt": measuredAt}
 		if reportErr := f.reliableSend(frame); reportErr != nil {

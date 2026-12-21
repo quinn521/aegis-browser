@@ -14,7 +14,7 @@ export interface AssistantModelSettings {
   deployment: { id: string; name: string }[];
 }
 export type ModelSettingsRequest = { op: 'state' }
-  | { op: 'save'; revision: number; draft: AssistantProviderDraft }
+  | { op: 'save'; revision: number; draft: AssistantProviderDraft; initialModel?: string }
   | { op: 'discover'; draft: AssistantProviderDraft }
   | { op: 'test'; draft: AssistantProviderDraft; model: string }
   | { op: 'default'; id: string; model: string }
@@ -22,5 +22,5 @@ export type ModelSettingsRequest = { op: 'state' }
 export type AssistantDiscoveredModel = Pick<LlmDiscoveredModel, 'id' | 'name' | 'contextWindow' | 'maxTokens' | 'inputModalities'>
   & {thinking?: import('./host/ollama-thinking.ts').OllamaThinking};
 export type ModelSettingsResponse = { ok: true; state?: AssistantModelSettings; notice?: string;
-  models?: AssistantDiscoveredModel[]; elapsedMs?: number }
+  models?: AssistantDiscoveredModel[]; elapsedMs?: number; verified?: 'tools'|'text'|'reasoning' }
   | { ok: false; code: string; error: string };
