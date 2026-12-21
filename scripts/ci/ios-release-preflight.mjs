@@ -31,11 +31,6 @@ function exactCandidateTag(tag) {
   const identity = parts[2].split('-');
   if (identity.length !== 2) return false;
   const decimal = value => value.length >= 1 && value.length <= 10 && !/[^0-9]/u.test(value);
-  if (identity[0].startsWith('v')) {
-    const product = identity[0].slice(1).split('.');
-    return product.length === 4 && product.every(decimal) && product[3][0] !== '0' &&
-      ['alpha', 'beta', 'release'].includes(identity[1]);
-  }
   const version = identity[0].split('.');
   const audience = identity[1].split('.');
   return [2, 3].includes(version.length) && version.every(decimal) && audience.length === 2 &&

@@ -126,8 +126,7 @@ module AegisRelease
       if destination == "github-draft"
         AegisRelease.require!(tag && /\Acandidate\/#{platform}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\z/.match?(tag) && !tag.include?(".."), "GitHub Draft requires --tag candidate/#{platform}/<version-build>")
         expected_tag = "candidate/ios/#{version}-#{profile}.#{build}"
-        four_part_tag = "candidate/ios/v#{version}.#{build}-#{profile}" if version.count('.') == 2
-        AegisRelease.require!([expected_tag, four_part_tag].include?(tag), 'Candidate tag identity must match version, profile and build')
+        AegisRelease.require!(tag == expected_tag, 'Candidate tag identity must match version, profile and build')
       elsif tag
         AegisRelease.require!(ENV['GITHUB_ACTIONS'] == 'true' && ENV['GITHUB_EVENT_NAME'] == 'push' &&
                               ENV['GITHUB_REF'] == "refs/tags/#{tag}" && ENV['RELEASE_TAG'] == tag &&
