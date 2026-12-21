@@ -1,8 +1,7 @@
 // Package embeddedcore is the in-process Access core bridge.
 //
-// It exposes StartInstance / Dial / stream I/O for gomobile. The product
-// config must contain only the admitted reality_vision outbound — no
-// DIRECT/freedom fallback and no second HTTP inbound.
+// It exposes runtime lifecycle, TCP dials and stream I/O for gomobile.
+// Account routes use one selected Xray outbound or one userspace AWG peer.
 package embeddedcore
 
 import (
@@ -11,11 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	stdnet "net"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	_ "unsafe"
 
 	xraylog "github.com/xtls/xray-core/app/log"
@@ -34,12 +36,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Runtime owns an isolated Xray instance and its streams.
+// Runtime owns an isolated Xray instance or AWG peer and its streams.
 // Legacy package entry points below retain their original single-runtime API.
 type Runtime struct {
 	mu              sync.Mutex
 	stopMu          sync.Mutex
 	instance        *core.Instance
+	awg             *awgPeer
 	streams         map[int64]*streamHandle
 	streamCloses    *sync.WaitGroup
 	nextID          atomic.Int64
@@ -306,17 +309,29 @@ type streamHandle struct {
 func (r *Runtime) Start(configJSON string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.instance != nil {
+	if r.instance != nil || r.awg != nil {
 		return errAlreadyRunning
 	}
-	lifecycleMu.Lock()
-	defer lifecycleMu.Unlock()
 	var metadata struct {
-		LogCaptureGeneration int64 `json:"aegisLogCaptureGeneration"`
+		AWGProfile           *string `json:"aegisAWGProfile"`
+		LogCaptureGeneration int64   `json:"aegisLogCaptureGeneration"`
 	}
 	if err := json.NewDecoder(&xrayjson.Reader{Reader: strings.NewReader(configJSON)}).Decode(&metadata); err != nil {
 		return err
 	}
+	if metadata.AWGProfile != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		peer, err := startAWGPeer(ctx, *metadata.AWGProfile)
+		if err != nil {
+			return err
+		}
+		r.awg = peer
+		r.instanceContext, r.instanceCancel = context.WithCancel(context.Background())
+		return nil
+	}
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
 	generation := metadata.LogCaptureGeneration
 	canSelectLog := func() bool {
 		if generation == 0 {
@@ -384,6 +399,8 @@ func (r *Runtime) Stop() error {
 	defer r.stopMu.Unlock()
 	r.mu.Lock()
 	inst, cancel, closing := r.instance, r.instanceCancel, r.streams
+	peer := r.awg
+	r.awg = nil
 	pendingCloses := r.streamCloses
 	ownedSettings := r.grpcSettings
 	r.instance, r.instanceContext, r.instanceCancel = nil, nil, nil
@@ -397,6 +414,9 @@ func (r *Runtime) Stop() error {
 	for _, handle := range closing {
 		handle.cancel()
 		_ = handle.conn.Close()
+	}
+	if peer != nil {
+		peer.close()
 	}
 	closeGRPCClients(retireGRPCGenerations(ownedSettings))
 	var stopErr error
@@ -423,7 +443,7 @@ func (r *Runtime) Stop() error {
 func (r *Runtime) IsRunning() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.instance != nil && r.instance.IsRunning()
+	return r.awg != nil || (r.instance != nil && r.instance.IsRunning())
 }
 
 // Dial opens one TCP path through the running instance to host:port.
@@ -434,21 +454,27 @@ func (r *Runtime) Dial(host string, port int) (int64, error) {
 		return 0, errEmptyDial
 	}
 	r.mu.Lock()
-	inst, parent := r.instance, r.instanceContext
+	inst, peer, parent := r.instance, r.awg, r.instanceContext
 	r.mu.Unlock()
-	if inst == nil || !inst.IsRunning() {
+	if peer == nil && (inst == nil || !inst.IsRunning()) {
 		return 0, errNotRunning
 	}
 	ctx, cancel := context.WithCancel(parent)
-	dest := net.TCPDestination(net.ParseAddress(host), net.Port(port))
-	conn, err := core.Dial(ctx, inst, dest)
+	var conn stdnet.Conn
+	var err error
+	if peer != nil {
+		conn, err = peer.dial(ctx, "tcp", stdnet.JoinHostPort(host, strconv.Itoa(port)))
+	} else {
+		dest := net.TCPDestination(net.ParseAddress(host), net.Port(port))
+		conn, err = core.Dial(ctx, inst, dest)
+	}
 	if err != nil {
 		cancel()
 		return 0, err
 	}
 	id := r.nextID.Add(1)
 	r.mu.Lock()
-	if r.instance != inst {
+	if r.instance != inst || r.awg != peer {
 		r.mu.Unlock()
 		cancel()
 		_ = conn.Close()

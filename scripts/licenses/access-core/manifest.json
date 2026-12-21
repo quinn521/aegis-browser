@@ -18,5 +18,45 @@
     "url": "https://raw.githubusercontent.com/XTLS/libXray/v26.11.9/LICENSE",
     "file": "libxray-LICENSE.txt",
     "sha256": "992cf88a505936a11bd0fff17b7842abd9411e8da41fd69f22f47ae915e9d198"
+  },
+  {
+    "identity": "amneziawg-go",
+    "version": "v3.1.20261116",
+    "license": "MIT",
+    "commit": "08fe3d33bbb116be09a6183d02609311b8b0c9e8",
+    "repository": "https://github.com/amnezia-vpn/amneziawg-go",
+    "url": "https://raw.githubusercontent.com/amnezia-vpn/amneziawg-go/08fe3d33bbb116be09a6183d02609311b8b0c9e8/LICENSE",
+    "file": "amneziawg-go-LICENSE.txt",
+    "sha256": "9ec168d1f4af53f293be8bd2e882588f0e35af0334292d4ca4e5ede84408420e"
+  },
+  {
+    "identity": "github.com/google/btree",
+    "version": "v1.1.3",
+    "license": "Apache-2.0",
+    "commit": "aeba20f7a1e1315badec4eca4fdc9f754f5f880a",
+    "repository": "https://github.com/google/btree",
+    "url": "https://raw.githubusercontent.com/google/btree/aeba20f7a1e1315badec4eca4fdc9f754f5f880a/LICENSE",
+    "file": "btree-LICENSE.txt",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  {
+    "identity": "golang.org/x/time",
+    "version": "v0.14.0",
+    "license": "BSD-3-Clause",
+    "commit": "2b4e43900c03fd6b77109b7b2b6d77583f48bc1c",
+    "repository": "https://github.com/golang/time",
+    "url": "https://raw.githubusercontent.com/golang/time/2b4e43900c03fd6b77109b7b2b6d77583f48bc1c/LICENSE",
+    "file": "golang-time-LICENSE.txt",
+    "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+  },
+  {
+    "identity": "gvisor.dev/gvisor",
+    "version": "v0.0.0-20260122175437-89a5d21be8f0",
+    "license": "Apache-2.0",
+    "commit": "89a5d21be8f0440c78fa6bbc01f98e23021e7132",
+    "repository": "https://github.com/google/gvisor",
+    "url": "https://raw.githubusercontent.com/google/gvisor/89a5d21be8f0440c78fa6bbc01f98e23021e7132/LICENSE",
+    "file": "gvisor-LICENSE.txt",
+    "sha256": "0fbab5c58efbdf6d31e8085214f2dd821659c03d73cff3ed2b08e98826ea1cd9"
   }
 ]

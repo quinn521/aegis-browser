@@ -7,19 +7,22 @@ struct AccessTCPCatalogue: Decodable {
     let issuedAt, expiresAt: Int64
     let nodes: [String]
 
-    func validated(account: String, period: String?, since start: ContinuousClock.Instant) throws -> AccessTCPGrant {
+    func validated(account: String, period: String?, since start: ContinuousClock.Instant, awg: Bool = false) throws -> AccessTCPGrant {
         guard account == accountId, period == periodId, issuedAt >= 0, expiresAt >= issuedAt,
-              expiresAt - issuedAt <= 60_000, nodes.count <= 128,
+              expiresAt - issuedAt <= 60_000, nodes.count <= (awg ? 1 : 128),
               nodes.isEmpty || (period != nil && expiresAt > issuedAt) else { throw AccountQueryError.invalid }
         let deadline = start.advanced(by: .milliseconds(expiresAt - issuedAt))
         guard nodes.isEmpty || deadline > .now else { throw AccountQueryError.invalid }
-        let routes = try nodes.map { try AccessLocalV2RayConfigLoader.parseSingleShareURI($0) }
+        let routes = try nodes.map { node -> AccessAccountWebNode in
+            if awg { return try .validatedAWG(node) }
+            return .realityVision(try AccessLocalV2RayConfigLoader.parseSingleShareURI(node))
+        }
         return AccessTCPGrant(nodes: routes, deadline: deadline)
     }
 }
 
 struct AccessTCPGrant {
-    let nodes: [AccessRealityVisionParameters]
+    let nodes: [AccessAccountWebNode]
     let deadline: ContinuousClock.Instant
 }
 
@@ -29,14 +32,14 @@ final class AccessAccountTCPRoutes {
     private var expiry: Task<Void, Never>?
     private var onChange: (() -> Void)?
 
-    var current: AccessRealityVisionParameters? {
+    var current: AccessAccountWebNode? {
         guard let grant, ContinuousClock.now < grant.deadline else { return nil }
         return grant.nodes.first
     }
 
     func makePublisher(privateEntry: any AccessProxyEntryPublishing,
                        retire: @escaping @MainActor (String, @escaping @MainActor () -> Void) -> Void) -> any AccessProxyEntryPublishing {
-        let tcp = AccessEmbeddedProxyEntryFactory.makeProductPublisher(configPath: nil, isolatedCore: true, parameters: { [weak self] in
+        let tcp = AccessEmbeddedProxyEntryFactory.makeProductPublisher(configPath: nil, isolatedCore: true, accountNode: { [weak self] in
             guard let route = self?.current else { throw AccessSiteSessionError.nodeUnavailable }
             return route
         }, connectionAllowed: { [weak self] in self?.current != nil }, retireDocuments: retire, transport: .http)
