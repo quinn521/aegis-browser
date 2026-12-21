@@ -79,8 +79,17 @@ export function settingsCatalog(locale: string, available: (path: string) => boo
   add('enhancements', '/aegisEnhancements', '网站增强规则', '網站增強規則', 'Site enhancements', '选取和复制 恢复右键 调试兼容 複製 右鍵 網站規則 copy context menu');
   add('extensionsLink', 'chrome://extensions', '扩展程序', '擴充功能', 'Extensions');
 
-  section('settings:download', '下载与存储', '下載與儲存', 'Downloads and storage');
-  add('downloads', '/downloads', '下载与存储', '下載與儲存', 'Downloads and storage', '下载位置 下載位置 文件夹 存储 文件保存 download location folder');
+  // 刷新版把下载等五个原生页面合并到常规设置。下载增强仍是独立子页。
+  if (available('/general')) {
+    section('cr:settings-filled', '常规', '一般', 'General');
+    add('general', '/general', '常规', '一般', 'General',
+        '下载与存储 下載與儲存 下载位置 下載位置 文件夹 文件保存 Downloads and storage download location folder ' +
+        '启动时 啟動時 启动页 啟動頁 On startup 默认浏览器 預設瀏覽器 Default browser ' +
+        '系统设置 系統設定 System settings 系统代理 系統代理 system proxy 重置设置 重設設定 Reset settings');
+  } else {
+    section('settings:download', '下载与存储', '下載與儲存', 'Downloads and storage');
+    add('downloads', '/downloads', '下载与存储', '下載與儲存', 'Downloads and storage', '下载位置 下載位置 文件夹 存储 文件保存 download location folder');
+  }
   add('parallel', '/aegisDownloads', '下载增强', '下載增強', 'Download enhancements', '并行下载 网络 电量 并发 并行策略 網路 parallel metered battery');
   add('magnet', 'chrome://downloads/#magnet', '添加磁力链接', '新增磁力連結', 'Add a magnet link', '磁力下载 磁力下載 magnet download', true);
   add('bt', '/aegisDownloads#bt', 'BT 下载偏好', 'BT 下載偏好', 'BT download preferences', '种子 磁力链接 磁力下载 種子 磁力連結 磁力下載 DHT PEX 限速 上传 下载限制 BitTorrent magnet bandwidth', true);

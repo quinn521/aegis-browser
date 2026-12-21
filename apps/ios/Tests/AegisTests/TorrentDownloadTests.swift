@@ -21,6 +21,49 @@ final class TorrentDownloadTests: XCTestCase {
         FileManager.default.temporaryDirectory.appendingPathComponent("torrent-test-" + UUID().uuidString)
     }
 
+    func testResumeRechecksNetworkAfterEngineCommand() async throws {
+        let cases: [(cellularBefore: Bool, cellularAfter: Bool, allowsCellular: Bool,
+                     commands: [TorrentEngine.Command], notice: TorrentDownloads.Notice?)] = [
+            (false, true, false, [.resume, .pause], .network),
+            (false, true, true, [.resume], nil),
+            (false, false, false, [.resume], nil),
+            (true, true, false, [], .network),
+        ]
+        for scenario in cases {
+            var preferences = DownloadTransferPreferences()
+            preferences.allowsCellular = scenario.allowsCellular
+            let item = TorrentDownloads.Item(id: "task", title: "Test", network: preferences, paused: true)
+            var cellular = scenario.cellularBefore
+            var commands: [TorrentEngine.Command] = []
+            let reason = try await TorrentDownloads.resume(
+                item, canContinue: { true }, networkAllowed: { $0.allowsCellular || !cellular }
+            ) { command, id in
+                XCTAssertEqual(id, item.id)
+                commands.append(command)
+                if command == .resume {
+                    await Task.yield()
+                    cellular = scenario.cellularAfter
+                }
+            }
+            XCTAssertEqual(commands, scenario.commands)
+            XCTAssertEqual(reason, scenario.notice)
+        }
+    }
+
+    func testResumeStillPausesWhenSessionChangesDuringCommand() async throws {
+        let item = TorrentDownloads.Item(id: "task", title: "Test", network: .init(), paused: true)
+        var active = true
+        var commands: [TorrentEngine.Command] = []
+        let reason = try await TorrentDownloads.resume(
+            item, canContinue: { active }, networkAllowed: { _ in true }
+        ) { command, _ in
+            commands.append(command)
+            active = false
+        }
+        XCTAssertEqual(commands, [.resume, .pause])
+        XCTAssertEqual(reason, .paused)
+    }
+
     func testOfflinePreviewUsesNativeMetadataWithoutCreatingTask() async throws {
         let root = temporaryRoot()
         let engine = TorrentEngine(directory: root)

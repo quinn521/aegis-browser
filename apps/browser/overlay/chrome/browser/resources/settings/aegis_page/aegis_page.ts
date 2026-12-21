@@ -130,7 +130,7 @@ export class SettingsAegisPageElement extends PolymerElement {
     if (mode === 'ocr') return '/aegisReading';
     if (mode === 'tools' || mode === 'experiments') return '/aegisAi';
     if (mode === 'enhancements') return '/aegisScripts';
-    if (mode === 'downloads') return '/downloads';
+    if (mode === 'downloads') return ['/general', '/downloads'].find(hasRoute) || '';
     if (mode === 'gestures') return '/appearance';
     return '';
   }

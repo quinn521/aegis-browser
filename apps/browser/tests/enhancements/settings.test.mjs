@@ -266,7 +266,7 @@ test('隐私分类在三种语言下都指向原生第三方 Cookie 例外和网
 
 // 运行产品目录及路由筛选，仅替换运行平台提供的资料状态与原生路由。
 function catalogEntries({locale = 'zh-CN', proxy = true, link = true, service = false,
-                         agent = !service, extensions = true} = {}) {
+                         agent = !service, extensions = true, refresh = false} = {}) {
   const catalog = {};
   vm.compileFunction(ts.transpileModule(read('settings/aegis_page/settings_catalog.ts'), {
     compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS},
@@ -274,6 +274,8 @@ function catalogEntries({locale = 'zh-CN', proxy = true, link = true, service = 
   const tree = ts.createSourceFile('route.ts', read('settings/route.ts'), ts.ScriptTarget.Latest, true);
   const method = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getSettingsCatalog');
   const routeTable = {getRouteForPath(path) {
+    if (path === '/general') return refresh;
+    if (refresh && ['/people', '/downloads', '/onStartup', '/defaultBrowser', '/system', '/reset'].includes(path)) return false;
     if (path === '/aegisLink') return link;
     if (path === '/aegisProxy') return proxy;
     if (path === '/aegisNetwork') return !proxy;
@@ -308,6 +310,7 @@ test('设置目录采用九个一级分类，搜索结果保留所属分类与�
     for (const proxy of [true, false]) {
       const {entries, matchingSettings} = catalogEntries({locale, proxy});
       const homeRows = matchingSettings(entries, '');
+      assert.ok(!entries.some(item => item.path === '/general'));
       assert.deepEqual(homeRows.map(item => item.path), ['/aegisLink', '/appearance', '/aegisPrivacy',
         proxy ? '/aegisProxy' : '/aegisNetwork', '/aegisAi', '/aegisScripts', '/downloads', '/aegisReading', '/help']);
       assert.ok(homeRows.every(item => item.icon && item.title && item.group && !item.searchOnly));
@@ -323,8 +326,9 @@ test('设置目录采用九个一级分类，搜索结果保留所属分类与�
   assert.ok(limited.some(item => item.path === '/aegisAi#vision'));
 });
 
-test('原生侧栏按目录显示设置入口，保留 Link、脚本和全部功能子页', t => {
-  const {entries} = catalogEntries();
+for (const refresh of [false, true]) test('原生侧栏按目录显示设置入口，保留 Link、脚本和全部功能子页 ' +
+    (refresh ? '刷新版' : '旧版'), t => {
+  const {entries} = catalogEntries({refresh});
   const visible = entries.filter(item => !item.searchOnly);
   // 执行完整模板函数，同时核对事件传递和侧栏中的原生入口。
   const menu = {};
@@ -354,6 +358,11 @@ test('原生侧栏按目录显示设置入口，保留 Link、脚本和全部功
   assert.equal(bindings.get('iron-activate'), onIronActivate_);
   assert.equal(bindings.get('click'), onLinkClick_);
   t.after(() => dom.window.close());
+  const [primary, absent] = refresh ? ['/general', '/downloads'] : ['/downloads', '/general'];
+  const native = dom.window.document.querySelectorAll(`a.category[href="${primary}"]`);
+  assert.equal(native.length, 1);
+  assert.equal(native[0].getAttribute('?hidden'), 'false');
+  assert.equal(dom.window.document.querySelector(`a[href="${absent}"]`), null);
   const route = read('settings/route.ts');
   for (const page of ['Link','Proxy','Privacy','Enhancements','Scripts','Reading','Ocr','Gestures','Ai','Downloads','Tools','Experiments']) {
     const path = '/aegis' + page;
