@@ -1094,8 +1094,11 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
         self.assertIn("[matrix.platform == 'android' && needs.preflight.outputs.android-native-x64 == 'true' && "
                       "'android-x64' || matrix.platform]",
                       ' '.join(workflow.split()))
-        self.assertIn('if: ${{ inputs.android_native_x64 && '
+        self.assertIn("if: ${{ github.repository == 'gcsagroup/aegis-browser' && inputs.android_native_x64 && "
                       '(inputs.windows_hosted_trial || inputs.windows_preflight_only) }}', workflow)
+        for job in ('reject-conflicting-trials', 'preflight', 'build', 'summary'):
+            condition = workflow.split(f'  {job}:\n', 1)[1].split('    if: ', 1)[1].splitlines()[0]
+            self.assertIn("github.repository == 'gcsagroup/aegis-browser'", condition)
         for job in ('windows-trial-preflight', 'windows-hosted-trial'):
             condition = workflow.split(f'  {job}:\n', 1)[1].split('    if: ', 1)[1].splitlines()[0]
             self.assertTrue(condition.startswith('${{ !inputs.android_native_x64 &&'), condition)

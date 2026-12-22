@@ -31,6 +31,8 @@ def require(condition, message):
 
 def check_host(environment):
     require(environment.get('GITHUB_ACTIONS') == 'true', 'Developer ID import only runs in Actions')
+    require(environment.get('GITHUB_REPOSITORY') == 'gcsagroup/aegis-browser',
+            'Developer ID import is limited to canonical upstream')
     hosted_stable = (environment.get('RUNNER_ENVIRONMENT') == 'github-hosted' and
                      environment.get('GITHUB_WORKFLOW_REF') ==
                      'gcsagroup/aegis-browser/.github/workflows/macos-stable.yml@refs/heads/main' and

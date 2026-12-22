@@ -12,7 +12,7 @@ begin
     p.on("--destination NAME", "artifacts, testflight[-internal|-external], asc, app-store, github-draft") { |v| options[:destination] = v }
     p.on("--groups NAMES", "Comma-separated existing TestFlight group names") { |v| options[:groups] = v }
     p.on("--format NAME", "ipa") { |v| options[:format] = v }
-    p.on("--repository OWNER_REPO", "GitHub Draft repository (default upstream); explicit fork for rehearsal") { |v| options[:repository] = v }
+    p.on("--repository OWNER_REPO", "GitHub Draft repository (canonical upstream only)") { |v| options[:repository] = v }
     p.on("--version VERSION", "iOS marketing version") { |v| options[:version] = v }
     p.on("--build NUMBER", "iOS build") { |v| options[:build] = v }
     p.on("--run-id ID", "Unique local attempt directory; reuse only for upload") { |v| options[:run_id] = v }

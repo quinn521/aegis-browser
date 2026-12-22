@@ -6,7 +6,7 @@ PR 合併至上游 `gcsagroup/aegis-browser` 的 main 後，先查看該次提�
 
 ## 自動觸發
 
-- 一般分支推送與 PR 依各工作流程的儲存庫、分支和變更範圍執行驗證。`ios-release-validation.yml` 檢查交付契約與適用的整合測試。`ios-fork-access.yml` 的自動路徑檢查 Access 契約。Release Validation 另有受保護的手動 **cloud-poc**，會核對凍結的原始碼與 Admin，再封存並匯出雲端簽署的 Beta IPA。明確選擇 **upload** 後會實際上傳至 TestFlight 並等候 Apple 處理。[Release Validation](../../.github/workflows/ios-release-validation.yml) · [Fork Access](../../.github/workflows/ios-fork-access.yml)
+- 一般分支推送與 PR 依各工作流程的儲存庫、分支和變更範圍執行驗證。開發 fork 無 CD：`ios-fork-access.yml` 僅保留 Access 契約與模擬器測試，上游專用 Alpha 自測封存隔離於 `ios-alpha-internal-archive.yml`；`ios-release-validation.yml` 檢查交付契約與適用的整合測試，其 `ios-archive` 與受保護的手動 **cloud-poc** 均僅允許規範上游 `gcsagroup/aegis-browser`（**cloud-poc** 會核對凍結的原始碼與 Admin，再封存並匯出雲端簽署的 Beta IPA，明確選擇 **upload** 後會實際上傳至 TestFlight 並等候 Apple 處理）。[Release Validation](../../.github/workflows/ios-release-validation.yml) · [Fork Access](../../.github/workflows/ios-fork-access.yml) · [Alpha Internal Archive](../../.github/workflows/ios-alpha-internal-archive.yml)
 - iOS 的兩個排程只更新 GeoSite 資料，有變更時提出 PR。上游排程須先確認 fork 的舊工作流程已由管理員停用。共用的 Promotion Orchestrator 處理 fork develop 至上游 main 的原始碼合併及回流，不會啟動 iOS 交付。[fork 更新](../../.github/workflows/ios-geosite-refresh.yml) · [上游更新](../../.github/workflows/ios-geosite-refresh-upstream.yml) · [Promotion Orchestrator](../../.github/workflows/promotion-orchestrator.yml)
 - 候選標籤有獨立的推送入口。Admin 在通過檢查的原始碼建立 `candidate/ios/<version>-<alpha|beta|release>.<build>` 後，自動封裝到私有 GitHub Draft，流程在草稿階段結束。候選標籤有獨立的保護規則。[Simple 與候選標籤](../../.github/workflows/ios-delivery.yml) · [標籤規則](../../.github/ios-candidate-admin-ruleset.json)
 - 舊格式只建立私有 Draft。新格式 `candidate/ios/vA.B.C.N-<channel>` 預設停用。啟用通道後，Admin 推送且原始碼和專案版本相符時才可上傳 TestFlight 並內部分發。Beta 外測須另行核准。見[操作指南](ios-delivery-actions.md)。

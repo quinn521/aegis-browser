@@ -1183,11 +1183,12 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
                 pkg.run(signer, '--ed-key-file', '-', '--verify', feed, input_data=(seed + '\n').encode())
 
     def test_github_hosted_identity_is_limited_to_stable_main(self):
-        env = {'GITHUB_ACTIONS': 'true', 'RUNNER_OS': 'macOS', 'RUNNER_ENVIRONMENT': 'github-hosted',
+        env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
+               'RUNNER_OS': 'macOS', 'RUNNER_ENVIRONMENT': 'github-hosted',
                'GITHUB_WORKFLOW_REF': 'gcsagroup/aegis-browser/.github/workflows/macos-stable.yml@refs/heads/main',
                'GITHUB_REF_PROTECTED': 'true', 'GITHUB_EVENT_NAME': 'push'}
         sign.check_host(env)
-        for key in ('GITHUB_WORKFLOW_REF', 'GITHUB_REF_PROTECTED', 'GITHUB_EVENT_NAME'):
+        for key in ('GITHUB_REPOSITORY', 'GITHUB_WORKFLOW_REF', 'GITHUB_REF_PROTECTED', 'GITHUB_EVENT_NAME'):
             with self.assertRaises(ValueError):
                 sign.check_host(dict(env, **{key: 'invalid'}))
 

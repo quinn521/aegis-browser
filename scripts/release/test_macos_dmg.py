@@ -61,7 +61,7 @@ def make_binding(checkout_root, sha, repo, _env=None, **_kw):
 
 def environment(**extra):
     base = {
-        'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+        'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
         'GITHUB_EVENT_NAME': 'workflow_dispatch',
         'MACOS_OPERATION': 'access',
         'MACOS_VERSION': '6.1.0.266',
@@ -670,7 +670,7 @@ class MacosDmgTests(unittest.TestCase):
                           MACOS_EXPECTED_SOURCE_SHA=SHA)
         return app, env, report, calls, runner
 
-    def fake_verifier(self, report, *, origin_repo='quinn521/aegis-browser', head_sha=SHA):
+    def fake_verifier(self, report, *, origin_repo='gcsagroup/aegis-browser', head_sha=SHA):
         real_run = subprocess.run
 
         def run(command, **kwargs):
@@ -778,7 +778,7 @@ class MacosDmgTests(unittest.TestCase):
                     self.assertIn(b'Product repository: not verified at packaging time', notices_bytes)
                     self.assertIn(b'do not redistribute', notices_bytes)
                     self.assertIn(f'Product commit: {SHA}'.encode(), notices_bytes)
-                    self.assertNotIn(f'https://github.com/quinn521/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
+                    self.assertNotIn(f'https://github.com/gcsagroup/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
                     self.assertIn(b'FFmpeg linking mode: non-component build', notices_bytes)
                     self.assertEqual((staged / 'AegisLibtorrentRouteSource.txt').read_bytes(), b'product route source')
                 return runner(command)
@@ -869,7 +869,8 @@ class MacosDmgTests(unittest.TestCase):
                         dmg.package(d_env, runner=d_runner)
                 self.assertEqual(d_calls, [])
 
-            # Real git repo: stale cached remote refs and GIT_CONFIG_PARAMETERS insteadOf cannot spoof upstream.
+            # Real git repo: stale cached remote refs and GIT_CONFIG_PARAMETERS insteadOf cannot spoof upstream,
+            # and fork repositories are rejected outright.
             repo = root / 'real-repo'
             subprocess.run(['git', 'init', '-q', str(repo)], check=True)
             (repo / 'f').write_text('one\n', encoding='utf-8')
@@ -890,19 +891,17 @@ class MacosDmgTests(unittest.TestCase):
                 )
             }
             with patch.object(dmg, '__file__', str(fake_wrapper)), patch.dict(os.environ, rewrite_env):
-                verified = dmg.verify_product_repository(
-                    repo, head1, 'quinn521/aegis-browser',
-                    {
-                        'GITHUB_ACTIONS': 'true',
-                        'GITHUB_RUN_ID': '123',
-                        'GITHUB_RUN_ATTEMPT': '1',
-                        'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
-                        'GITHUB_SHA': head1,
-                    },
-                )
-                self.assertEqual(verified.repository, 'quinn521/aegis-browser')
-                self.assertEqual(verified.commit, head1)
-                self.assertEqual(verified.root, repo.resolve())
+                with self.assertRaisesRegex(dmg.DeliveryError, 'canonical upstream'):
+                    dmg.verify_product_repository(
+                        repo, head1, 'quinn521/aegis-browser',
+                        {
+                            'GITHUB_ACTIONS': 'true',
+                            'GITHUB_RUN_ID': '123',
+                            'GITHUB_RUN_ATTEMPT': '1',
+                            'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                            'GITHUB_SHA': head1,
+                        },
+                    )
                 with self.assertRaisesRegex(dmg.DeliveryError, 'remote.origin.url'):
                     dmg.verify_product_repository(
                         repo, head1, 'gcsagroup/aegis-browser',
@@ -914,6 +913,22 @@ class MacosDmgTests(unittest.TestCase):
                             'GITHUB_SHA': head1,
                         },
                     )
+            subprocess.run(['git', '-C', str(repo), 'remote', 'set-url', 'origin',
+                            'https://github.com/gcsagroup/aegis-browser.git'], check=True)
+            with patch.object(dmg, '__file__', str(fake_wrapper)):
+                verified = dmg.verify_product_repository(
+                    repo, head1, 'gcsagroup/aegis-browser',
+                    {
+                        'GITHUB_ACTIONS': 'true',
+                        'GITHUB_RUN_ID': '123',
+                        'GITHUB_RUN_ATTEMPT': '1',
+                        'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
+                        'GITHUB_SHA': head1,
+                    },
+                )
+                self.assertEqual(verified.repository, 'gcsagroup/aegis-browser')
+                self.assertEqual(verified.commit, head1)
+                self.assertEqual(verified.root, repo.resolve())
 
     def test_existing_build_lock_rejects_package_before_output_or_signing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -944,8 +959,8 @@ class MacosDmgTests(unittest.TestCase):
                 if command[0].endswith('hdiutil'):
                     staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
                     notices_bytes = (staged / 'AegisThirdPartyNotices.txt').read_bytes()
-                    self.assertIn(f'https://github.com/quinn521/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
-                    self.assertIn(b'https://github.com/quinn521/aegis-browser/issues', notices_bytes)
+                    self.assertIn(f'https://github.com/gcsagroup/aegis-browser/tree/{SHA}'.encode(), notices_bytes)
+                    self.assertIn(b'https://github.com/gcsagroup/aegis-browser/issues', notices_bytes)
                     self.assertIn(b'FFmpeg linking mode: non-component build', notices_bytes)
                 return runner(command)
             roles = {role: role + '.plist' for role in ('app', 'renderer', 'gpu')}
@@ -1062,17 +1077,80 @@ class MacosDmgTests(unittest.TestCase):
             self.assertTrue(any(command[0].endswith('codesign') for command in calls))
 
 
-    def test_package_plan_accepts_a_remote_app_path_and_fork_ad_hoc_mode(self):
+    def test_package_plan_accepts_upstream_ad_hoc_and_rejects_fork_and_rehearsal_overrides(self):
         plan = dmg.normalize(environment(
             MACOS_OPERATION='package',
-            MACOS_SIGNING_MODE='',
-            AEGIS_MACOS_REHEARSAL_SIGNING_MODE='temporary-ad-hoc',
+            MACOS_SIGNING_MODE='ad-hoc',
             MACOS_APP_PATH='/opt/aegis-apps/GCSA-aegis.app',
             AEGIS_MACOS_APP_ROOT='/opt/aegis-apps',
         ))
         self.assertEqual(plan['signing_mode'], 'ad-hoc')
         self.assertEqual(plan['dmg_name'], 'GCSA-aegis-6.1.0.266-mac-arm64.dmg')
         self.assertFalse(Path('/opt/aegis-apps/GCSA-aegis.app').exists())
+        # Legacy fork rehearsal variables and temporary-ad-hoc alias must not downgrade or bypass.
+        with self.assertRaisesRegex(dmg.DeliveryError, 'Developer ID'):
+            dmg.normalize(environment(
+                MACOS_OPERATION='package',
+                MACOS_SIGNING_MODE='',
+                AEGIS_MACOS_REHEARSAL_SIGNING_MODE='ad-hoc',
+                MACOS_APP_PATH='/opt/aegis-apps/GCSA-aegis.app',
+                AEGIS_MACOS_APP_ROOT='/opt/aegis-apps',
+            ))
+        with self.assertRaisesRegex(dmg.DeliveryError, 'Signing mode'):
+            dmg.normalize(environment(
+                MACOS_OPERATION='package',
+                MACOS_SIGNING_MODE='temporary-ad-hoc',
+                MACOS_APP_PATH='/opt/aegis-apps/GCSA-aegis.app',
+                AEGIS_MACOS_APP_ROOT='/opt/aegis-apps',
+            ))
+        for repo in ('quinn521/aegis-browser', ''):
+            with self.subTest(repository=repo), self.assertRaisesRegex(dmg.DeliveryError, 'canonical upstream'):
+                dmg.normalize(environment(GITHUB_REPOSITORY=repo))
+
+    def test_local_ad_hoc_packaging_works_offline_without_spoofing_and_rejects_actions_and_repos(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            app, env, report, calls, runner = self.package_fixture(root)
+            for key in ('GITHUB_REPOSITORY', 'GITHUB_EVENT_NAME', 'AEGIS_IOS_RUNNER_LABEL', 'AEGIS_MACOS_RUNNER_LABEL'):
+                env.pop(key, None)
+
+            def inspect_local(command):
+                if command[0].endswith('hdiutil'):
+                    staged = root / 'output' / 'stage' / app.name / 'Contents/Resources'
+                    notices = (staged / 'AegisThirdPartyNotices.txt').read_text('utf-8')
+                    self.assertIn('Product repository: not verified at packaging time', notices)
+                    self.assertNotIn('Product repository: gcsagroup/aegis-browser', notices)
+                return runner(command)
+
+            with self.fake_verifier(report):
+                receipt = dmg.package(env, runner=inspect_local, local_ad_hoc=True)
+            self.assertEqual(receipt['signingMode'], 'ad-hoc')
+            self.assertFalse(receipt['notarized'])
+            self.assertTrue(calls)
+
+            # Standard non-local package path still fails closed when GITHUB_REPOSITORY is missing.
+            with self.assertRaisesRegex(dmg.DeliveryError, 'canonical upstream'):
+                dmg.normalize(dict(env, MACOS_OPERATION='package', GITHUB_EVENT_NAME='workflow_dispatch'))
+
+            # Explicit local ad-hoc path must reject Actions indicators, non-empty repos, developer-id, and plan.
+            for label, bad_extra, pattern in (
+                ('github-actions', {'GITHUB_ACTIONS': 'true'}, 'not allowed in GitHub Actions'),
+                ('run-id', {'GITHUB_RUN_ID': '123'}, 'not allowed in GitHub Actions'),
+                ('run-attempt', {'GITHUB_RUN_ATTEMPT': '1'}, 'not allowed in GitHub Actions'),
+                ('workflow', {'GITHUB_WORKFLOW': 'macOS Delivery'}, 'not allowed in GitHub Actions'),
+                ('repo-id', {'GITHUB_REPOSITORY_ID': '1363949860'}, 'not allowed in GitHub Actions'),
+                ('runner-env', {'RUNNER_ENVIRONMENT': 'self-hosted'}, 'not allowed in GitHub Actions'),
+                ('fork-repo', {'GITHUB_REPOSITORY': 'quinn521/aegis-browser'}, 'cannot set GITHUB_REPOSITORY'),
+                ('upstream-repo', {'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser'}, 'cannot set GITHUB_REPOSITORY'),
+                ('developer-id', {'MACOS_SIGNING_MODE': 'developer-id'}, 'requires ad-hoc signing'),
+                ('notarization-signing', {'MACOS_NOTARIZATION_SIGNING': '1'}, 'Developer ID'),
+                ('access-op', {'MACOS_OPERATION': 'access'}, 'requires package operation'),
+                ('push-event', {'GITHUB_EVENT_NAME': 'push'}, 'does not accept this GitHub event'),
+            ):
+                with self.subTest(rejected=label), self.assertRaisesRegex(dmg.DeliveryError, pattern):
+                    dmg.normalize({**env, 'MACOS_OPERATION': 'package', **bad_extra}, local_ad_hoc=True)
+
+            self.assertEqual(dmg.main(['plan', '--local-ad-hoc']), 1)
 
     def test_package_rejects_architecture_mismatch(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1191,9 +1269,14 @@ class VerificationContextTests(unittest.TestCase):
             python = tools / 'python3'
             python.write_text('#!/bin/bash\nprintf "%s\\n" "$MACOS_APP_PATH"\n')
             python.chmod(0o700)
-            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
-                       AEGIS_MACOS_APP_ROOT=str(output), GITHUB_SHA=SHA,
-                       MACOS_OUTPUT_DIR=str(root / 'package'))
+            env = {
+                'PATH': str(tools) + os.pathsep + os.environ.get('PATH', os.defpath),
+                'HOME': str(root),
+                'TMPDIR': str(root),
+                'AEGIS_MACOS_APP_ROOT': str(output),
+                'GITHUB_SHA': SHA,
+                'MACOS_OUTPUT_DIR': str(root / 'package'),
+            }
             result = subprocess.run(['bash', str(wrapper), '0.8.0', 'arm64'], env=env,
                                     text=True, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, timeout=10)
@@ -1218,7 +1301,7 @@ class VerificationContextTests(unittest.TestCase):
             tools = root / 'tools'
             tools.mkdir()
             python = tools / 'python3'
-            python.write_text('#!/bin/bash\nprintf "synth=%s actions=%s\\n" "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" "${GITHUB_ACTIONS:-}"\n')
+            python.write_text('#!/bin/bash\nprintf "synth=%s actions=%s repo=%s\\n" "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" "${GITHUB_ACTIONS:-}" "${GITHUB_REPOSITORY:-}"\n')
             python.chmod(0o700)
             base_env = {k: v for k, v in os.environ.items()
                         if not k.startswith('GITHUB_') and k != 'AEGIS_SYNTHETIC_GITHUB_ENV'}
@@ -1229,24 +1312,25 @@ class VerificationContextTests(unittest.TestCase):
                 GITHUB_RUN_ID='123',
                 GITHUB_RUN_ATTEMPT='1',
             )
-            # Missing GITHUB_REPOSITORY/GITHUB_EVENT_NAME/GITHUB_SHA must strip GITHUB_ACTIONS and set synthetic flag.
+            # Missing GITHUB_REPOSITORY/GITHUB_EVENT_NAME/GITHUB_SHA must strip GITHUB_ACTIONS,
+            # set synthetic flag, and keep GITHUB_REPOSITORY empty (never defaulting to fork or upstream).
             result = subprocess.run(
                 ['bash', str(wrapper), '0.8.0', 'arm64'],
                 env=dict(base_env, MACOS_OUTPUT_DIR=str(root / 'pkg-missing')),
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
             )
             self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertEqual(result.stdout.splitlines()[0], 'synth=1 actions=')
-            # When all three GitHub metadata variables are already supplied, keep GITHUB_ACTIONS intact.
+            self.assertEqual(result.stdout.splitlines()[0], 'synth=1 actions= repo=')
+            # When all three canonical GitHub metadata variables are already supplied, keep GITHUB_ACTIONS intact.
             result_full = subprocess.run(
                 ['bash', str(wrapper), '0.8.0', 'arm64'],
-                env=dict(base_env, GITHUB_REPOSITORY='quinn521/aegis-browser',
+                env=dict(base_env, GITHUB_REPOSITORY='gcsagroup/aegis-browser',
                          GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_SHA=SHA,
                          MACOS_OUTPUT_DIR=str(root / 'pkg-full')),
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
             )
             self.assertEqual(result_full.returncode, 0, result_full.stdout)
-            self.assertEqual(result_full.stdout.splitlines()[0], 'synth= actions=true')
+            self.assertEqual(result_full.stdout.splitlines()[0], 'synth= actions=true repo=gcsagroup/aegis-browser')
 
     def test_wrappers_default_to_ad_hoc_only_outside_actions_and_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix='aegis-dmg-wrappers-') as directory:
@@ -1271,8 +1355,8 @@ class VerificationContextTests(unittest.TestCase):
             tools = root / 'tools'
             tools.mkdir()
             (tools / 'python3').write_text(
-                '#!/bin/bash\nprintf "mode=%s synth=%s actions=%s\\n" '
-                '"${MACOS_SIGNING_MODE:-}" "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" "${GITHUB_ACTIONS:-}"\n'
+                '#!/bin/bash\nprintf "args=[%s] mode=%s synth=%s actions=%s\\n" '
+                '"${2:-}${3:+ $3}" "${MACOS_SIGNING_MODE:-}" "${AEGIS_SYNTHETIC_GITHUB_ENV:-}" "${GITHUB_ACTIONS:-}"\n'
             )
             (tools / 'df').write_text(
                 "#!/bin/bash\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n"
@@ -1299,7 +1383,7 @@ class VerificationContextTests(unittest.TestCase):
             }
             real_gha = {
                 'GITHUB_ACTIONS': 'true',
-                'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
                 'GITHUB_EVENT_NAME': 'workflow_dispatch',
                 'GITHUB_SHA': SHA,
                 'GITHUB_RUN_ID': '123',
@@ -1308,37 +1392,45 @@ class VerificationContextTests(unittest.TestCase):
             }
 
             internal_cases = (
-                ('local-empty', {}, 0, 'mode=ad-hoc synth=1 actions='),
+                ('local-empty', {}, 0, 'args=[package --local-ad-hoc] mode=ad-hoc synth=1 actions='),
                 ('local-3-meta-only', {
-                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
                     'GITHUB_EVENT_NAME': 'workflow_dispatch',
                     'GITHUB_SHA': SHA,
-                }, 0, 'mode=ad-hoc synth= actions='),
-                ('local-actions-false', {'GITHUB_ACTIONS': 'false'}, 0, 'mode=ad-hoc synth=1 actions='),
-                ('local-synthetic-flag', {'AEGIS_SYNTHETIC_GITHUB_ENV': '1'}, 0, 'mode=ad-hoc synth=1 actions='),
-                ('local-explicit-devid', {'MACOS_SIGNING_MODE': 'developer-id'}, 0, 'mode=developer-id synth=1 actions='),
-                ('actions-default', real_gha, 0, 'mode=developer-id synth= actions=true'),
+                }, 0, 'args=[package] mode=ad-hoc synth= actions='),
+                ('fork-rejected', {'GITHUB_REPOSITORY': 'quinn521/aegis-browser'}, 2,
+                 'macOS internal DMG is limited to canonical upstream.'),
+                ('local-actions-false', {'GITHUB_ACTIONS': 'false'}, 0,
+                 'args=[package --local-ad-hoc] mode=ad-hoc synth=1 actions='),
+                ('local-synthetic-flag', {'AEGIS_SYNTHETIC_GITHUB_ENV': '1'}, 0,
+                 'args=[package --local-ad-hoc] mode=ad-hoc synth=1 actions='),
+                ('local-explicit-devid', {'MACOS_SIGNING_MODE': 'developer-id'}, 0,
+                 'args=[package] mode=developer-id synth=1 actions='),
+                ('actions-default', real_gha, 0, 'args=[package] mode=developer-id synth= actions=true'),
                 ('actions-ignores-rehearsal-var', {**real_gha, 'AEGIS_MACOS_REHEARSAL_SIGNING_MODE': 'ad-hoc'},
-                 0, 'mode=developer-id synth= actions=true'),
+                 0, 'args=[package] mode=developer-id synth= actions=true'),
                 ('actions-explicit-adhoc', {**real_gha, 'MACOS_SIGNING_MODE': 'ad-hoc'},
-                 0, 'mode=ad-hoc synth= actions=true'),
+                 0, 'args=[package] mode=ad-hoc synth= actions=true'),
+                ('actions-missing-repo-explicit-adhoc',
+                 {'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': '123', 'MACOS_SIGNING_MODE': 'ad-hoc'},
+                 0, 'args=[package] mode=ad-hoc synth=1 actions='),
                 ('actions-missing-sha-no-downgrade', {k: v for k, v in real_gha.items() if k != 'GITHUB_SHA'},
-                 0, 'mode=developer-id synth=1 actions='),
+                 0, 'args=[package] mode=developer-id synth=1 actions='),
                 ('actions-missing-run-id-no-downgrade',
                  {k: v for k, v in real_gha.items() if k not in ('GITHUB_RUN_ID', 'RUNNER_ENVIRONMENT')},
-                 0, 'mode=developer-id synth= actions=true'),
+                 0, 'args=[package] mode=developer-id synth= actions=true'),
                 ('actions-zero-run-id-no-downgrade',
                  {**real_gha, 'GITHUB_RUN_ID': '0', 'RUNNER_ENVIRONMENT': ''},
-                 0, 'mode=developer-id synth= actions=true'),
+                 0, 'args=[package] mode=developer-id synth= actions=true'),
                 ('actions-zero-attempt-no-downgrade',
                  {**real_gha, 'GITHUB_RUN_ATTEMPT': '0', 'RUNNER_ENVIRONMENT': ''},
-                 0, 'mode=developer-id synth= actions=true'),
+                 0, 'args=[package] mode=developer-id synth= actions=true'),
                 ('actions-synthetic-flag-no-downgrade', {**real_gha, 'AEGIS_SYNTHETIC_GITHUB_ENV': '1'},
-                 0, 'mode=developer-id synth=1 actions=true'),
+                 0, 'args=[package] mode=developer-id synth=1 actions=true'),
                 ('actions-stripped-flag-with-run-id', {'GITHUB_RUN_ID': '123'},
-                 0, 'mode=developer-id synth=1 actions='),
+                 0, 'args=[package] mode=developer-id synth=1 actions='),
                 ('actions-stripped-flag-with-runner-env', {'RUNNER_ENVIRONMENT': 'self-hosted'},
-                 0, 'mode=developer-id synth=1 actions='),
+                 0, 'args=[package] mode=developer-id synth=1 actions='),
                 ('invalid-mode', {'MACOS_SIGNING_MODE': 'bogus'}, 2, 'Unsupported DMG signing mode: bogus'),
             )
             for idx, (label, extra, rc, expected) in enumerate(internal_cases):
@@ -1353,46 +1445,48 @@ class VerificationContextTests(unittest.TestCase):
                     self.assertEqual(line, expected)
 
             rebuild_cases = (
-                ('local-empty', {}, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                ('local-empty', {}, 0, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
                 ('local-3-meta-only', {
-                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
                     'GITHUB_EVENT_NAME': 'workflow_dispatch',
                     'GITHUB_SHA': SHA,
-                }, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
-                ('local-actions-false', {'GITHUB_ACTIONS': 'false'}, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
-                ('local-explicit-devid', {'MACOS_SIGNING_MODE': 'developer-id'}, 'args=[] mode=developer-id'),
-                ('actions-default', real_gha, 'args=[] mode='),
-                ('actions-explicit-adhoc', {**real_gha, 'MACOS_SIGNING_MODE': 'ad-hoc'}, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                }, 0, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                ('fork-rejected', {'GITHUB_REPOSITORY': 'quinn521/aegis-browser'}, 2,
+                 'macOS rebuild DMG is limited to canonical upstream.'),
+                ('local-actions-false', {'GITHUB_ACTIONS': 'false'}, 0, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
+                ('local-explicit-devid', {'MACOS_SIGNING_MODE': 'developer-id'}, 0, 'args=[] mode=developer-id'),
+                ('actions-default', real_gha, 0, 'args=[] mode='),
+                ('actions-explicit-adhoc', {**real_gha, 'MACOS_SIGNING_MODE': 'ad-hoc'}, 0, 'args=[--ad-hoc-dmg] mode=ad-hoc'),
                 ('actions-missing-sha-no-downgrade', {k: v for k, v in real_gha.items() if k != 'GITHUB_SHA'},
-                 'args=[] mode='),
-                ('actions-missing-run-id-no-downgrade', {'GITHUB_ACTIONS': 'true'}, 'args=[] mode='),
-                ('actions-zero-run-id-no-downgrade', {'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': '0'}, 'args=[] mode='),
-                ('actions-synthetic-flag-no-downgrade', {**real_gha, 'AEGIS_SYNTHETIC_GITHUB_ENV': '1'}, 'args=[] mode='),
-                ('actions-stripped-flag-with-run-id', {'GITHUB_RUN_ID': '123'}, 'args=[] mode='),
-                ('actions-stripped-flag-with-runner-env', {'RUNNER_ENVIRONMENT': 'github-hosted'}, 'args=[] mode='),
+                 0, 'args=[] mode='),
+                ('actions-missing-run-id-no-downgrade', {'GITHUB_ACTIONS': 'true'}, 0, 'args=[] mode='),
+                ('actions-zero-run-id-no-downgrade', {'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': '0'}, 0, 'args=[] mode='),
+                ('actions-synthetic-flag-no-downgrade', {**real_gha, 'AEGIS_SYNTHETIC_GITHUB_ENV': '1'}, 0, 'args=[] mode='),
+                ('actions-stripped-flag-with-run-id', {'GITHUB_RUN_ID': '123'}, 0, 'args=[] mode='),
+                ('actions-stripped-flag-with-runner-env', {'RUNNER_ENVIRONMENT': 'github-hosted'}, 0, 'args=[] mode='),
             )
-            for label, extra, expected in rebuild_cases:
+            for label, extra, rc, expected in rebuild_cases:
                 with self.subTest(rebuild=label):
                     res = subprocess.run(
                         ['/bin/bash', str(release / 'macos-rebuild-dmg.sh'), '0.8.0', 'arm64'],
                         env=dict(reb_base, **extra), text=True,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
                     )
-                    self.assertEqual(res.returncode, 0, res.stdout)
+                    self.assertEqual(res.returncode, rc, res.stdout)
                     self.assertEqual(res.stdout.splitlines()[-1], expected)
 
             # Confirm incomplete Actions / local-explicit developer-id envs are rejected by provenance verification.
             for label, env_map, pattern in (
                 ('local-explicit-devid', {
                     'AEGIS_SYNTHETIC_GITHUB_ENV': '1',
-                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
                     'GITHUB_SHA': SHA,
                 }, 'Synthesized local GitHub'),
                 ('actions-missing-sha', {
                     'AEGIS_SYNTHETIC_GITHUB_ENV': '1',
                     'GITHUB_RUN_ID': '123',
                     'GITHUB_RUN_ATTEMPT': '1',
-                    'GITHUB_REPOSITORY': 'quinn521/aegis-browser',
+                    'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
                     'GITHUB_SHA': SHA,
                 }, 'Synthesized local GitHub'),
                 ('actions-zero-run-id', {**real_gha, 'GITHUB_RUN_ID': '0'}, 'GITHUB_RUN_ID'),
@@ -1402,7 +1496,7 @@ class VerificationContextTests(unittest.TestCase):
                 with self.subTest(provenance=label):
                     with self.assertRaisesRegex(ValueError, pattern):
                         dmg.verify_github_actions_checkout_repository(
-                            root, SHA, 'quinn521/aegis-browser', env_map, expected_root=root,
+                            root, SHA, 'gcsagroup/aegis-browser', env_map, expected_root=root,
                         )
 
     def check_context(self, separate_product):
@@ -1569,7 +1663,7 @@ exit "$FAKE_PACKAGE_STATUS"
             if github_actions:
                 env.update(
                     GITHUB_ACTIONS='true',
-                    GITHUB_REPOSITORY='quinn521/aegis-browser',
+                    GITHUB_REPOSITORY='gcsagroup/aegis-browser',
                     GITHUB_EVENT_NAME='workflow_dispatch',
                     GITHUB_SHA=SHA,
                     GITHUB_RUN_ID='123',
@@ -1687,10 +1781,142 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('Rebuild DMG', text)
         self.assertNotIn('macos-operator.mjs --context bot-dmg', text)
         self.assertIn('macos-operator.mjs --context delivery', text)
+        self.assertIn('macos-operator.mjs --context access-test', text)
+        self.assertIn('\n  fork-access-admission:\n', text)
         self.assertNotIn('approved_source_sha', text)
         self.assertNotIn('controller_run_id', text)
         self.assertFalse((ROOT / '.github/workflows/macos-delivery-bot.yml').exists())
         self.assertFalse((ROOT / '.github/workflows/macos-dmg.yml').exists())
+
+    def test_fork_access_admission_publishes_attempt_from_admit_step(self):
+        workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
+        fork_admission = workflow.split('\n  fork-access-admission:\n', 1)[1].split('\n  access-tests:\n', 1)[0]
+        self.assertIn('attempt: ${{ steps.admit.outputs.attempt }}', fork_admission)
+        self.assertNotIn('attempt: ${{ github.run_attempt }}', fork_admission)
+        before_admit, admit_step = fork_admission.split('\n      - id: admit\n', 1)
+        self.assertNotIn('attempt=', before_admit)
+        operator_pos = admit_step.find('node scripts/ci/macos-operator.mjs --context access-test')
+        self.assertGreaterEqual(operator_pos, 0)
+        attempt_match = re.search(
+            r"printf\s+'attempt=%s\\n'\s+\"\$GITHUB_RUN_ATTEMPT\"\s+>>\s+\"\$GITHUB_OUTPUT\"",
+            admit_step,
+        )
+        self.assertIsNotNone(attempt_match)
+        self.assertGreater(attempt_match.start(), operator_pos)
+
+    def test_access_tests_requires_matching_admission_and_never_uses_backup_runner(self):
+        workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
+        job = workflow.split('\n  access-tests:\n', 1)[1].split('\n  package:\n', 1)[0]
+        condition = re.search(r'^    if: \$\{\{ (.+) \}\}$', job, re.M)[1]
+        runner_expr = re.search(r'^    runs-on: \$\{\{ (.+) \}\}$', job, re.M)[1]
+        self.assertNotIn('vars.AEGIS_MACOS_RUNNER_LABEL', runner_expr)
+        self.assertNotIn('vars.AEGIS_IOS_RUNNER_LABEL', runner_expr)
+
+        def evaluate(node):
+            if isinstance(node, ast.Constant):
+                return node.value
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return not evaluate(node.operand)
+            if isinstance(node, ast.BoolOp):
+                values = [evaluate(value) for value in node.values]
+                return all(values) if isinstance(node.op, ast.And) else any(values)
+            if isinstance(node, ast.Compare) and len(node.ops) == 1:
+                left, right = evaluate(node.left), evaluate(node.comparators[0])
+                if isinstance(node.ops[0], ast.Eq):
+                    return left == right
+                if isinstance(node.ops[0], ast.NotEq):
+                    return left != right
+            self.fail(f'Unsupported workflow condition: {ast.dump(node)}')
+
+        for repository in ('gcsagroup/aegis-browser', 'quinn521/aegis-browser', 'other/aegis-browser'):
+            for operation in ('Access tests', 'Package DMG', 'Internal DMG', 'Rebuild DMG'):
+                for ref in ('refs/heads/main', 'refs/heads/develop', 'refs/heads/feature'):
+                    for up_adm in ('success', 'failure', 'skipped'):
+                        for fork_adm in ('success', 'failure', 'skipped'):
+                            for run_attempt in ('1', '2'):
+                                for fork_attempt in (None, '', '1', '2'):
+                                    with self.subTest(repository=repository, operation=operation, ref=ref,
+                                                      up_adm=up_adm, fork_adm=fork_adm,
+                                                      run_attempt=run_attempt, fork_attempt=fork_attempt):
+                                        expression = condition.replace('!cancelled()', 'True')
+                                        for key, value in {
+                                            'github.event_name': 'workflow_dispatch',
+                                            'github.repository': repository,
+                                            'github.ref': ref,
+                                            'github.run_attempt': run_attempt,
+                                            'inputs.operation': operation,
+                                            'needs.admission.result': up_adm,
+                                            'needs.fork-access-admission.result': fork_adm,
+                                            'needs.fork-access-admission.outputs.attempt': fork_attempt,
+                                        }.items():
+                                            expression = expression.replace(key, repr(value))
+                                        expression = expression.replace('&&', ' and ').replace('||', ' or ')
+                                        permitted = (
+                                            (repository == 'gcsagroup/aegis-browser' and up_adm == 'success' and operation != 'Rebuild DMG')
+                                            or (repository == 'quinn521/aegis-browser' and fork_adm == 'success'
+                                                and operation == 'Access tests' and ref in ('refs/heads/main', 'refs/heads/develop')
+                                                and fork_attempt == run_attempt)
+                                        )
+                                        self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
+
+    def test_package_requires_explicit_not_cancelled_and_upstream_success(self):
+        workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
+        job = workflow.split('\n  package:\n', 1)[1].split('\n  internal-dmg:\n', 1)[0]
+        condition = re.search(r'^    if: \$\{\{ (.+) \}\}$', job, re.M)[1]
+        # Upstream Package DMG skips fork-access-admission (needed by access-tests);
+        # an explicit !cancelled() avoids implicit transitive success() skipping package.
+        self.assertIn('!cancelled()', condition)
+        self.assertNotIn('always()', condition)
+        self.assertNotIn('success()', condition)
+        self.assertNotIn('failure()', condition)
+
+        def evaluate(node):
+            if isinstance(node, ast.Constant):
+                return node.value
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return not evaluate(node.operand)
+            if isinstance(node, ast.BoolOp):
+                values = [evaluate(value) for value in node.values]
+                return all(values) if isinstance(node.op, ast.And) else any(values)
+            if isinstance(node, ast.Compare) and len(node.ops) == 1:
+                left, right = evaluate(node.left), evaluate(node.comparators[0])
+                if isinstance(node.ops[0], ast.Eq):
+                    return left == right
+                if isinstance(node.ops[0], ast.NotEq):
+                    return left != right
+            self.fail(f'Unsupported workflow condition: {ast.dump(node)}')
+
+        for cancelled in (False, True):
+            for event in ('workflow_dispatch', 'push'):
+                for repository in ('gcsagroup/aegis-browser', 'quinn521/aegis-browser', 'other/aegis-browser'):
+                    for admission in ('success', 'failure', 'cancelled', 'skipped'):
+                        for access in ('success', 'failure', 'cancelled', 'skipped'):
+                            for operation in ('package', 'access', ''):
+                                with self.subTest(
+                                    cancelled=cancelled, event=event, repository=repository,
+                                    admission=admission, access=access, operation=operation,
+                                ):
+                                    expression = condition
+                                    for key, value in {
+                                        'cancelled()': cancelled,
+                                        'github.event_name': event,
+                                        'github.repository': repository,
+                                        'needs.admission.result': admission,
+                                        'needs.access-tests.result': access,
+                                        'needs.admission.outputs.operation': operation,
+                                    }.items():
+                                        expression = expression.replace(key, repr(value))
+                                    expression = re.sub(r'!(?!=)', 'not ', expression)
+                                    expression = expression.replace('&&', ' and ').replace('||', ' or ')
+                                    permitted = (
+                                        not cancelled
+                                        and event == 'workflow_dispatch'
+                                        and repository == 'gcsagroup/aegis-browser'
+                                        and admission == 'success'
+                                        and access == 'success'
+                                        and operation == 'package'
+                                    )
+                                    self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
 
     def test_internal_dmg_requires_access_success_except_explicit_rebuild_skip(self):
         workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
@@ -1707,22 +1933,26 @@ class WorkflowContractTests(unittest.TestCase):
                 return evaluate(node.left) == evaluate(node.comparators[0])
             self.fail(f'Unsupported workflow condition: {ast.dump(node)}')
 
-        for operation in ('Internal DMG', 'Rebuild DMG', 'Access tests'):
-            for access in ('success', 'failure', 'cancelled', 'skipped'):
-                for admission in ('success', 'failure'):
-                    for event in ('workflow_dispatch', 'push'):
-                        with self.subTest(operation=operation, access=access, admission=admission, event=event):
-                            expression = condition.replace('always()', 'True')
-                            for key, value in {
-                                'inputs.operation': operation, 'needs.access-tests.result': access,
-                                'needs.admission.result': admission, 'github.event_name': event,
-                            }.items():
-                                expression = expression.replace(key, repr(value))
-                            expression = expression.replace('&&', ' and ').replace('||', ' or ')
-                            permitted = (event == 'workflow_dispatch' and admission == 'success' and
-                                (operation == 'Internal DMG' and access == 'success' or
-                                 operation == 'Rebuild DMG' and access in ('success', 'skipped')))
-                            self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
+        for repository in ('gcsagroup/aegis-browser', 'quinn521/aegis-browser'):
+            for operation in ('Internal DMG', 'Rebuild DMG', 'Access tests'):
+                for access in ('success', 'failure', 'cancelled', 'skipped'):
+                    for admission in ('success', 'failure'):
+                        for event in ('workflow_dispatch', 'push'):
+                            with self.subTest(repository=repository, operation=operation, access=access,
+                                              admission=admission, event=event):
+                                expression = condition.replace('always()', 'True')
+                                for key, value in {
+                                    'github.repository': repository,
+                                    'inputs.operation': operation, 'needs.access-tests.result': access,
+                                    'needs.admission.result': admission, 'github.event_name': event,
+                                }.items():
+                                    expression = expression.replace(key, repr(value))
+                                expression = expression.replace('&&', ' and ').replace('||', ' or ')
+                                permitted = (repository == 'gcsagroup/aegis-browser' and
+                                    event == 'workflow_dispatch' and admission == 'success' and
+                                    (operation == 'Internal DMG' and access == 'success' or
+                                     operation == 'Rebuild DMG' and access in ('success', 'skipped')))
+                                self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
 
 
 if __name__ == '__main__':

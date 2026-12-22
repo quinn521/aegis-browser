@@ -6,23 +6,34 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {parse} from 'yaml';
 
-test('iOS Access delivery keeps its self-hosted, internal-only workflow contract', () => {
+test('iOS Access workflows keep fork CI test-only and isolate Alpha archive to upstream', () => {
   const delivery = readFileSync('.github/workflows/ios-delivery.yml', 'utf8');
   const fork = readFileSync('.github/workflows/ios-fork-access.yml', 'utf8');
+  const alpha = readFileSync('.github/workflows/ios-alpha-internal-archive.yml', 'utf8');
   assert(delivery.includes('AEGIS_IOS_RUNNER_LABEL'));
   assert(fork.includes('AEGIS_IOS_RUNNER_LABEL'));
+  assert(alpha.includes('AEGIS_IOS_RUNNER_LABEL'));
   assert(!delivery.includes('macos-26'));
   assert(!fork.includes('macos-26'));
+  assert(!alpha.includes('macos-26'));
   assert(!fork.includes('DISTRIBUTION_P12'));
   assert(!fork.includes('altool'));
-  const commands = Object.values(parse(fork).jobs).flatMap(job => job.steps ?? [])
+  assert(!alpha.includes('DISTRIBUTION_P12'));
+  assert(!alpha.includes('altool'));
+  assert(!alpha.includes('quinn521/aegis-browser'));
+  const forkCommands = Object.values(parse(fork).jobs).flatMap(job => job.steps ?? [])
     .map(step => step.run ?? '').join('\n');
-  assert(commands.includes('ios-access-tests.sh'));
-  assert(commands.includes('ios-internal-archive.sh'));
+  assert(forkCommands.includes('ios-access-tests.sh'));
+  assert(!forkCommands.includes('ios-internal-archive.sh'));
+  const alphaCommands = Object.values(parse(alpha).jobs).flatMap(job => job.steps ?? [])
+    .map(step => step.run ?? '').join('\n');
+  assert(alphaCommands.includes('ios-access-tests.sh'));
+  assert(alphaCommands.includes('ios-internal-archive.sh'));
 });
 
-test('both Fork Access callers run exactly the default cases and still reject a skip', t => {
-  const {simulator, internal} = parse(readFileSync('.github/workflows/ios-fork-access.yml', 'utf8')).jobs;
+test('both simulator and upstream Alpha callers run exactly the default cases and still reject a skip', t => {
+  const {simulator} = parse(readFileSync('.github/workflows/ios-fork-access.yml', 'utf8')).jobs;
+  const {internal} = parse(readFileSync('.github/workflows/ios-alpha-internal-archive.yml', 'utf8')).jobs;
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'ios-access-discovery-'));
   t.after(() => rmSync(root, {recursive: true, force: true}));
   const python = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], {encoding: 'utf8'}).stdout.trim();
@@ -76,7 +87,7 @@ for index, (cls, method) in enumerate(cases):
 
 
 test('Alpha archive rejects invalid inputs before invoking the release script', () => {
-  const {internal} = parse(readFileSync('.github/workflows/ios-fork-access.yml', 'utf8')).jobs;
+  const {internal} = parse(readFileSync('.github/workflows/ios-alpha-internal-archive.yml', 'utf8')).jobs;
   const step = internal.steps.find(item => item.name === 'Archive the alpha iOS app');
   assert(!step.run.includes('${{ inputs.'));
   assert.equal(step.env.ALPHA_VERSION, '${{ inputs.version }}');
@@ -110,7 +121,7 @@ test('Alpha archive rejects invalid inputs before invoking the release script', 
 });
 
 test('Alpha self-test artifact requires a successful archive and AccessKit tests', () => {
-  const {internal} = parse(readFileSync('.github/workflows/ios-fork-access.yml', 'utf8')).jobs;
+  const {internal} = parse(readFileSync('.github/workflows/ios-alpha-internal-archive.yml', 'utf8')).jobs;
   const uploads = internal.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
   const [release, diagnostics] = uploads;
   assert.equal(uploads.length, 2);

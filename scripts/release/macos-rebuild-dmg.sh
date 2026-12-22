@@ -12,13 +12,23 @@ if [[ "$ARCH" != arm64 ]]; then
   printf 'This release runner/build supports arm64 only.\n' >&2
   exit 2
 fi
+if [[ -n "${GITHUB_REPOSITORY:-}" && "${GITHUB_REPOSITORY}" != gcsagroup/aegis-browser ]]; then
+  printf 'macOS rebuild DMG is limited to canonical upstream.\n' >&2
+  exit 2
+fi
 # Only non-Actions local internal drills default to ad-hoc. Any GitHub Actions
 # environment (even with incomplete or synthetic-marked metadata) keeps
 # developer-id so downstream signing and provenance checks fail closed instead of
 # silently downgrading; callers must pass MACOS_SIGNING_MODE=ad-hoc explicitly.
-default_signing=ad-hoc
+in_actions=0
 if [[ "${GITHUB_ACTIONS:-}" == true || -n "${GITHUB_RUN_ID:-}" || -n "${GITHUB_RUN_ATTEMPT:-}" || \
+      -n "${GITHUB_WORKFLOW:-}" || -n "${GITHUB_WORKFLOW_REF:-}" || -n "${GITHUB_JOB:-}" || \
+      -n "${GITHUB_EVENT_PATH:-}" || -n "${GITHUB_REPOSITORY_ID:-}" || \
       "${RUNNER_ENVIRONMENT:-}" == github-hosted || "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+  in_actions=1
+fi
+default_signing=ad-hoc
+if [[ "$in_actions" == 1 ]]; then
   default_signing=developer-id
 fi
 build_args=()
@@ -30,6 +40,10 @@ case "${3:-}" in
     fi
     ;;
   --ad-hoc-cd)
+    if [[ "$in_actions" == 1 && "${GITHUB_REPOSITORY:-}" != gcsagroup/aegis-browser ]]; then
+      printf 'macOS rebuild DMG in Actions requires canonical upstream.\n' >&2
+      exit 2
+    fi
     if [[ "${MACOS_SIGNING_MODE:-ad-hoc}" != ad-hoc || -z "${CHROMIUM_ROOT:-}" || -z "${DEPOT_TOOLS_DIR:-}" ]]; then
       printf 'Ad-hoc CD requires ad-hoc signing and explicit source and depot_tools roots.\n' >&2
       exit 2

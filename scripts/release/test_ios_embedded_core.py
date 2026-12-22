@@ -448,9 +448,17 @@ class EmbeddedCoreInputsTests(unittest.TestCase):
             args, prep = self.root / "args", self.root / "prep"
             env = dict(os.environ, PATH=str(tools) + ":" + os.environ["PATH"], ARGS=str(args),
                        PREP=str(prep), TEMPLATE=str(template), AEGIS_EMBEDDED_CORE_DIGEST_MODE="ci-rebuild")
+            env.pop("GITHUB_ACTIONS", None)
+            env.pop("GITHUB_REPOSITORY", None)
             env.pop("AEGIS_EMBEDDED_CORE_PRODUCTS", None)
             if relative.startswith("external"):
                 env["AEGIS_EMBEDDED_CORE_PRODUCTS"] = relative
+            for repo in ("quinn521/aegis-browser", ""):
+                fork_env = dict(env, GITHUB_ACTIONS="true", GITHUB_REPOSITORY=repo)
+                denied = subprocess.run(["bash", release / "ios-internal-archive.sh"], cwd=self.root, env=fork_env,
+                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(denied.returncode, 2, denied.stdout)
+                self.assertIn("canonical upstream", denied.stdout)
             for _ in range(2):
                 result = subprocess.run(["bash", release / "ios-internal-archive.sh"], cwd=self.root, env=env,
                                         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

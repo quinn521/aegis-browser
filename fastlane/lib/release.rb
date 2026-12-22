@@ -114,6 +114,7 @@ module AegisRelease
       @repository = options.fetch(:repository, REPOSITORY).to_s
       AegisRelease.require!(/\A[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\z/.match?(repository), 'Invalid GitHub repository')
       AegisRelease.require!(!options[:repository] || destination == 'github-draft', '--repository is only for GitHub Draft')
+      AegisRelease.require!(repository == REPOSITORY, 'GitHub Draft repository must be canonical upstream')
       native_version, native_build = self.class.native_identity(root)
       @version = options.fetch(:version, native_version).to_s
       @build = options.fetch(:build, native_build).to_s

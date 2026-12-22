@@ -11,6 +11,10 @@ if [[ "$ARCH" != arm64 ]]; then
   printf 'This release runner/build supports arm64 only.\n' >&2
   exit 2
 fi
+if [[ -n "${GITHUB_REPOSITORY:-}" && "${GITHUB_REPOSITORY}" != gcsagroup/aegis-browser ]]; then
+  printf 'macOS internal DMG is limited to canonical upstream.\n' >&2
+  exit 2
+fi
 
 is_mac_app() {
   local candidate="$1"
@@ -128,7 +132,7 @@ if [[ -z "${GITHUB_REPOSITORY:-}" || -z "${GITHUB_EVENT_NAME:-}" || -z "${GITHUB
   export AEGIS_SYNTHETIC_GITHUB_ENV=1
   unset GITHUB_ACTIONS
 fi
-export GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-quinn521/aegis-browser}"
+export GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}"
 export GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-workflow_dispatch}"
 export GITHUB_SHA="${GITHUB_SHA:-$(git rev-parse HEAD)}"
 export MACOS_OPERATION=package
@@ -136,16 +140,21 @@ export MACOS_VERSION="$VERSION"
 export MACOS_ARCH="$ARCH"
 export MACOS_APP_PATH="$APP"
 export AEGIS_MACOS_APP_ROOT="$APP_ROOT"
-export AEGIS_IOS_RUNNER_LABEL="${AEGIS_IOS_RUNNER_LABEL:-aegis-ios-fork-migration}"
 export MACOS_ACTUAL_ARCH="$(uname -m)"
 export MACOS_OUTPUT_DIR="$OUTPUT"
 # Only non-Actions local internal drills default to ad-hoc. Any GitHub Actions
 # environment (even with incomplete or synthetic-marked metadata) keeps
 # developer-id so downstream provenance verification fails closed instead of
 # silently downgrading; callers must pass MACOS_SIGNING_MODE=ad-hoc explicitly.
-default_signing=ad-hoc
+in_actions=0
 if [[ "$caller_github_actions" == true || -n "${GITHUB_RUN_ID:-}" || -n "${GITHUB_RUN_ATTEMPT:-}" || \
+      -n "${GITHUB_WORKFLOW:-}" || -n "${GITHUB_WORKFLOW_REF:-}" || -n "${GITHUB_JOB:-}" || \
+      -n "${GITHUB_EVENT_PATH:-}" || -n "${GITHUB_REPOSITORY_ID:-}" || \
       "${RUNNER_ENVIRONMENT:-}" == github-hosted || "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+  in_actions=1
+fi
+default_signing=ad-hoc
+if [[ "$in_actions" == 1 ]]; then
   default_signing=developer-id
 fi
 signing="${MACOS_SIGNING_MODE:-$default_signing}"
@@ -156,5 +165,9 @@ fi
 export MACOS_NOTARIZE=false
 export MACOS_SIGNING_MODE="$signing"
 
-python3 scripts/release/macos-dmg.py package
+package_args=(package)
+if [[ "$in_actions" == 0 && -z "${GITHUB_REPOSITORY:-}" && "$signing" == ad-hoc ]]; then
+  package_args=(package --local-ad-hoc)
+fi
+python3 scripts/release/macos-dmg.py "${package_args[@]}"
 echo "MACOS_INTERNAL_DMG=$OUTPUT"

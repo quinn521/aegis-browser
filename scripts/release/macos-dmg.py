@@ -41,7 +41,7 @@ from apple_provisioning import verified_profile
 SIGNING = runpy.run_path(str(Path(__file__).with_name('macos-developer-id.py')))
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){1,3}')
 SIGNING_MODES = frozenset({'ad-hoc', 'developer-id'})
-ALLOWED_REPOSITORIES = frozenset({'quinn521/aegis-browser', 'gcsagroup/aegis-browser'})
+ALLOWED_REPOSITORIES = frozenset({'gcsagroup/aegis-browser'})
 BUNDLE_SUFFIXES = ('.app', '.framework', '.xpc', '.appex', '.plugin')
 NOTARIZE_TOOLS = frozenset({'notarytool', 'stapler', 'altool'})
 
@@ -63,26 +63,48 @@ def resolve_runner_label(environment):
     raise DeliveryError('Set AEGIS_MACOS_RUNNER_LABEL or keep the existing self-hosted AEGIS_IOS_RUNNER_LABEL')
 
 
-def normalize(environment):
+def is_actions_environment(environment):
+    return (
+        environment.get('GITHUB_ACTIONS') == 'true'
+        or bool(environment.get('GITHUB_RUN_ID'))
+        or bool(environment.get('GITHUB_RUN_ATTEMPT'))
+        or bool(environment.get('GITHUB_WORKFLOW'))
+        or bool(environment.get('GITHUB_WORKFLOW_REF'))
+        or bool(environment.get('GITHUB_JOB'))
+        or bool(environment.get('GITHUB_EVENT_PATH'))
+        or bool(environment.get('GITHUB_REPOSITORY_ID'))
+        or environment.get('RUNNER_ENVIRONMENT') in {'github-hosted', 'self-hosted'}
+    )
+
+
+def normalize(environment, *, local_ad_hoc=False):
     repository = environment.get('GITHUB_REPOSITORY', '')
     event = environment.get('GITHUB_EVENT_NAME', '')
     operation = environment.get('MACOS_OPERATION', '') or 'access'
     version = environment.get('MACOS_VERSION', '')
-    signing_mode = (environment.get('MACOS_SIGNING_MODE') or environment.get('AEGIS_MACOS_REHEARSAL_SIGNING_MODE')
+    signing_mode = (environment.get('MACOS_SIGNING_MODE')
                     or ('developer-id' if operation == 'package' else 'ad-hoc'))
-    if signing_mode == 'temporary-ad-hoc':
-        signing_mode = 'ad-hoc'
     notarize = environment.get('MACOS_NOTARIZE', '')
     notarization_signing = '1' if signing_mode == 'developer-id' else '0'
-    require(repository in ALLOWED_REPOSITORIES, 'macOS delivery is limited to the fork and upstream repository')
-    require(event == 'workflow_dispatch', 'macOS delivery only runs from a manual dispatch')
-    require(operation in {'access', 'package'}, 'Operation must be access or package')
+    if local_ad_hoc:
+        require(not is_actions_environment(environment),
+                'Local ad-hoc macOS packaging is not allowed in GitHub Actions')
+        require(not repository, 'Local ad-hoc macOS packaging cannot set GITHUB_REPOSITORY')
+        require(event in {'', 'workflow_dispatch'},
+                'Local ad-hoc macOS packaging does not accept this GitHub event')
+        require(operation == 'package', 'Local ad-hoc macOS packaging requires package operation')
+        require(signing_mode == 'ad-hoc', 'Local ad-hoc macOS packaging requires ad-hoc signing')
+    else:
+        require(repository in ALLOWED_REPOSITORIES, 'macOS delivery is limited to canonical upstream')
+        require(event == 'workflow_dispatch', 'macOS delivery only runs from a manual dispatch')
+        require(operation in {'access', 'package'}, 'Operation must be access or package')
     require(notarize in {'', 'false', '0'}, 'Notarization is not part of this early delivery')
     require(VERSION.fullmatch(version) is not None, 'Version must be two to four numeric components, for example 6.1.0.266')
     require(signing_mode in SIGNING_MODES, 'Signing mode must be ad-hoc or developer-id')
     require(environment.get('MACOS_NOTARIZATION_SIGNING', notarization_signing) == notarization_signing,
             'Developer ID 必须启用强化运行时签名，临时签名不能启用该选项')
-    runner_label = resolve_runner_label(environment)
+    runner_label = '' if local_ad_hoc else resolve_runner_label(environment)
+    runner = '' if local_ad_hoc else json.dumps(['self-hosted', 'macOS', 'ARM64', runner_label])
     arch = machine_arch(environment.get('MACOS_ARCH', '') or 'arm64')
     require(arch == 'arm64', 'This delivery runner/build supports arm64 only')
     identity = '-' if signing_mode == 'ad-hoc' else environment.get('AEGIS_MACOS_DEVELOPER_ID', '')
@@ -100,6 +122,7 @@ def normalize(environment):
         require(not environment.get('MACOS_APP_PATH'), 'Access tests do not accept an app path')
     return {
         'repository': repository,
+        'local_ad_hoc': local_ad_hoc,
         'operation': operation,
         'version': version,
         'signing_mode': signing_mode,
@@ -108,7 +131,7 @@ def normalize(environment):
         'app': app,
         'app_root': app_root,
         'runner_label': runner_label,
-        'runner': json.dumps(['self-hosted', 'macOS', 'ARM64', runner_label]),
+        'runner': runner,
         'arch': arch,
         'notarized': False,
         'dmg_name': dmg_name,
@@ -545,13 +568,25 @@ def app_build_lock(app, environment):
         lock.rmdir()
 
 
-def verify_product_repository(product_root, expected_sha, plan_repository, environment, *, allow_unverified=False):
+def verify_product_repository(
+    product_root,
+    expected_sha,
+    plan_repository,
+    environment,
+    *,
+    allow_unverified=False,
+    local_ad_hoc=False,
+):
     if environment.get('MACOS_PRODUCT_REPOSITORY'):
         raise DeliveryError(
             'MACOS_PRODUCT_REPOSITORY is not supported; package from the product commit workflow checkout instead'
         )
+    if local_ad_hoc:
+        require(allow_unverified and not plan_repository and not is_actions_environment(environment),
+                'Local ad-hoc macOS packaging cannot bind a verified GitHub repository')
+        return None
     require(plan_repository in ALLOWED_REPOSITORIES,
-            'macOS product repository is limited to the fork and upstream repository')
+            'macOS product repository is limited to canonical upstream')
     wrapper_root = Path(__file__).resolve().parents[2].resolve()
     try:
         return verify_github_actions_checkout_repository(
@@ -577,8 +612,8 @@ def release_notice_flags(path):
     }
 
 
-def package(environment, runner=_run):
-    plan = normalize(dict(environment, MACOS_OPERATION='package'))
+def package(environment, runner=_run, *, local_ad_hoc=False):
+    plan = normalize(dict(environment, MACOS_OPERATION='package'), local_ad_hoc=local_ad_hoc)
     plan['keychain'] = environment.get('AEGIS_MACOS_SIGNING_KEYCHAIN', '')
     if plan['signing_mode'] == 'developer-id':
         require(plan['keychain'] and Path(plan['keychain']).is_absolute() and
@@ -618,6 +653,7 @@ def package_locked(environment, runner, plan):
     product_repository = verify_product_repository(
         product_root, identity['source']['root']['sha'], plan['repository'], environment,
         allow_unverified=allow_unverified,
+        local_ad_hoc=plan.get('local_ad_hoc', False),
     )
     gn_args_path = app.parent / 'args.gn'
     require(not gn_args_path.is_symlink(), 'App args.gn must not be a symlink')
@@ -683,6 +719,9 @@ def main(argv):
             return 0
         if argv == ['package']:
             package(os.environ)
+            return 0
+        if argv == ['package', '--local-ad-hoc']:
+            package(os.environ, local_ad_hoc=True)
             return 0
         raise DeliveryError('Expected plan or package')
     except (OSError, ValueError) as error:
