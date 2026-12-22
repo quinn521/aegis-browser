@@ -1,17 +1,16 @@
-# Fork 打包签名与 Access 测试
+# Fork Access 测试与上游 macOS 内测交付
 
-#97 的 Access 闭环在 fork 分支 `promote/ios-access-closed-loop-2cd7`（`quinn521/aegis-browser`）上。fork `develop` 也有 AccessKit。上游 `main` 还没有。
+开发 fork（`quinn521/aegis-browser`）不包含任何 CD 打包、签名、演练或分发配置；所有可交付打包、签名和发布入口仅允许规范上游 `gcsagroup/aegis-browser`。
 
-上游 iOS Delivery 仍然只允许 `gcsagroup/aegis-browser` 做 App Store 打包上传。旧的 `AEGIS_IOS_FORK_REHEARSAL` 不能重新打开这条特权路径。
+上游 iOS Delivery 与 macOS Delivery 仅允许 `gcsagroup/aegis-browser` 执行打包、签名或上传。旧的 `AEGIS_IOS_FORK_REHEARSAL`、`AEGIS_MACOS_BRANCH_REHEARSAL`、`AEGIS_MACOS_REHEARSAL_SIGNING_MODE` 及 `promote/ios-access-closed-loop-2cd7` 触发已清除，不能重新打开任何 fork 特权路径。
 
-fork 上恢复的是测试用打包签名：
-
-| 工作流 | 作用 |
+| 工作流 | 作用与仓库边界 |
 | --- | --- |
-| `macos-delivery.yml` | 在 self-hosted Mac 上跑 Access 测试；需要时用 `temporary-ad-hoc` 或 Developer ID 签出现有 `.app` 的 DMG。旧的手动入口仍在 |
-| `ios-fork-access.yml` | 在 fork 已有的 `AEGIS_IOS_RUNNER_LABEL`（当前 `aegis-ios-fork-migration`）上跑 AccessKit 模拟器测试。`Alpha package` 打 0.8.0 alpha 自测包，不导入 Distribution 证书，不上传，不提审 |
+| `macos-delivery.yml` | fork 仅保留纯 `Access tests`（先在 `ubuntu-24.04` 经 `fork-access-admission` 与 `macos-operator.mjs --context access-test` 校验原始与重跑管理员、仓库 ID、`main`/`develop` ref、`Access tests` 及 runner label 后才派发自托管 Mac）；`Package DMG`、`Internal DMG`、`Rebuild DMG`、`admission`（`macos-operator.mjs --context delivery`）及 `macos-dmg.py` / `macos-developer-id.py` 的 Actions 打包仅允许规范上游 `gcsagroup/aegis-browser`（本地无 Actions 环境保留受限 `--local-ad-hoc` 路径，不默认或伪装上游） |
+| `ios-fork-access.yml` | 仅保留 Access 证据合约 CI 与模拟器 `Access tests`（`ios-access-tests.sh`），不包含任何 Alpha 打包、归档或制品上传 |
+| `ios-alpha-internal-archive.yml` | 上游专用 Alpha 自测归档入口，仅允许 `gcsagroup/aegis-browser` 手动触发，不导入 Distribution 证书，不上传，不提审 |
 
-macOS 沿用 fork 变量 `AEGIS_MACOS_BRANCH_REHEARSAL=true` 和 `AEGIS_MACOS_REHEARSAL_SIGNING_MODE=temporary-ad-hoc`。Runner 优先 `AEGIS_MACOS_RUNNER_LABEL`，否则用现有 iOS self-hosted 标签，不改成 `macos-26`。
+Runner 优先 `AEGIS_MACOS_RUNNER_LABEL`，否则使用现有 `AEGIS_IOS_RUNNER_LABEL`，不改成 `macos-26`，脚本也不再内置 fork 默认仓库或 fork runner 标签。
 
 ## DEV GeoSite 静态规则编译（M1）
 
@@ -32,7 +31,7 @@ CLI 和自动化校验均使用上述命令直接启动。代码复用可按普�
 
 手动工作流：`.github/workflows/macos-delivery.yml`。
 
-先在 fork `quinn521/aegis-browser` 上使用。上游仓库也可以手动触发。不会改 iOS 工作流的 Runner。
+仅规范上游 `gcsagroup/aegis-browser` 允许执行 `Package DMG`、`Internal DMG` 与 `Rebuild DMG`；fork `quinn521/aegis-browser` 仅允许在 `main`/`develop` 手动运行纯 `Access tests`，且必须先通过 `ubuntu-24.04` 上的 `fork-access-admission`（`macos-operator.mjs --context access-test`）验证原始与重跑管理员、仓库 ID、来源 ref 与 runner label 后才派发到自托管 Mac，不回退到未验证的备用 runner。不会改 iOS 工作流的 Runner。本地无 GitHub Actions 环境仍保留 `macos-internal-dmg.sh` / `macos-rebuild-dmg.sh --ad-hoc-cd` 的显式受限 `--local-ad-hoc` 临时签名打包路径，不默认或伪装规范上游；缺少仓库身份的 Actions 运行会被拒绝。
 
 ## 执行环境
 
@@ -63,9 +62,9 @@ CLI 和自动化校验均使用上述命令直接启动。代码复用可按普�
 
 ## 当前 self-host
 
-fork 的开发和内测都走 `quinn-local-aegis-test-01` / `02`（标签 `aegis-test`、`aegis-ios-fork-migration`）。`main`/`develop` 上的 `quality`、C++ 和 iOS archive 本来就会被 `/Users/quinn/actions-runner-aegis/hooks/job-started.py` 放行。
+fork 的测试工作流走本地自托管测试 runner。`main`/`develop` 上的 `quality.yml`、`cpp-unit-tests.yml`，以及纯测试作业 `ios-fork-access.yml / simulator` 与 `macos-delivery.yml / access-tests` 会被 `/Users/quinn/actions-runner-aegis/hooks/job-started.py` 放行。
 
-同一份 hook 现在放行本仓库的内测工作流 `ios-fork-access.yml` 和 `macos-delivery.yml`，分支包括 `main`、`develop` 和 `promote/ios-access-closed-loop-2cd7`。商店上传作业仍然只允许 `main`/`develop` 和既有 candidate tag。外部 fork PR 继续拒绝。源码副本在 `scripts/ci/self-host-job-started.py`，生效的是 Mac 上的那份。
+同一份 hook 拒绝 fork 上的所有 CD / 归档 / 打包作业（包括 `ios-delivery*.yml`、`ios-release-validation.yml`、`ios-alpha-internal-archive.yml`、`ios-fork-access.yml / internal`、`macos-delivery.yml / package` 与 `internal-dmg`）、candidate tag 以及过时的 `promote/ios-access-closed-loop-2cd7` 分支，外部 fork PR 继续拒绝。源码副本在 `scripts/ci/self-host-job-started.py`，生效的是 Mac 上的那份。
 
 `.app` 必须是 `AEGIS_MACOS_APP_ROOT` 下的真实目录。`macos-delivery.yml` 不调用 `notarytool`，它写出的 `macos-delivery-receipt.json` 里 `notarized` 固定为 `false`。Gatekeeper 仍可能拒绝未公证的磁盘映像。
 

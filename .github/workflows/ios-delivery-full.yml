@@ -66,6 +66,7 @@ permissions:
   actions: read
 jobs:
   delivery:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'gcsagroup/aegis-browser' }}
     uses: ./.github/workflows/ios-delivery.yml
     with:
       delivery_mode: full

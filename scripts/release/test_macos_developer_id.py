@@ -20,7 +20,8 @@ class DeveloperIdTests(unittest.TestCase):
         for seconds in ('3600', '21600', '24000'):
             with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
-                env = {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'self-hosted', 'RUNNER_OS': 'macOS',
+                env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
+                       'RUNNER_ENVIRONMENT': 'self-hosted', 'RUNNER_OS': 'macOS',
                        'RUNNER_TEMP': str(root), 'AEGIS_MACOS_SIGNING_KEYCHAIN_TIMEOUT_SECONDS': seconds,
                        'AEGIS_MACOS_DEVELOPER_ID_P12_BASE64': base64.b64encode(b'\x30\x82fixture').decode(),
                        'AEGIS_MACOS_DEVELOPER_ID_P12_PASSWORD': 'fixture-password'}
@@ -54,9 +55,14 @@ class DeveloperIdTests(unittest.TestCase):
                     self.assertFalse((root / 'aegis-macos-developer-id').exists())
 
     def test_host_must_be_self_hosted_macos_actions(self):
-        signing.check_host({'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'self-hosted', 'RUNNER_OS': 'macOS'})
+        base = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
+                'RUNNER_ENVIRONMENT': 'self-hosted', 'RUNNER_OS': 'macOS'}
+        signing.check_host(base)
         with self.assertRaises(signing.SigningError):
-            signing.check_host({'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_OS': 'macOS'})
+            signing.check_host({**base, 'RUNNER_ENVIRONMENT': 'github-hosted'})
+        for repo in ('quinn521/aegis-browser', ''):
+            with self.subTest(repository=repo), self.assertRaisesRegex(signing.SigningError, 'canonical upstream'):
+                signing.check_host({**base, 'GITHUB_REPOSITORY': repo})
 
     def test_only_pinned_developer_id_is_selected_even_with_same_team_and_name(self):
         name = f'Developer ID Application: GCSA ({signing.DEVELOPER_ID_TEAM})'
@@ -71,7 +77,8 @@ class DeveloperIdTests(unittest.TestCase):
                 signing.developer_id(listing, team)
 
     def test_protected_hosted_job_uses_job_scoped_keychain(self):
-        env = {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_OS': 'macOS',
+        env = {'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY': 'gcsagroup/aegis-browser',
+               'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_OS': 'macOS',
                'GITHUB_WORKFLOW_REF': 'gcsagroup/aegis-browser/.github/workflows/macos-stable.yml@refs/heads/main',
                'GITHUB_REF_PROTECTED': 'true', 'GITHUB_EVENT_NAME': 'push'}
         signing.check_host(env)

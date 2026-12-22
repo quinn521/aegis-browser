@@ -76,26 +76,43 @@ class AdmissionTests(unittest.TestCase):
             ('quality.yml', 'quality'),
             ('quality.yml', 'quality-summary'),
             ('cpp-unit-tests.yml', 'cpp-unit-tests'),
+            ('ios-fork-access.yml', 'simulator'),
+            ('macos-delivery.yml', 'access-tests'),
+        ]
+        for workflow, job in valid:
+            with self.subTest(workflow=workflow, job=job):
+                self.check(workflow=workflow, job=job)
+
+    def test_fork_cd_workflows_jobs_and_obsolete_refs_are_rejected(self):
+        rejected = [
             ('ios-release-validation.yml', 'ios-archive'),
             ('ios-release-validation.yml', 'cloud-poc'),
             ('ios-delivery.yml', 'ios-package'),
             ('ios-delivery.yml', 'store'),
             ('ios-delivery.yml', 'upload-new'),
             ('ios-delivery.yml', 'ios-draft'),
-            # A reusable workflow keeps the caller ref and executing job ID.
             ('ios-delivery-full.yml', 'ios-package'),
             ('ios-delivery-full.yml', 'store'),
             ('ios-delivery-full.yml', 'upload-new'),
             ('ios-delivery-full.yml', 'ios-draft'),
-            ('ios-fork-access.yml', 'simulator'),
             ('ios-fork-access.yml', 'internal'),
-            ('macos-delivery.yml', 'access-tests'),
+            ('ios-alpha-internal-archive.yml', 'internal'),
             ('macos-delivery.yml', 'package'),
             ('macos-delivery.yml', 'internal-dmg'),
         ]
-        for workflow, job in valid:
+        for workflow, job in rejected:
             with self.subTest(workflow=workflow, job=job):
-                self.check(workflow=workflow, job=job)
+                with self.assertRaises(ValueError):
+                    self.check(workflow=workflow, job=job)
+        with self.assertRaisesRegex(ValueError, 'unsupported test branch'):
+            self.check(workflow='macos-delivery.yml', job='access-tests',
+                       ref='refs/heads/promote/ios-access-closed-loop-2cd7')
+        with self.assertRaisesRegex(ValueError, 'unsupported test workflow'):
+            self.check(workflow='ios-delivery.yml', job='ios-package',
+                       ref='refs/tags/candidate/ios/1.0.0-alpha.1')
+        with self.assertRaisesRegex(ValueError, 'unsupported test branch'):
+            self.check(workflow='quality.yml', job='quality',
+                       ref='refs/tags/candidate/ios/1.0.0-alpha.1')
 
 
 if __name__ == '__main__':

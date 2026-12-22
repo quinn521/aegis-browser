@@ -753,7 +753,7 @@ test('macOS Delivery runs automatic contracts only on routed pushes and keeps ma
   assert.match(contracts.if, /needs.impact.outputs.integrate == 'true'/u);
   assert.match(contracts.if, /needs.impact.result == 'success'/u);
   assert.deepEqual(Object.keys(workflow.on).sort(), ['push', 'workflow_dispatch']);
-  assert.deepEqual(workflow.on.push.branches, ['main', 'promote/ios-access-closed-loop-2cd7']);
+  assert.deepEqual(workflow.on.push.branches, ['main']);
   for (const job of [impact, contracts]) assert.match(job.if, /github.event_name == 'push'/u);
   assert.equal(impact.steps.find(step => step.id === 'impact').env.ROUTE_BASE_SHA, '${{ github.sha }}');
   assert.match(workflow.concurrency.group, /github.sha/u);
