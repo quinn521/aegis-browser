@@ -258,7 +258,7 @@ jobs:
     needs:
       - admission
       - access-tests
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'gcsagroup/aegis-browser' && needs.admission.outputs.operation == 'package' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.repository == 'gcsagroup/aegis-browser' && needs.admission.result == 'success' && needs.access-tests.result == 'success' && needs.admission.outputs.operation == 'package' }}
     runs-on: ${{ fromJSON(needs.admission.outputs.runner) }}
     timeout-minutes: 40
     env:

@@ -1859,6 +1859,65 @@ class WorkflowContractTests(unittest.TestCase):
                                         )
                                         self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
 
+    def test_package_requires_explicit_not_cancelled_and_upstream_success(self):
+        workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
+        job = workflow.split('\n  package:\n', 1)[1].split('\n  internal-dmg:\n', 1)[0]
+        condition = re.search(r'^    if: \$\{\{ (.+) \}\}$', job, re.M)[1]
+        # Upstream Package DMG skips fork-access-admission (needed by access-tests);
+        # an explicit !cancelled() avoids implicit transitive success() skipping package.
+        self.assertIn('!cancelled()', condition)
+        self.assertNotIn('always()', condition)
+        self.assertNotIn('success()', condition)
+        self.assertNotIn('failure()', condition)
+
+        def evaluate(node):
+            if isinstance(node, ast.Constant):
+                return node.value
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return not evaluate(node.operand)
+            if isinstance(node, ast.BoolOp):
+                values = [evaluate(value) for value in node.values]
+                return all(values) if isinstance(node.op, ast.And) else any(values)
+            if isinstance(node, ast.Compare) and len(node.ops) == 1:
+                left, right = evaluate(node.left), evaluate(node.comparators[0])
+                if isinstance(node.ops[0], ast.Eq):
+                    return left == right
+                if isinstance(node.ops[0], ast.NotEq):
+                    return left != right
+            self.fail(f'Unsupported workflow condition: {ast.dump(node)}')
+
+        for cancelled in (False, True):
+            for event in ('workflow_dispatch', 'push'):
+                for repository in ('gcsagroup/aegis-browser', 'quinn521/aegis-browser', 'other/aegis-browser'):
+                    for admission in ('success', 'failure', 'cancelled', 'skipped'):
+                        for access in ('success', 'failure', 'cancelled', 'skipped'):
+                            for operation in ('package', 'access', ''):
+                                with self.subTest(
+                                    cancelled=cancelled, event=event, repository=repository,
+                                    admission=admission, access=access, operation=operation,
+                                ):
+                                    expression = condition
+                                    for key, value in {
+                                        'cancelled()': cancelled,
+                                        'github.event_name': event,
+                                        'github.repository': repository,
+                                        'needs.admission.result': admission,
+                                        'needs.access-tests.result': access,
+                                        'needs.admission.outputs.operation': operation,
+                                    }.items():
+                                        expression = expression.replace(key, repr(value))
+                                    expression = re.sub(r'!(?!=)', 'not ', expression)
+                                    expression = expression.replace('&&', ' and ').replace('||', ' or ')
+                                    permitted = (
+                                        not cancelled
+                                        and event == 'workflow_dispatch'
+                                        and repository == 'gcsagroup/aegis-browser'
+                                        and admission == 'success'
+                                        and access == 'success'
+                                        and operation == 'package'
+                                    )
+                                    self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
+
     def test_internal_dmg_requires_access_success_except_explicit_rebuild_skip(self):
         workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
         job = workflow.split('\n  internal-dmg:\n', 1)[1]
