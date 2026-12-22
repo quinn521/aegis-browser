@@ -1269,9 +1269,14 @@ class VerificationContextTests(unittest.TestCase):
             python = tools / 'python3'
             python.write_text('#!/bin/bash\nprintf "%s\\n" "$MACOS_APP_PATH"\n')
             python.chmod(0o700)
-            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
-                       AEGIS_MACOS_APP_ROOT=str(output), GITHUB_SHA=SHA,
-                       MACOS_OUTPUT_DIR=str(root / 'package'))
+            env = {
+                'PATH': str(tools) + os.pathsep + os.environ.get('PATH', os.defpath),
+                'HOME': str(root),
+                'TMPDIR': str(root),
+                'AEGIS_MACOS_APP_ROOT': str(output),
+                'GITHUB_SHA': SHA,
+                'MACOS_OUTPUT_DIR': str(root / 'package'),
+            }
             result = subprocess.run(['bash', str(wrapper), '0.8.0', 'arm64'], env=env,
                                     text=True, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, timeout=10)
@@ -1783,6 +1788,22 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertFalse((ROOT / '.github/workflows/macos-delivery-bot.yml').exists())
         self.assertFalse((ROOT / '.github/workflows/macos-dmg.yml').exists())
 
+    def test_fork_access_admission_publishes_attempt_from_admit_step(self):
+        workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
+        fork_admission = workflow.split('\n  fork-access-admission:\n', 1)[1].split('\n  access-tests:\n', 1)[0]
+        self.assertIn('attempt: ${{ steps.admit.outputs.attempt }}', fork_admission)
+        self.assertNotIn('attempt: ${{ github.run_attempt }}', fork_admission)
+        before_admit, admit_step = fork_admission.split('\n      - id: admit\n', 1)
+        self.assertNotIn('attempt=', before_admit)
+        operator_pos = admit_step.find('node scripts/ci/macos-operator.mjs --context access-test')
+        self.assertGreaterEqual(operator_pos, 0)
+        attempt_match = re.search(
+            r"printf\s+'attempt=%s\\n'\s+\"\$GITHUB_RUN_ATTEMPT\"\s+>>\s+\"\$GITHUB_OUTPUT\"",
+            admit_step,
+        )
+        self.assertIsNotNone(attempt_match)
+        self.assertGreater(attempt_match.start(), operator_pos)
+
     def test_access_tests_requires_matching_admission_and_never_uses_backup_runner(self):
         workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()
         job = workflow.split('\n  access-tests:\n', 1)[1].split('\n  package:\n', 1)[0]
@@ -1812,25 +1833,31 @@ class WorkflowContractTests(unittest.TestCase):
                 for ref in ('refs/heads/main', 'refs/heads/develop', 'refs/heads/feature'):
                     for up_adm in ('success', 'failure', 'skipped'):
                         for fork_adm in ('success', 'failure', 'skipped'):
-                            with self.subTest(repository=repository, operation=operation, ref=ref,
-                                              up_adm=up_adm, fork_adm=fork_adm):
-                                expression = condition.replace('!cancelled()', 'True')
-                                for key, value in {
-                                    'github.event_name': 'workflow_dispatch',
-                                    'github.repository': repository,
-                                    'github.ref': ref,
-                                    'inputs.operation': operation,
-                                    'needs.admission.result': up_adm,
-                                    'needs.fork-access-admission.result': fork_adm,
-                                }.items():
-                                    expression = expression.replace(key, repr(value))
-                                expression = expression.replace('&&', ' and ').replace('||', ' or ')
-                                permitted = (
-                                    (repository == 'gcsagroup/aegis-browser' and up_adm == 'success' and operation != 'Rebuild DMG')
-                                    or (repository == 'quinn521/aegis-browser' and fork_adm == 'success'
-                                        and operation == 'Access tests' and ref in ('refs/heads/main', 'refs/heads/develop'))
-                                )
-                                self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
+                            for run_attempt in ('1', '2'):
+                                for fork_attempt in (None, '', '1', '2'):
+                                    with self.subTest(repository=repository, operation=operation, ref=ref,
+                                                      up_adm=up_adm, fork_adm=fork_adm,
+                                                      run_attempt=run_attempt, fork_attempt=fork_attempt):
+                                        expression = condition.replace('!cancelled()', 'True')
+                                        for key, value in {
+                                            'github.event_name': 'workflow_dispatch',
+                                            'github.repository': repository,
+                                            'github.ref': ref,
+                                            'github.run_attempt': run_attempt,
+                                            'inputs.operation': operation,
+                                            'needs.admission.result': up_adm,
+                                            'needs.fork-access-admission.result': fork_adm,
+                                            'needs.fork-access-admission.outputs.attempt': fork_attempt,
+                                        }.items():
+                                            expression = expression.replace(key, repr(value))
+                                        expression = expression.replace('&&', ' and ').replace('||', ' or ')
+                                        permitted = (
+                                            (repository == 'gcsagroup/aegis-browser' and up_adm == 'success' and operation != 'Rebuild DMG')
+                                            or (repository == 'quinn521/aegis-browser' and fork_adm == 'success'
+                                                and operation == 'Access tests' and ref in ('refs/heads/main', 'refs/heads/develop')
+                                                and fork_attempt == run_attempt)
+                                        )
+                                        self.assertEqual(evaluate(ast.parse(expression, mode='eval').body), permitted)
 
     def test_internal_dmg_requires_access_success_except_explicit_rebuild_skip(self):
         workflow = (ROOT / '.github/workflows/macos-delivery.yml').read_text()

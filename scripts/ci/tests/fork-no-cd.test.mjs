@@ -65,8 +65,22 @@ test('macos-delivery forbids fork packaging, signing, and internal DMG while gat
   assert(forkGuard.includes("inputs.operation == 'Access tests'"), 'fork-access-admission must permit only Access tests');
   assert(forkGuard.includes("github.ref == 'refs/heads/main'") && forkGuard.includes("github.ref == 'refs/heads/develop'"),
     'fork-access-admission must restrict source ref to main/develop');
-  assert(forkAdmission.steps.some(step => step.run?.includes('macos-operator.mjs --context access-test')),
+  assert.equal(forkAdmission.outputs?.attempt, '${{ steps.admit.outputs.attempt }}',
+    'fork-access-admission must forward attempt strictly from the admit step output');
+  const admitStep = forkAdmission.steps.find(step => step.id === 'admit');
+  assert(admitStep, 'fork-access-admission must define the admit step');
+  const admitRun = admitStep.run ?? '';
+  const operatorIndex = admitRun.indexOf('node scripts/ci/macos-operator.mjs --context access-test');
+  assert(operatorIndex >= 0,
     'fork-access-admission must verify admins, repo ID, ref, and runner label via macos-operator.mjs --context access-test');
+  const attemptOutputMatch = admitRun.match(/printf\s+'attempt=%s\\n'\s+"\$GITHUB_RUN_ATTEMPT"\s+>>\s+"\$GITHUB_OUTPUT"/);
+  assert(attemptOutputMatch && attemptOutputMatch.index > operatorIndex,
+    'admit step must printf GITHUB_RUN_ATTEMPT to GITHUB_OUTPUT after macos-operator.mjs succeeds');
+  for (const step of forkAdmission.steps) {
+    if (step.id !== 'admit') {
+      assert(!(step.run ?? '').includes('attempt='), 'only the admit step may write the attempt output');
+    }
+  }
   assert(!forkAdmission.steps.some(step => step.run?.includes('macos-dmg.py')),
     'fork-access-admission must not invoke packaging planner macos-dmg.py');
   assert.deepEqual(doc.jobs['access-tests']?.needs, ['admission', 'fork-access-admission'],
@@ -76,6 +90,8 @@ test('macos-delivery forbids fork packaging, signing, and internal DMG while gat
     'upstream access-tests must require upstream admission success');
   assert(accessGuard.includes(`github.repository == '${FORK}' && needs.fork-access-admission.result == 'success' && inputs.operation == 'Access tests'`),
     'fork access-tests must require fork-access-admission success for pure Access tests');
+  assert(accessGuard.includes('needs.fork-access-admission.outputs.attempt == github.run_attempt'),
+    'fork access-tests must require fork-access-admission attempt to match github.run_attempt');
   assert(!accessGuard.includes('Package DMG') && !accessGuard.includes('Internal DMG'),
     'access-tests fork route must not match packaging operations');
   const accessRunner = String(doc.jobs['access-tests']?.['runs-on'] ?? '');
@@ -85,6 +101,156 @@ test('macos-delivery forbids fork packaging, signing, and internal DMG while gat
     'upstream access-tests must resolve runner strictly from successful upstream admission');
   assert(accessRunner.includes("needs.fork-access-admission.result == 'success' && needs.fork-access-admission.outputs.runner"),
     'fork access-tests must resolve runner strictly from successful fork-access-admission');
+});
+
+function evaluateWorkflowCondition(expr, ctx) {
+  const inner = expr.trim().replace(/^\$\{\{\s*/, '').replace(/\s*\}\}$/, '');
+  const tokens = [];
+  let i = 0;
+  while (i < inner.length) {
+    if (/\s/.test(inner[i])) {
+      i += 1;
+      continue;
+    }
+    if (inner.startsWith('&&', i) || inner.startsWith('||', i) || inner.startsWith('==', i) || inner.startsWith('!=', i)) {
+      tokens.push({type: 'op', value: inner.slice(i, i + 2)});
+      i += 2;
+      continue;
+    }
+    if (inner[i] === '(' || inner[i] === ')' || inner[i] === '!') {
+      tokens.push({type: inner[i], value: inner[i]});
+      i += 1;
+      continue;
+    }
+    if (inner[i] === "'") {
+      let j = i + 1;
+      while (j < inner.length && inner[j] !== "'") j += 1;
+      assert(j < inner.length, `Unterminated string in workflow expression: ${inner}`);
+      tokens.push({type: 'str', value: inner.slice(i + 1, j)});
+      i = j + 1;
+      continue;
+    }
+    const match = inner.slice(i).match(/^(?:cancelled\(\)|[A-Za-z_][A-Za-z0-9_.-]*)/);
+    assert(match, `Unexpected token in workflow expression: ${inner.slice(i)}`);
+    tokens.push({type: 'id', value: match[0]});
+    i += match[0].length;
+  }
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const next = () => tokens[pos++];
+  function parseOr() {
+    let left = parseAnd();
+    while (peek()?.type === 'op' && peek().value === '||') {
+      next();
+      const right = parseAnd();
+      left = Boolean(left || right);
+    }
+    return left;
+  }
+  function parseAnd() {
+    let left = parseCmp();
+    while (peek()?.type === 'op' && peek().value === '&&') {
+      next();
+      const right = parseCmp();
+      left = Boolean(left && right);
+    }
+    return left;
+  }
+  function parseCmp() {
+    let left = parseUnary();
+    if (peek()?.type === 'op' && (peek().value === '==' || peek().value === '!=')) {
+      const op = next().value;
+      const right = parseUnary();
+      return op === '==' ? left === right : left !== right;
+    }
+    return left;
+  }
+  function parseUnary() {
+    if (peek()?.type === '!') {
+      next();
+      return !parseUnary();
+    }
+    return parsePrimary();
+  }
+  function parsePrimary() {
+    const tok = next();
+    assert(tok, `Unexpected end of workflow expression: ${inner}`);
+    if (tok.type === '(') {
+      const value = parseOr();
+      assert.equal(next()?.type, ')', `Missing ')' in workflow expression: ${inner}`);
+      return value;
+    }
+    if (tok.type === 'str') return tok.value;
+    if (tok.type === 'id') {
+      if (tok.value === 'cancelled()') return Boolean(ctx.cancelled);
+      assert(Object.hasOwn(ctx, tok.value), `Unmocked context key: ${tok.value}`);
+      return ctx[tok.value];
+    }
+    assert.fail(`Unexpected token ${tok.type}:${tok.value}`);
+  }
+  const result = parseOr();
+  assert.equal(pos, tokens.length, `Trailing tokens in workflow expression: ${inner}`);
+  return Boolean(result);
+}
+
+test('macos-delivery fork access-tests rejects stale or missing admission attempt while allowing current attempt and preserving upstream', () => {
+  const {doc} = readWorkflow('macos-delivery');
+  const condition = doc.jobs['access-tests']?.if ?? '';
+  const baseFork = {
+    cancelled: false,
+    'github.event_name': 'workflow_dispatch',
+    'github.repository': FORK,
+    'github.ref': 'refs/heads/main',
+    'github.run_attempt': '2',
+    'inputs.operation': 'Access tests',
+    'needs.admission.result': 'skipped',
+    'needs.fork-access-admission.result': 'success',
+  };
+  assert.equal(
+    evaluateWorkflowCondition(condition, {...baseFork, 'needs.fork-access-admission.outputs.attempt': '1'}),
+    false,
+    'stale fork admission attempt from a prior run attempt must be rejected',
+  );
+  assert.equal(
+    evaluateWorkflowCondition(condition, {...baseFork, 'needs.fork-access-admission.outputs.attempt': undefined}),
+    false,
+    'missing fork admission attempt output must be rejected',
+  );
+  assert.equal(
+    evaluateWorkflowCondition(condition, {...baseFork, 'needs.fork-access-admission.outputs.attempt': ''}),
+    false,
+    'empty fork admission attempt output must be rejected',
+  );
+  assert.equal(
+    evaluateWorkflowCondition(condition, {...baseFork, 'needs.fork-access-admission.outputs.attempt': '2'}),
+    true,
+    'current fork admission attempt matching github.run_attempt must be allowed',
+  );
+  assert.equal(
+    evaluateWorkflowCondition(condition, {
+      ...baseFork,
+      'github.ref': 'refs/heads/develop',
+      'github.run_attempt': '1',
+      'needs.fork-access-admission.outputs.attempt': '1',
+    }),
+    true,
+    'matching attempt 1 on develop must be allowed',
+  );
+  assert.equal(
+    evaluateWorkflowCondition(condition, {
+      cancelled: false,
+      'github.event_name': 'workflow_dispatch',
+      'github.repository': UPSTREAM,
+      'github.ref': 'refs/heads/main',
+      'github.run_attempt': '2',
+      'inputs.operation': 'Access tests',
+      'needs.admission.result': 'success',
+      'needs.fork-access-admission.result': 'skipped',
+      'needs.fork-access-admission.outputs.attempt': undefined,
+    }),
+    true,
+    'upstream access-tests behavior must remain unchanged',
+  );
 });
 
 test('ios-delivery-full gates canonical upstream before calling ios-delivery and passing secrets', () => {

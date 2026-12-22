@@ -217,6 +217,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      attempt: ${{ steps.admit.outputs.attempt }}
       runner: ${{ steps.admit.outputs.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -234,12 +235,13 @@ jobs:
           AEGIS_IOS_RUNNER_LABEL: ${{ vars.AEGIS_IOS_RUNNER_LABEL }}
         run: |
           node scripts/ci/macos-operator.mjs --context access-test
+          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
   access-tests:
     name: access-tests
     needs:
       - admission
       - fork-access-admission
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && ((github.repository == 'gcsagroup/aegis-browser' && needs.admission.result == 'success' && inputs.operation != 'Rebuild DMG') || (github.repository == 'quinn521/aegis-browser' && needs.fork-access-admission.result == 'success' && inputs.operation == 'Access tests' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'))) }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && ((github.repository == 'gcsagroup/aegis-browser' && needs.admission.result == 'success' && inputs.operation != 'Rebuild DMG') || (github.repository == 'quinn521/aegis-browser' && needs.fork-access-admission.result == 'success' && inputs.operation == 'Access tests' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && needs.fork-access-admission.outputs.attempt == github.run_attempt)) }}
     runs-on: ${{ fromJSON(github.repository == 'gcsagroup/aegis-browser' && needs.admission.result == 'success' && needs.admission.outputs.runner || github.repository == 'quinn521/aegis-browser' && needs.fork-access-admission.result == 'success' && needs.fork-access-admission.outputs.runner) }}
     timeout-minutes: 40
     steps:
