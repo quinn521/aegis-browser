@@ -73,7 +73,65 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
         guard case .external = route.current?.route else { return XCTFail("External event order changed") }
     }
 
-    func testDeactivationKeepsOnlyPresentedReadersUntilNavigationProfileChangeOrClose() throws {
+    func testNavigationKeepsThePresentedEditorAndDropsQueuedPageContent() throws {
+        let record = ReadingRecord(title: "文章", sourceURL: URL(string: "https://example.test"), text: "原文")
+        let draft = ReadingDraft(record: record, source: nil)
+        let readers: [BrowserPresentationCoordinator.Route] = [.readPage(draft), .readingTranslation(draft), .translationLimit(draft)]
+        for reader in readers {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(reader)
+            let id = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(id)
+            if case .translationLimit = reader { presentation.didPresent(id, readingOverflow: true) }
+            presentation.request(reader)
+            presentation.request(.translationLimit(draft))
+            presentation.request(.assistantTranslation)
+            presentation.request(.settings)
+
+            // 保存后继续编辑也使用同一张表单，重复刷新不能替换其 SwiftUI 身份。
+            for _ in 0..<2 {
+                presentation.pageDidNavigate()
+                XCTAssertEqual(presentation.current?.id, id)
+                XCTAssertFalse(presentation.isDismissing)
+                XCTAssertEqual(presentation.pending.count, 1)
+            }
+            presentation.dismiss(id)
+            presentation.didDismiss(id)
+            guard case .settings = presentation.current?.route else { return XCTFail("后续请求丢失") }
+        }
+    }
+
+    func testNavigationRevokesUnshownReadersAndNonEditorSheets() throws {
+        let draft = ReadingDraft(record: ReadingRecord(title: "文章", sourceURL: nil, text: "原文"), source: nil)
+        let pages: [BrowserPresentationCoordinator.Route] = [
+            .readPage(draft), .readingTranslation(draft), .translationLimit(draft), .assistantTranslation
+        ]
+        for page in pages {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(page)
+            let unshown = try XCTUnwrap(presentation.current?.id)
+            presentation.request(page)
+            presentation.request(.settings)
+            presentation.pageDidNavigate()
+            presentation.didPresent(unshown)
+            guard case .settings = presentation.current?.route else { return XCTFail("旧页面仍可展示") }
+            XCTAssertTrue(presentation.pending.isEmpty)
+            XCTAssertFalse(presentation.isDismissing)
+        }
+        for page in [BrowserPresentationCoordinator.Route.translationLimit(draft), .assistantTranslation] {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(page)
+            let id = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(id)
+            presentation.didPresent(UUID(), readingOverflow: true)
+            presentation.pageDidNavigate()
+            XCTAssertTrue(presentation.isDismissing)
+            presentation.didDismiss(id)
+            XCTAssertNil(presentation.current)
+        }
+    }
+
+    func testDeactivationKeepsOnlyPresentedReadersUntilProfileChangeOrClose() throws {
         let record = ReadingRecord(title: "文章", sourceURL: URL(string: "https://example.test"), text: "原文")
         let draft = ReadingDraft(record: record, source: nil)
         let readers: [BrowserPresentationCoordinator.Route] = [
@@ -84,6 +142,7 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
             presentation.request(reader)
             let id = try XCTUnwrap(presentation.current?.id)
             presentation.didPresent(id)
+            if case .translationLimit = reader { presentation.didPresent(id, readingOverflow: true) }
             presentation.request(reader)
             presentation.request(.assistantTranslation)
             presentation.scenePhaseChanged(.inactive)
@@ -92,7 +151,7 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
             XCTAssertEqual(presentation.current?.id, id)
             XCTAssertFalse(presentation.isDismissing)
             XCTAssertTrue(presentation.pending.isEmpty)
-            presentation.invalidate(where: \.isPageCaptureOrShare)
+            presentation.invalidate(where: \.isProfileBound)
             XCTAssertTrue(presentation.isDismissing)
             presentation.didDismiss(id)
             XCTAssertNil(presentation.current)
@@ -101,18 +160,23 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
             presentation.scenePhaseChanged(.inactive)
             XCTAssertNil(presentation.current)
             presentation.request(reader)
-            presentation.didPresent(try XCTUnwrap(presentation.current?.id))
-            presentation.invalidate(where: \.isProfileBound)
-            XCTAssertTrue(presentation.isDismissing)
+            let next = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(next)
+            if case .translationLimit = reader { presentation.didPresent(next, readingOverflow: true) }
+            presentation.request(reader)
             presentation.closeWindow()
             XCTAssertNil(presentation.current)
+            XCTAssertTrue(presentation.pending.isEmpty)
             XCTAssertFalse(presentation.blocksBrowserCommands)
         }
     }
 
     func testReaderTranslationConsentDoesNotSurviveReactivationNavigationOrClosure() throws {
         let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
-        defer { browser.closeWindow() }
+        let owner = BrowserInputOwner()
+        let presentation = BrowserPresentationCoordinator()
+        owner.bind(browser: browser, presentation: presentation)
+        defer { owner.close(); browser.closeWindow() }
         let tab = try XCTUnwrap(browser.activeTab)
         tab.stop()
         tab.prepareForRestore(url: URL(string: "https://example.test/first"))
@@ -135,9 +199,17 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
         XCTAssertThrowsError(try resumed.check(browser: browser, lifetime: lifetime))
         let next = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
         let preview = try XCTUnwrap(scope(next))
-        tab.stop()
+        let record = ReadingRecord(title: "文章", sourceURL: tab.url, text: "原文")
+        presentation.request(.readPage(ReadingDraft(record: record, source: next)))
+        let editor = try XCTUnwrap(presentation.current?.id)
+        presentation.didPresent(editor)
+        tab.stop() // 同址更新导航代次，保留已显示的表单，但旧确认不能再发送或回写。
+        presentation.pageDidNavigate()
+        XCTAssertEqual(presentation.current?.id, editor)
+        XCTAssertFalse(presentation.isDismissing)
         XCTAssertNil(scope(next))
         XCTAssertThrowsError(try preview.check(browser: browser, lifetime: lifetime))
+        XCTAssertEqual(scope(nil), saved)
         let sameURL = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
         let pending = try XCTUnwrap(scope(sameURL))
         browser.newTab()
@@ -146,10 +218,19 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
         XCTAssertThrowsError(try pending.check(browser: browser, lifetime: lifetime))
         XCTAssertEqual(scope(nil), saved)
         XCTAssertNoThrow(try saved.check(browser: browser, lifetime: lifetime))
+        presentation.request(.reading)
         browser.switchProfile(to: .privateMode)
+        XCTAssertTrue(presentation.isDismissing)
+        XCTAssertTrue(presentation.pending.isEmpty)
         XCTAssertNotEqual(scope(nil), saved)
         XCTAssertThrowsError(try saved.check(browser: browser, lifetime: lifetime))
+        presentation.didDismiss(editor)
+        XCTAssertNil(presentation.current)
+        presentation.request(.reading)
+        presentation.didPresent(try XCTUnwrap(presentation.current?.id))
         browser.closeWindow()
+        XCTAssertNil(presentation.current)
+        XCTAssertFalse(presentation.blocksBrowserCommands)
         XCTAssertNil(scope(nil))
     }
 

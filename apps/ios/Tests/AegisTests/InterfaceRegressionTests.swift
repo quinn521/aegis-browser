@@ -366,8 +366,57 @@ final class InterfaceRegressionTests: XCTestCase {
         }
     }
 
+    func testAdmissionPreservesUncertainAgesAndPricesWithoutAChildClaim() throws {
+        let source = "Tickets cost $23.75 per adult. Children under 12 enter free."
+        let answer = "可以，未满12岁免票。票价 $23.75 是成人价。"
+        for question in [
+            "孩子还没满12岁，能免票吗？", "孩子還沒滿12歲，可以免票嗎？", "孩子差几天满12周岁，需要买票吗？",
+            "孩子快到12岁了，能免费入场吗？", "孩子12岁还差几天，可以免票吗？",
+            "孩子过两天才到12岁可以免票吗？", "Can a child not yet aged 12 enter free?", "Can a child below age 12 enter free?",
+            "Can a child who turns 12 years old tomorrow enter free?", "Does a nearly 12-year-old pay?",
+            "What does a child aged 12 or less pay?", "Can someone just shy of 12 years old enter free?"
+        ] {
+            XCTAssertNil(AdmissionEvidence.read(source: source, question: question), question)
+        }
+        for question in ["孩子刚满12周岁，能免票吗？", "孩子已滿12歲，需要買票嗎？", "Can a child aged 12 enter free?"] {
+            let review = try XCTUnwrap(AdmissionEvidence.read(source: source, question: question), question)
+            for original in [
+                answer, "票价为 $23.75，是成人票的价格。", "门票 $23.75，指的是成人票。", "票价为 23.75 美元。",
+                "12 岁需付 8 美元。", "13 岁需要买成人票。", "The price is $23.75 per adult.",
+                "The ticket costs $23.75.", "A 12-year-old pays €23.75.", "A 13-year-old pays $23.75.",
+                "A 12-year-old pays $23.75 for an adult.", "Does a 12-year-old pay $23.75?",
+                "The child pays $23.75 less than an adult.", "如果需要，孩子需付 23.75 美元。",
+                "这名孩子不用买成人票。", "孩子需付 23.75 欧元。", "孩子需付 23.750 美元。"
+            ] {
+                XCTAssertFalse(review.unverifiedPrice(in: original), original)
+            }
+            XCTAssertTrue(review.unverifiedPrice(in: "12 岁的孩子需付 23.75 美元。"))
+            XCTAssertTrue(review.unverifiedPrice(in: "The child pays $23.75."))
+            XCTAssertTrue(review.unverifiedPrice(in: "需付23.75美元。"))
+            XCTAssertTrue(review.unverifiedPrice(in: "应付23.75美元。"))
+            XCTAssertFalse(review.unverifiedPrice(in: "儿童价未列出。成人入场，需付23.75美元。"))
+        }
+        let euro = try XCTUnwrap(AdmissionEvidence.read(source: source.replacingOccurrences(of: "$", with: "€"),
+                                                      question: "What does a 12-year-old pay?"))
+        XCTAssertTrue(euro.unverifiedPrice(in: "孩子需付 23.75 歐元。"))
+        XCTAssertFalse(euro.unverifiedPrice(in: "孩子需付 23.75 美元。"))
+    }
+
     func testVenueTranslationPreservesPermissionAndEligibilityQualifiers() {
         for (source, text) in [
+            ("Your wristband color determines the accessible exits at the museum.", "您的手环颜色决定可进入的出口。"),
+            ("Your wristband color determines the accessible exits at the museum.", "可進入的出口"),
+            ("Your wristband color determines the accessible route maps at the museum.", "手环颜色决定可访问的路线图。"),
+            ("The museum lists accessible exits for registered users.", "注册用户可进入的出口。"),
+            ("The museum map shows accessible exits in your access zone.", "可进入的出口"),
+            ("Registered users can see accessible route maps at the museum.", "可访问的路线图"),
+            ("The museum shows registered users accessible exits.", "可进入的出口"),
+            ("The museum map shows accessible exits for visitors with green wristbands.", "可进入的出口"),
+            ("A map at the entrance shows ramps and accessible exits, subject to your wristband color.", "可进入的出口"),
+            ("The museum map shows accessible exits and non-slip ramps.", "您的手环颜色决定可进入的出口。"),
+            ("The museum map shows accessible exits and non-slip ramps.", "不可進入的出口"),
+            ("The museum lists accessible exits.", "可进入的出口"),
+            ("The museum provides accessible route maps.", "可访问的路线图"),
             ("The museum app shows accessible exits based on your badge permissions.", "根据您的门禁卡权限显示可进入的出口。"),
             ("The museum lists accessible exits for eligible visitors only.", "符合资格的游客可进入的出口。"),
             ("Your role determines accessible exits at the museum.", "可进入的出口取决于您的身份。"),
@@ -387,6 +436,22 @@ final class InterfaceRegressionTests: XCTestCase {
     }
 
     func testAccessibleVenueTermsStayScoped() {
+        XCTAssertEqual(PageTranslationView.venueTranslation("可存取的出口",
+            source: "The museum map shows accessible exits.", traditional: true), "無障礙出口")
+        XCTAssertEqual(PageTranslationView.venueTranslation("博物馆地图标出供轮椅使用者通行的可进入的出口。",
+            source: "The museum map shows accessible exits for wheelchair users.", traditional: false),
+            "博物馆地图标出供轮椅使用者通行的无障碍出口。")
+        XCTAssertEqual(PageTranslationView.venueTranslation("可进入的出口",
+            source: "The museum has accessible exits.", traditional: false), "无障碍出口")
+        XCTAssertEqual(PageTranslationView.venueTranslation("可访问的路线图",
+            source: "Ask privately at the entrance for an accessible route map.", traditional: false), "无障碍路线图")
+        XCTAssertEqual(PageTranslationView.venueTranslation("可進入的出口",
+            source: "The museum marks accessible exits for wheelchair users.", traditional: true), "無障礙出口")
+        XCTAssertEqual(PageTranslationView.venueTranslation("可访问的路线图",
+            source: "The visitor center offers accessible route maps for wheelchair users.", traditional: false), "无障碍路线图")
+        XCTAssertEqual(PageTranslationView.venueTranslation("主入口处的地图显示了电梯、洗手间和可进入的出口。",
+            source: "A map at the main entrance shows the lifts, restrooms and accessible exits.", traditional: false),
+            "主入口处的地图显示了电梯、洗手间和无障碍出口。")
         XCTAssertEqual(PageTranslationView.venueTranslation("请在入口索取可访问的路线图。",
             source: "Ask at the entrance for an audio guide or an accessible route map.", traditional: false),
             "请在入口索取无障碍路线图。")

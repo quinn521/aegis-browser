@@ -125,7 +125,7 @@ struct AegisRootView: View {
                 if case .filePreview = presented.route { consumeSharedURLIfPresent() }
             }
         }) { request in
-            presentationContent(request.route)
+            presentationContent(request)
                 .modifier(RegionChangeNoticeOverlay(isVisible: !regionNoticeConfirmationPresented))
                 .onAppear { presentation.didPresent(request.id) }
         }
@@ -254,8 +254,8 @@ struct AegisRootView: View {
         return alert
     }
 
-    @ViewBuilder private func presentationContent(_ route: BrowserPresentationCoordinator.Route) -> some View {
-        switch route {
+    @ViewBuilder private func presentationContent(_ request: BrowserPresentationCoordinator.Request) -> some View {
+        switch request.route {
         case .tabs: TabSwitcher()
         case .assistant: PageAssistantView().presentationDragIndicator(.visible)
         case .library: BrowserLibraryView(dataStore: browser.dataStore, workspaces: browser.workspaceStore)
@@ -271,7 +271,8 @@ struct AegisRootView: View {
             ReadingEditor(record: draft.record, window: readingWindow, pageSource: draft.source)
         case let .pageTranslation(preview):
             PageTranslationView(preview: preview, method: preview.method, open: presentation.request)
-        case let .translationLimit(draft): PageTranslationLimitView(draft: draft)
+        case let .translationLimit(draft):
+            PageTranslationLimitView(draft: draft) { presentation.didPresent(request.id, readingOverflow: true) }
         case let .readingTranslation(draft):
             ReadingEditor(record: draft.record, translationFirst: true, pageSource: draft.source)
         case .assistantTranslation: PageAssistantView(startWithTranslation: true).presentationDragIndicator(.visible)
@@ -480,7 +481,7 @@ private struct BrowserPane: View {
         }
         .onChange(of: tab.navigationEpoch) { _, _ in
             toolbarCollapsed = false
-            clearWebpageCapture()
+            clearWebpageCapture(onNavigation: true)
         }
         .onDisappear { clearWebpageCapture() }
     }
@@ -524,10 +525,11 @@ private struct BrowserPane: View {
         }
     }
 
-    private func clearWebpageCapture() {
+    private func clearWebpageCapture(onNavigation: Bool = false) {
         captureTask?.cancel()
         captureTask = nil
-        presentation.invalidate(where: \.isPageCaptureOrShare)
+        if onNavigation { presentation.pageDidNavigate() }
+        else { presentation.invalidate(where: \.isPageCaptureOrShare) }
     }
 
     @ViewBuilder private var translationAction: some View {

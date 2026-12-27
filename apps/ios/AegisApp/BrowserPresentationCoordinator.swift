@@ -57,6 +57,7 @@ final class BrowserPresentationCoordinator: ObservableObject {
         }
     }
     private var shownID: UUID?
+    private var shownReaderID: UUID?
     var blocksBrowserCommands: Bool { sitePanelOpen || current != nil || !queue.isEmpty }
 
     func request(_ route: Route) {
@@ -96,8 +97,15 @@ final class BrowserPresentationCoordinator: ObservableObject {
         }
     }
 
-    func didPresent(_ id: UUID) {
-        if current?.id == id { shownID = id }
+    func didPresent(_ id: UUID, readingOverflow: Bool = false) {
+        guard let current, current.id == id, !isDismissing else { return }
+        shownID = id
+        switch current.route {
+        case .readPage, .readingTranslation: shownReaderID = id
+        // 超长网页先显示提示，只有切到编辑器后才可能有草稿。
+        case .translationLimit where readingOverflow: shownReaderID = id
+        default: break
+        }
     }
 
     func dismiss(_ id: UUID) {
@@ -110,23 +118,24 @@ final class BrowserPresentationCoordinator: ObservableObject {
         guard current?.id == id, isDismissing else { return }
         current = nil
         shownID = nil
+        shownReaderID = nil
         isDismissing = false
         advance()
     }
 
     func closeWindow() {
         sitePanelOpen = false
-        queue.removeAll(); current = nil; shownID = nil; isDismissing = false
+        queue.removeAll(); current = nil; shownID = nil; shownReaderID = nil; isDismissing = false
+    }
+
+    func pageDidNavigate() {
+        // 保留表单身份，网页授权仍由编辑器按原文档撤销。排队和未展示的内容一律撤销。
+        invalidate(except: shownReaderID, where: \.isPageCaptureOrShare)
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
         guard phase != .active else { return }
-        // 仅已显示的编辑器可能有草稿。排队中的页面内容仍须撤销。
-        let readerID: UUID? = switch current?.route {
-        case .readPage, .readingTranslation, .translationLimit: shownID
-        default: nil
-        }
-        invalidate(except: readerID) { route in
+        invalidate(except: shownReaderID) { route in
             // 系统语言包确认可能暂时让窗口失去焦点，由翻译面板区分下载和外发。
             if phase == .inactive, case .pageTranslation = route { return false }
             return route.isDocumentBound

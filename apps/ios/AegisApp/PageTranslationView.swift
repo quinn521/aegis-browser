@@ -83,6 +83,7 @@ enum DevicePageTranslation {
 /// 在同一个面板里切换，避免系统提示框尚未关闭时阅读面板无法打开。
 struct PageTranslationLimitView: View {
     let draft: ReadingDraft
+    let onReaderAppear: () -> Void
     @State private var reading = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -90,6 +91,7 @@ struct PageTranslationLimitView: View {
     var body: some View {
         if reading {
             ReadingEditor(record: draft.record, translationFirst: true, pageSource: draft.source)
+                .onAppear(perform: onReaderAppear)
         } else {
             ContentUnavailableView {
                 Label(interfaceText("翻译网页"), systemImage: "translate")
@@ -332,39 +334,46 @@ struct PageTranslationView: View {
 
     // 仅对场馆语境中明确对应的本机误译校词。文件访问、网页可访问性及其他句子不受影响。
     static func venueTranslation(_ text: String, source: String, traditional: Bool) -> String {
-        let english = source.lowercased()
-        func matches(_ pattern: String) -> Bool {
-            english.range(of: pattern, options: .regularExpression) != nil
+        guard text.contains("可"), source.localizedCaseInsensitiveContains("accessible") else { return text }
+        let english = source.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard let term = english.firstMatch(of: #/\baccessible (exits?|route maps?)\b/#) else { return text }
+        let before = english[..<term.range.lowerBound]
+        let after = english[term.range.upperBound...]
+        // 匹配完整的场馆说明。名词前后的未知条件（包括通行资格）都不能当作设施证据。
+        let venueAction = before.wholeMatch(of: #/
+            (?:the\s)?(?:museum|visitor\scent(?:er|re))(?:\smap)?\s(?:has|shows|marks|offers|provides|lists)\s
+            /#) != nil
+        let wheelchair = venueAction && after.wholeMatch(of: #/ for (?:wheelchair users|visitors with disabilities)[.]?/#) != nil
+        let end = after.isEmpty || after == "."
+        if term.1.hasPrefix("exit") {
+            let map = before.wholeMatch(of: #/
+                (?:a|the)\s(?:museum\smap|map\sat\sthe\s(?:main\s)?entrance)\s(?:shows|marks|indicates)\s
+                (?:(?:the\s)?(?:(?:lifts|elevators|ramps),\s)?(?:restrooms|ramps|lifts),?\sand\s)?
+                /#) != nil
+            let facilities = after.wholeMatch(of: #/ and (?:non-slip ramps?|wheelchair-accessible (?:restrooms?|lifts?|ramps?))[.]?/#) != nil
+            let announcement = before.wholeMatch(of: #/(?:the )?(?:museum|visitor cent(?:er|re)) (?:has|publicly announced) /#) != nil
+            guard wheelchair || ((venueAction || map) && facilities) || (end && (map || announcement)),
+                  let target = text.wholeMatch(of: #/
+                    \s* (?:(?:主?入口[处處]?的?|博物[馆館])?(?:地[图圖])?(?:[标標]出|[显顯]示|[标標]示|公布|[设設]?有)了?
+                    (?:[电電]梯、(?:洗手[间間]|[厕廁]所|[卫衛]生[间間])(?:和|及))?)?
+                    (?:供[轮輪]椅使用者通行的)? (可(?:进入|進入|访问|訪問|存取)的出口)
+                    (?:和(?:防滑坡道|[轮輪]椅可用的洗手[间間]))? [。.]?\s*
+                    /#) else { return text }
+            return text.replacingCharacters(in: target.1.startIndex..<target.1.endIndex, with: traditional ? "無障礙出口" : "无障碍出口")
         }
-        // 门禁、账户和资格条件可能出现在名词之后。原文或译文提到限制时不推断设施。
-        guard matches(#"\b(?:entrance|museum|visitor center)\b"#),
-              !matches(#"\b(?:inaccessible|no|not|never|without|except|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login|apps?|portals?|digital)\b|n['’]t\b"#),
-              !matches(#"\b(?:access|permissions?|authori[sz]\w*|credentials?|badges?|pass(?:es)?|permits?|cards?|keys?|tickets?|holders?|accounts?|roles?|privileges?|members?(?:ships?)?|subscribers?|premium|eligible|eligibility|restricted|clearance)\b"#),
-              !matches(#"\b(?:sign(?:ed)?[- ]in|log(?:ged)?[- ]in|only|unless|if|requires?|depends?|depending|based on|according to)\b"#),
-              !text.contains(#/权限|權限|[门門]禁|授[权權]|[账帐帳賬][户戶号號]|登[录錄入]|[会會][员員]|[资資]格|[凭憑]|通行[证證]|持[卡票]|[仅僅]限|身份|身分/#)
-        else { return text }
-        func eligible(_ noun: String, translation: String) -> Bool {
-            let phrase = #"\baccessible "# + noun + #"\b"#
-            // 只接受独立设施名称或明确的位置、并列描述，未知后置条件保留原译。
-            let ending = #"(?=\s*(?:$|[.,;:!?]|(?:at|near|beside|inside|along|and|or)\b|for wheelchair users\b))"#
-            let modifier = #"(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately|directly|easily|readily|securely|universally|electronically|independently|legally|globally)\s+)"#
-            let candidate = #"可(?:访问|訪問|存取|进入|進入)的?"# + translation
-            let ambiguous = #"(?:不|未|无|無|非|无法|無法)\s*"# + candidate + "|" + candidate + #"(?s:.*?)"# + candidate
-            return matches(phrase + ending) && !matches(modifier + phrase) &&
-                text.range(of: ambiguous, options: .regularExpression) == nil
-        }
-        var corrected = text
-        if eligible("route maps?", translation: "(?:路线图|路線圖)") {
-            for phrase in ["可访问的路线图", "可訪問的路線圖", "可存取的路線圖"] {
-                corrected = corrected.replacingOccurrences(of: phrase, with: traditional ? "無障礙路線圖" : "无障碍路线图")
-            }
-        }
-        if eligible("exits?", translation: "出口") {
-            for phrase in ["可进入的出口", "可進入的出口", "可访问的出口", "可訪問的出口"] {
-                corrected = corrected.replacingOccurrences(of: phrase, with: traditional ? "無障礙出口" : "无障碍出口")
-            }
-        }
-        return corrected
+
+        let request = before.wholeMatch(of: #/(?:please )?ask (?:privately )?at the (?:main )?entrance for (?:an audio guide or )?an /#) != nil
+        let supply = before.wholeMatch(of: #/
+            (?:the\s)?(?:museum|visitor\scent(?:er|re))\sstaff\s
+            (?:share\sinformation\s(?:freely\s)?and\s)?(?:supply|provide|hand\sout)\s
+            /#) != nil
+        let atEntrance = after.wholeMatch(of: #/ at the (?:main )?entrance[.]?/#) != nil
+        guard wheelchair || (request && end) || (supply && atEntrance),
+              let target = text.wholeMatch(of: #/
+                \s* (?:[请請]?在主?入口[处處]?(?:索取|[领領]取)(?:[语語]音[导導][览覽]或)?)?
+                (可(?:访问|訪問|存取)的(?:路线图|路線圖)) [。.]?\s*
+                /#) else { return text }
+        return text.replacingCharacters(in: target.1.startIndex..<target.1.endIndex, with: traditional ? "無障礙路線圖" : "无障碍路线图")
     }
 
     private func apply(_ translations: [String], to tab: BrowserTab) async throws {

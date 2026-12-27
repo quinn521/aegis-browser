@@ -13,18 +13,32 @@ struct AdmissionEvidence: Equatable {
     let mapSentence: String?
     let canCollectMap: Bool?
 
+    // 问句须完整匹配单个孩子的实际周岁和票务问题。年龄前后的未知修饰保留原答。
+    private static func statedAge(in question: String) -> Int? {
+        let text = question.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if let match = text.wholeMatch(of: #/
+            (?:[请請][问問][，,]?\s*)? (?:(?:我家|我的)?(?:孩子|小孩|儿童|兒童|游客|遊客))?
+            (?:今年|[刚剛][满滿]|已[经經]?[满滿]|[满滿]|正好)? \s* ([0-9]{1,2}) \s* [周週]?[岁歲]
+            (?:的?(?:孩子|小孩|儿童|兒童|游客|遊客)|了)? \s* [，,]? \s*
+            (?:能否|能|可以|是否|需要|要|需)? (?:免票|免费入场|免費入場|免费|免費|[买買]票|[购購]票|付[费費]|付多少[钱錢]?|票[价價]是多少)
+            (?:[，,]?(?:和|[并並]|[还還]能)(?:[领領]取?|拿到)(?:免[费費])?地[图圖])?
+            [吗嗎呢]? [？?。]?
+            /#) { return Int(match.1) }
+        guard let match = text.wholeMatch(of: #/
+            (?:(?:can|does|is|what\sdoes|how\smuch\s(?:does|must))\s)?
+            (?:(?:a|an|the|my)\s)?
+            (?:(?:child|visitor|kid)\saged?\s([0-9]{1,2})(?:\syears?(?:\sold)?)?
+              |([0-9]{1,2})[-\s]years?[-\s]old(?:\s(?:child|visitor|kid))?)
+            \s(?:enter\s(?:for\s)?free|(?:admitted\s)?free|pay(?:\sfor\s(?:a\sticket|admission))?|need\sa\sticket)
+            (?:\son\s(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))?
+            (?:\sand\s(?:get|receive)\sa\s(?:free\s)?(?:pocket\s)?map)?
+            [?.]? (?:\scite\sboth\srules(?:\sin\schinese)?[.]?)?
+            /#) else { return nil }
+        return Int(match.1 ?? match.2 ?? "")
+    }
+
     static func read(source: String, question: String) -> Self? {
-        guard !question.contains(#/(?i)\b(?:total|altogether|combined|family|adults?)\b|合计|总价|总共|成人|大人/#),
-              !source.contains(#/(?i)\b(?:except|unless|only|excluding|restrictions?|not valid|not applicable)\b|\d+\s*(?:[-–—]|through|to)\s*\d+/#)
-        else { return nil }
-        // 只接受单个明确的周岁数。不能把月龄、范围或复合年龄的第一段当作整岁。
-        let numbers = question.matches(of: #/\d+/#)
-        let explicitYears = question.contains(#/(?i)\d+\s*(?:[周週]?[岁歲]|[- ]years?[- ]old\b)/#)
-        let bareAge = question.contains(#/(?i)\baged?\s+\d+\b(?=\s*(?:$|[?？,，.]|(?:years?|enter|get|receive|pay|need|qualify|eligible|free|be|is|can|have|visit|admitted)\b))/#)
-        guard numbers.count == 1, let number = numbers.first, let age = Int(number.output), age < 18,
-              explicitYears || bareAge, question.matches(of: #/(?i)[岁歲]|\byears?\b/#).count <= 1,
-              !question.contains(#/(?i)\b(?:months?|mos?|weeks?|wks?|days?|half|under|over|younger|older|almost|about|approximately|at least|up to)\b|未[满滿]|不[满滿]|以上|以下|以內|以内|不到|半|[个個]月|月[龄齡]|[岁歲]\s*(?:零|多|[至到])/#)
-        else { return nil }
+        guard let age = statedAge(in: question), age < 18 else { return nil }
         let prices = source.matches(of: #/[$€£¥]\s*\d+(?:[.,]\d+)?|(?i:\b(?:USD|EUR|GBP)\s*\d+|\d+\s*(?:USD|EUR|GBP)\b)/#)
         guard prices.count == 1,
               let adult = source.firstMatch(of: #/(?i)\btickets? costs? ([$€£¥]\s*\d+(?:[.,]\d+)?) per adult\b/#),
@@ -52,24 +66,51 @@ struct AdmissionEvidence: Equatable {
                     entrySentence: entrySentence, mapSentence: mapSentence, canCollectMap: eligible)
     }
 
+    private func matchesAdultPrice(_ price: Substring) -> Bool {
+        let literal = #/([$€£¥])\s*(\d+(?:[.,]\d+)?)/#
+        guard let adult = adultPrice.firstMatch(of: literal) else { return false }
+        if let claim = price.wholeMatch(of: literal) {
+            return claim.1 == adult.1 && claim.2 == adult.2
+        }
+        guard let claim = price.wholeMatch(of: #/(\d+(?:[.,]\d+)?)\s*(美元|[欧歐]元|英[镑鎊])/#),
+              claim.1 == adult.2 else { return false }
+        let currency = ["美元": "$", "欧元": "€", "歐元": "€", "英镑": "£", "英鎊": "£"]
+        return currency[String(claim.2)] == String(adult.1)
+    }
+
     func unverifiedPrice(in answer: String) -> Bool {
-        let claim = answer.replacingOccurrences(of: adultPrice, with: "", options: .caseInsensitive)
-        // “成人票价为 …”和家庭合计不是询问年龄的个人应付金额。
-        // 逗号后的支付谓语仍可能沿用前半句的成人主语。
-        let statements = claim.components(separatedBy: CharacterSet(charactersIn: "。！；\n;"))
-        return statements.contains { text in
-            guard !text.contains(#/(?i)总价|合计|总计|無需|无需|不必|不[用需应應须須]|\b(?:total|not|never|may|might|unknown|unspecified)\b|n['’]t\b/#)
-            else { return false }
-            // 仅明确将成人价套给孩子时，成人票一词才是付费结论的一部分。
-            if text.contains(#/(?:孩子|儿童|兒童|[岁歲])\s*(?:需要?|要)?(?:按成人(?:票)?[价價]|[买買]成人票)/#)
-                || text.contains(#/(?i)\b(?:child|year[- ]old)\s+(?:pays?|is charged) (?:the )?adult (?:fare|price)\b/#) {
-                return true
+        // 只有单独的应付结论才从单人问题继承主语。单说“票价为…”不能确定付款人。
+        let purchase = #/(?:需要?|要)[购購买買]票[，,]\s*票[价價][为為是]?\s*(.+?)/#
+        let reply = answer.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "。")))
+        if let due = reply.wholeMatch(of: #/(?:需付|[应應]付|需要支付)\s*(.+)/#) { return matchesAdultPrice(due.1) }
+        if let direct = reply.wholeMatch(of: purchase) { return matchesAdultPrice(direct.1) }
+
+        // 其余结论需要明确的儿童主语。保留疑问、假设、成人说明及金额或年龄不符的原答。
+        return reply.components(separatedBy: CharacterSet(charactersIn: "。！；\n;")).contains { sentence in
+            let text = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let claim = text.wholeMatch(of: #/
+                (?i) (?:(?:a|the|your)\s)? (?:child|([0-9]{1,2})[-\s]year[-\s]old(?:\schild)?)
+                \s(?:pays|must\spay|is\scharged)\s (.+?) [.]?
+                /#) {
+                if let years = claim.1, Int(years) != age { return false }
+                return claim.2.wholeMatch(of: #/(?i)(?:the )?adult (?:fare|price)/#) != nil || matchesAdultPrice(claim.2)
             }
-            guard let price = text.firstMatch(of: #/(?i)(?:票价|门票|支付|应付|需付|需花|pays?|charged|ticket costs?|fare is|price is)[为為是约需：:\s“”「」中的.$€£¥]{0,14}\d+(?:[.,]\d+)?/#),
-                  !text[..<price.range.lowerBound].contains(#/(?i)成人|成年人|大人|家长|家長|父母|陪同|\b(?:adults?|parents?|guardians?|grown[- ]?ups?)\b/#),
-                  !text[price.range.upperBound...].contains(#/(?i)\b(?:adults?|parents?|guardians?)\b|(?:每[位名个個]?|[（(]|适用于|適用於)\s*(?:成人|成年人|大人)/#)
-            else { return false }
-            return true
+
+            guard let subject = text.prefixMatch(of: #/
+                (?:([0-9]{1,2})\s*[周週]?[岁歲](?:的?(?:孩子|小孩|儿童|兒童))?|(?:[这這][个個])?(?:孩子|小孩|儿童|兒童))\s*
+                /#) else { return false }
+            if let years = subject.1, Int(years) != age { return false }
+            let action = text[subject.range.upperBound...]
+            if action.wholeMatch(of: #/(?:需要?|要)?(?:按成人票?[价價](?:支付)?|[买買]成人票)/#) != nil { return true }
+            if let paid = action.wholeMatch(of: #/(?:需付|[应應]付|(?:需要?|要)?支付|的?票[价價][为為是])\s*(.+)/#) {
+                return matchesAdultPrice(paid.1)
+            }
+            if let paid = action.wholeMatch(of: purchase) { return matchesAdultPrice(paid.1) }
+            // 引用来源只证明成人价。须同时断言这个孩子要购票，且明确套用所引金额。
+            guard let quoted = action.wholeMatch(of: #/
+                不属于“未满\d+岁”，所以(?:需要?|要)[买购]票，票价为“([^”]+)[.]”中的([^（]+)(?:（[^（）]+）)?
+                /#), quoted.1.lowercased() == adultPrice.lowercased() else { return false }
+            return matchesAdultPrice(quoted.2)
         }
     }
 
