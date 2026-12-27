@@ -1,15 +1,15 @@
-From 06432b7c281c68a850d7c44d6bbd112e11b2db0c Mon Sep 17 00:00:00 2001
+From 37c89a1908db0c5ff3073f5502f44ebd211c484f Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 06:00:16 +0800
+Date: Mon, 28 Dec 2026 06:17:06 +0800
 Subject: [PATCH] Keep numeric rows in Android reading and preserve access
  conditions
 
 ---
- .../ui/webui/aegis_agent/reading_workspace.cc | 46 +++++++++++++------
- 1 file changed, 33 insertions(+), 13 deletions(-)
+ .../ui/webui/aegis_agent/reading_workspace.cc | 57 ++++++++++++++-----
+ 1 file changed, 42 insertions(+), 15 deletions(-)
 
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index ef4c6d2b35b333b024c4f7f131a2572d63d64017..331a57ab8d0a923aaed40368fb891125ecca857d 100644
+index ef4c6d2b35b333b024c4f7f131a2572d63d64017..59988d613fa6dd4def10381434c5bd263f1d3cb5 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 @@ -90,19 +90,21 @@ constexpr char kPageText[] = R"js((id => {
@@ -81,7 +81,25 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..331a57ab8d0a923aaed40368fb891125
                            target === 'zh-TW' ? '無障礙出口' : '无障碍出口');
      return text;
    };
-@@ -206,11 +225,12 @@ constexpr char kPageText[] = R"js((id => {
+@@ -190,8 +209,15 @@ constexpr char kPageText[] = R"js((id => {
+           !rows.every(r => canRead(r.node) && r.node.parentNode === r.parent &&
+               r.node.data === r.original)) return false;
+       if (target) {
+-        const clarified = values.map((t, i) =>
+-            clarifyAccess(rows[i].text, clarifyChildAge(rows[i].text, t, target), target));
++        // strong/span 可能把通行条件拆到相邻节点，不能将节点边界当作句界。
++        const ended = i => /[.!?。！？]$/u.test(rows[i].text);
++        const clarified = values.map((t, i) => {
++          const {node, text} = rows[i];
++          const age = clarifyChildAge(text, t, target);
++          const complete = (i === 0 || ended(i - 1)) && (ended(i) ||
++              (i === rows.length - 1 && !node.nextSibling && !node.parentElement.closest('span,strong,em,a')));
++          return complete ? clarifyAccess(text, age, target) : age;
++        });
+         if (bytes.encode(JSON.stringify(clarified)).length <= 65536) values = clarified;
+       }
+       for (const [i, r] of rows.entries()) {
+@@ -206,11 +232,12 @@ constexpr char kPageText[] = R"js((id => {
        return true;
      },
      reading() {

@@ -376,6 +376,16 @@ struct PageTranslationView: View {
         return text.replacingCharacters(in: target.1.startIndex..<target.1.endIndex, with: traditional ? "無障礙路線圖" : "无障碍路线图")
     }
 
+    static func venueTranslation(_ text: String, segments: [String], at index: Int, traditional: Bool) -> String {
+        // 通行限定词可能被 strong/span 拆开。使用原文整页索引，设备翻译分批不改变句界。
+        func ended(_ i: Int) -> Bool {
+            guard let last = segments[i].last else { return false }
+            return ".!?。！？".contains(last)
+        }
+        guard index == 0 || ended(index - 1), index == segments.count - 1 || ended(index) else { return text }
+        return venueTranslation(text, source: segments[index], traditional: traditional)
+    }
+
     private func apply(_ translations: [String], to tab: BrowserTab) async throws {
         try Task.checkCancellation()
         guard preview.source.matches(browser), browser.activeTab === tab else { throw PageSnapshotError.changed }
@@ -383,7 +393,7 @@ struct PageTranslationView: View {
         var corrected = translations
         if method == .local && language != .english {
             for i in corrected.indices {
-                corrected[i] = Self.venueTranslation(corrected[i], source: preview.page.segments[i], traditional: language == .traditional)
+                corrected[i] = Self.venueTranslation(corrected[i], segments: preview.page.segments, at: i, traditional: language == .traditional)
             }
         }
         let final = try ReadingTranslation.validatedSegments(corrected, count: preview.page.segments.count)

@@ -526,6 +526,30 @@ const childAgeCases = [
   [fare, '12岁以下儿童和 60 岁以上人士免费。'],
   [fare, '12歲以下兒童免費。'],
 ];
+// 跨 strong/span 的限定词可能在前一节点、后一节点，甚至另一批次。
+for (const tag of ['strong', 'span']) {
+  const fragment = new JSDOM('<p>The museum map shows accessible exits <' + tag +
+      '>in your access zone.</' + tag + '></p><p>For registered users, <' + tag +
+      '>the museum map shows accessible exits.</' + tag + '></p><p>The museum has accessible exits.</p>');
+  const lines = Array.from(fragment.window.document.querySelectorAll('p'))
+      .flatMap(p => Array.from(p.childNodes, n => n.textContent.trim()));
+  const padding = Array(127).fill('The museum is open.');
+  const original = [...padding, ...lines];
+  const expected = [...padding, '可进入的出口', '在所选区域。', '对注册用户，', '可进入的出口。', '无障碍出口。'];
+  const previous = page.pageLocal.run;
+  let start = 0;
+  page.pageLocal.run = async ({paragraphs}) => {
+    const translations = expected.slice(start, start + paragraphs.length).map(t => t.replace('无障碍', '可进入的'));
+    start += paragraphs.length;
+    return {translations};
+  };
+  try {
+    assert.deepEqual(Array.from(await page.translateNodes(original, 'en-zh', el('view'))).slice(-5), expected.slice(-5));
+  } finally {
+    page.pageLocal.run = previous;
+    fragment.window.close();
+  }
+}
 localReply = {translations: childAgeCases.map(row => row[1])};
 const sourceLines = childAgeCases.map(row => row[0]);
 const localResult = async direction => Array.from(await page.translateNodes(sourceLines, direction, el('view')));

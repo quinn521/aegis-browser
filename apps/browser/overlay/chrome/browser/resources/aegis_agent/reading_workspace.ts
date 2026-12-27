@@ -123,8 +123,10 @@ function clarifyAccessibleRoute(source: string, translated: string): string {
   return translated;
 }
 
-function localTranslation(direction: string, source: string, text: string): string {
-  return direction === 'en-zh' ? clarifyAccessibleRoute(source, clarifyChildAge(source, text)) : text;
+function localTranslation(direction: string, source: string, text: string, complete = true): string {
+  if (direction !== 'en-zh') return text;
+  const age = clarifyChildAge(source, text);
+  return complete ? clarifyAccessibleRoute(source, age) : age;
 }
 
 export class ReadingWorkspace {
@@ -289,8 +291,14 @@ export class ReadingWorkspace {
       const batch = await this.pageLocal.run({op: 'translate', direction, paragraphs},
           progress => { this.localProgress(status, progress); });
       if (batch.translations?.length !== paragraphs.length) throw Error('invalid_result');
-      result.push(...batch.translations.map((text, index) =>
-          localTranslation(direction, paragraphs.at(index) ?? '', text)));
+      // 内联标签会拆开通行条件。按整页位置判断句界，批次边界并不代表句末。
+      const offset = result.length;
+      const ended = (i: number) => /[.!?。！？]\s*$/u.test(lines[i] ?? '');
+      result.push(...batch.translations.map((text, index) => {
+        const i = offset + index;
+        const complete = (i === 0 || ended(i - 1)) && (i === lines.length - 1 || ended(i));
+        return localTranslation(direction, lines[i] ?? '', text, complete);
+      }));
     }
     return result;
   }

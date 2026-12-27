@@ -572,28 +572,26 @@ function initializeQuestions(separate = false) {
 
 // 只核对网页明确给出的成人价和免票年龄。缺乏依据时保留可展开的完整模型原答。
 function checkAdmission(question: string, source: string, answer: string): string {
-  const age = question.match(/\baged?\s+(\d{1,2})\b|\b(\d{1,2})[ -]years?[ -]old\b|(\d{1,2})\s*[周週]?[岁歲]/i);
-  if (!age || !/admission|ticket|entr(?:y|ance)|enter|free|票|入[场場馆館園园]/i.test(question) ||
-      /\badults?\b|成人|大人/i.test(question)) return '';
+  // 必须是完整的单人票务问题。不能从年龄片段推断陪同家长、合计票价或即将过生日的孩子。
+  const query = question.trim().replace(/\s+/g, ' ');
+  const chinese = query.match(new RegExp([
+    /^(?:请问|請問)?[，, ]*(?:(?:我家|我的)?(?:孩子|小孩|儿童|兒童|游客|遊客))?/,
+    /(?:今年|[刚剛][满滿]|已[经經]?[满滿]|正好)?\s*(\d{1,2})\s*[周週]?[岁歲]/,
+    /(?:的(?:孩子|小孩|儿童|兒童|游客|遊客)|了)?\s*[，,]?\s*(?:能否|能|可以|是否|需要|要|需)?/,
+    /(?:免票|免费入场|免費入場|免费|免費|[买買]票|[购購]票|付[费費]|付多少[钱錢]?|票[价價]是多少)/,
+    /(?:[，,]?(?:和|[并並]|[还還]能)(?:[领領]取?|拿到)(?:免[费費])?地[图圖])?[吗嗎呢]?[？?。]?$/,
+  ].map(part => part.source).join(''), 'u'));
+  const english = query.match(new RegExp([
+    /^(?:(?:can|does|is|what does|how much (?:does|must)) )?(?:(?:a|an|the|my) )?/,
+    /(?:(?:child|visitor|kid) aged? (\d{1,2})(?: years?(?: old)?)?|(\d{1,2})[ -]years?[ -]old(?: (?:child|visitor|kid))?) /,
+    /(?:enter (?:for )?free|(?:admitted )?free|pay(?: for (?:a ticket|admission))?|need a ticket)/,
+    /(?: on (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))?/,
+    /(?: and (?:get|receive) a (?:free )?(?:pocket )?map)?[?.]?(?: cite both rules(?: in chinese)?\.?)?$/,
+  ].map(part => part.source).join(''), 'i'));
+  const stated = chinese?.[1] ?? english?.[1] ?? english?.[2];
+  if (!stated) return '';
+  const years = Number(stated);
   const boundary = source.match(/(?:children|kids)\s+under\s+(\d{1,2})\s+enter\s+free\b|未[满滿]\s*(\d{1,2})\s*[岁歲](?:的)?(?:儿童|兒童)?(?:免票|免费入场|免費入場)/i);
-  // 裸数字可能指月龄、年龄范围或多人。只对单个明确的周岁提问给出纠正。
-  const numbers = question.match(/\d+/g);
-  if (numbers?.length !== 1 || numbers[0]!.length > 2 ||
-      /\b(?:months?|mos?|weeks?|wks?|days?|hours?|half|under|over|younger|older|almost|about|at least|up to)\b/i.test(question) ||
-      /[个個]月|[月周週][龄齡]|未[满滿]|[以之][上下]|以[内內]|不到|[岁歲]半/.test(question) ||
-      /\b(?:unless|except|discounts?|teenagers?|youth|excluding)\b|(?<!\d)\d+\s*(?:[-–—]|through|to)\s*\d+/i.test(source)) return '';
-  // 中文只接受直接陈述周岁的主语，不能从“快到”“还没满”等叙述推断实岁。
-  if (age[3] && !/^(?:请问|請問)?[，, ]*(?:我[家們们的]*|这[名个個]|這[名個]|一[名个個])?(?:孩子|儿童|兒童|小孩|小朋友|游客|遊客|儿子|兒子|女儿|女兒)?(?:今年|现在|現在|年龄为|年齡為|已满|已滿|刚满|剛滿)?$/u.test(
-      question.slice(0, age.index).trim())) return '';
-  if (age[3] && !/^(?:[，,。?？ ]|的|能|可|免|需|要|入|票|孩子|儿童|兒童|小孩|是否|可以|$)/u.test(
-      question.slice((age.index ?? 0) + age[0].length))) return '';
-  if (!age[3]) {
-    const prefix = question.slice(0, age.index).trimStart();
-    const suffix = question.slice((age.index ?? 0) + age[0].length).trim();
-    if (!/^(?:(?:can|does|do|will|is|are|may|should|must|would|could)\s+)?(?:(?:my|our|a|an|the|this)\s+)?(?:(?:child|children|kids?|visitors?|guests?|son|daughter)\s+)?$/i.test(prefix) ||
-        !/^(?:(?:child|visitor|kid|guest) )?(?:enter|get|qualify|need|pay|buy|free|admitted|eligible|allowed)\b/i.test(suffix)) return '';
-  }
-  const years = Number(age[1] || age[2] || age[3]);
   if (!boundary || years < Number(boundary[1] || boundary[2]) || years >= 18) return '';
   const rate = source.match(/[$£€¥]\s*(\d+[.,]\d+|\d+)\s*(?:per|an?)\s+adult\b|成人票[价價]?[为為]?(?:\s*[¥￥]\s*|\s*)(\d+[.,]\d+|\d+)/i);
   if (!rate) return '';

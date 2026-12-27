@@ -120,6 +120,19 @@ function passageTranslator(t) {
   };
 }
 
+test('Android 不把跨标签的通行条件改写成设施', t => {
+  for (const tag of ['strong', 'span']) {
+    const {w, capture} = openPage(t, '<p>The museum map shows accessible exits <' + tag +
+        '>in your access zone.</' + tag + '></p><p>For registered users, <' + tag +
+        '>the museum map shows accessible exits.</' + tag + '></p><p>The museum has accessible exits.</p>');
+    assert.equal(capture('split').length, 5);
+    assert.equal(w.aegisPageTranslation.apply('split', ['可进入的出口', '在所选区域。', '对注册用户，',
+        '可进入的出口。', '可进入的出口。'], 'zh-CN'), true);
+    assert.deepEqual(Array.from(w.document.querySelectorAll('p'), p => p.textContent.trim()),
+      ['可进入的出口 在所选区域。', '对注册用户， 可进入的出口。', '无障碍出口。']);
+  }
+});
+
 test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金额、区间和排除语义', t => {
   const translated = passageTranslator(t);
   const article = 'Tickets cost $18.50 per adult. Children under 12 enter free.';

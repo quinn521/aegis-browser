@@ -187,7 +187,12 @@ for (const ambiguous of ['Can a child not yet aged 12 enter free?', 'Can a child
                           'Can a child aged 12 or younger enter free?', '未满12岁的儿童能免票吗？',
                           '12岁和8个月的孩子都免票吗？', '112岁是否免票？', '孩子还没满12岁，能免票吗？',
                           '孩子快到12岁，免票吗？', '孩子过两天才到12岁可以免票吗？']) {
-  assert.equal(verify(ambiguous, sourceText, 'A ticket costs $23.75.'), '', ambiguous);
+  assert.equal(verify(ambiguous, sourceText, 'The child pays $23.75.'), '', ambiguous);
+}
+for (const question of ['孩子12岁，陪同家长的门票多少钱？', '12岁的生日还没到，孩子能免票吗？我带他去一共需付多少钱？',
+                        'Can a child aged 12 enter free and how much does the parent pay?',
+                        '孩子12岁，我和他两个人要付多少钱？']) {
+  assert.equal(verify(question, sourceText, '孩子未满12岁，可免票。需付23.75美元。'), '', question);
 }
 assert.match(verify('孩子12岁，能免票吗？', sourceText, '应付23.75美元。'), /该年龄票价未说明/);
 assert.equal(verify('孩子还没满12岁，能免票吗？', sourceText, '可以，未满12岁免票。票价 $23.75 是成人价。'), '');

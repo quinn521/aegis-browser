@@ -403,6 +403,13 @@ final class InterfaceRegressionTests: XCTestCase {
     }
 
     func testVenueTranslationPreservesPermissionAndEligibilityQualifiers() {
+        // WebKit 会把 strong 和 span 内的限定词分成独立文本节点。
+        let segments = ["The museum map shows accessible exits", "in your access zone.",
+                        "For registered users,", "the museum map shows accessible exits.", "The museum has accessible exits."]
+        for index in [0, 3, 4] {
+            XCTAssertEqual(PageTranslationView.venueTranslation("可进入的出口", segments: segments, at: index, traditional: false),
+                           index == 4 ? "无障碍出口" : "可进入的出口", "index \(index)")
+        }
         for (source, text) in [
             ("Your wristband color determines the accessible exits at the museum.", "您的手环颜色决定可进入的出口。"),
             ("Your wristband color determines the accessible exits at the museum.", "可進入的出口"),
