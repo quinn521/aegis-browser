@@ -394,6 +394,37 @@ class ReleaseTest < ReleaseFixture
     assert_equal 'github-draft', request(destination: 'github-draft', tag: 'candidate/ios/3.2-release.69').destination
   end
 
+  def test_github_draft_request_rejects_non_canonical_repository
+    error = assert_raises(AegisRelease::Error) do
+      AegisRelease::Request.new(
+        'ios',
+        {
+          profile: 'alpha',
+          destination: 'github-draft',
+          tag: 'candidate/ios/1.0.0-alpha.1',
+          version: '1.0.0',
+          build: '1',
+          repository: 'quinn521/aegis-browser',
+        },
+        root: @root,
+      )
+    end
+    assert_match(/canonical upstream/i, error.message)
+    canonical = AegisRelease::Request.new(
+      'ios',
+      {
+        profile: 'alpha',
+        destination: 'github-draft',
+        tag: 'candidate/ios/1.0.0-alpha.1',
+        version: '1.0.0',
+        build: '1',
+        repository: 'gcsagroup/aegis-browser',
+      },
+      root: @root,
+    )
+    assert_equal 'gcsagroup/aegis-browser', canonical.repository
+  end
+
   def test_candidate_namespace_and_input_injection_are_rejected
     ['v2.2.0.144', 'candidate/ios/../main', 'candidate/android/x', 'candidate/ios/x;touch x'].each do |tag|
       assert_raises(AegisRelease::Error) { request(destination: 'github-draft', tag: tag) }

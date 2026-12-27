@@ -9,6 +9,7 @@
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/strings/string_split.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
 #include "chrome/browser/ui/webui/aegis/link_session.h"
@@ -151,7 +152,14 @@ class LoginReturn : public content::WebContentsObserver,
         if ((nav->IsErrorPage() && login_page) || RedirectedToPortalHome(*nav)) {
           // 入口失败与成功回执核验失败不同，不能据此提交凭据或完成登录。
           submitted_here_ = false;
+#if BUILDFLAG(IS_ANDROID)
+          // Android 没有桌面 account.html 恢复页，回到原生账号页重新发起。
+          web_contents()->GetController().LoadURL(
+              GURL(aegis::link::kAndroidAccountPage), content::Referrer(),
+              ui::PAGE_TRANSITION_AUTO_BOOKMARK, {});
+#else
           ShowRecovery(aegis::link::kLoginUnavailablePage);
+#endif
           return;
         }
       } else if (IsPortalForm(url)) {
@@ -160,7 +168,11 @@ class LoginReturn : public content::WebContentsObserver,
     }
     if (!login_page && url != Portal().Resolve("/account") &&
         url.GetWithoutRef() != GURL(aegis::link::kPage) &&
+#if BUILDFLAG(IS_ANDROID)
+        url.GetWithoutRef() != GURL(aegis::link::kAndroidSettingsPage)) {
+#else
         url.GetWithoutRef() != GURL(aegis::link::kSettingsPage)) {
+#endif
       submitted_here_ = false;
       completed_ = false;
     }
@@ -284,7 +296,14 @@ class LoginReturn : public content::WebContentsObserver,
     if (code == 401 || code == 403 || data)
       aegis::link::ClearSession(profile);
     completed_ = true;
+#if BUILDFLAG(IS_ANDROID)
+    // Android 回到原生账号页；页内状态仍可取回本次失败的登录回执。
+    tab->GetController().LoadURL(GURL(aegis::link::kAndroidAccountPage),
+                                 content::Referrer(),
+                                 ui::PAGE_TRANSITION_AUTO_BOOKMARK, {});
+#else
     ShowRecovery(aegis::link::kLoginRecoveryPage);
+#endif
   }
 
   friend class content::WebContentsUserData<LoginReturn>;

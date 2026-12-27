@@ -209,7 +209,18 @@ def stage_package(inputs, output, distribution, public_key, version, serial=None
         staged = stage / 'Aegis Browser.app'
         run('ditto', '-x', '-k', archive, stage)
         sparkle.verify_product(sparkle.read_app(staged), version, serial)
-        packager.install_macos(staged, ROOT)
+        source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
+        source_binding = packager.verify_product_repository(
+            ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+            allow_unverified=False,
+        )
+        release_args = ROOT / 'apps/browser/args/aegis-release.gn'
+        packager.install_macos(
+            staged, ROOT,
+            source_binding=source_binding,
+            source_commit=os.environ['GITHUB_SHA'],
+            **packager.release_notice_flags(release_args),
+        )
         sparkle.embed(staged, distribution, public_key, None)
         info = sparkle.read_app(staged)
         bundle = sparkle.verify_product(info, version, serial, stamped=True)
@@ -220,8 +231,8 @@ def stage_package(inputs, output, distribution, public_key, version, serial=None
         keychain = os.environ['AEGIS_MACOS_SIGNING_KEYCHAIN']
         entitlements = {role: str(inputs / f'{role}.plist') for role in ('app', 'renderer', 'gpu')}
         with packager.touch_id_entitlements(staged, entitlements, os.environ, scratch) as signed_entitlements:
-            for command in packager.sign_plan(staged, identity_name, keychain, True, signed_entitlements, fingerprint):
-                run(*command)
+            commands = packager.sign_plan(staged, identity_name, keychain, True, signed_entitlements, fingerprint)
+            packager.run_sign_commands(staged, commands, lambda command: run(*command), ROOT)
         run('codesign', '--verify', '--deep', '--strict', '--test-requirement', requirement, staged)
         archive = scratch / 'app.zip'
         run('ditto', '-c', '-k', '--keepParent', staged, archive)
@@ -251,7 +262,18 @@ def stage_ad_hoc(inputs, output, version, serial=None):
         staged = stage / 'Aegis Browser.app'
         run('ditto', '-x', '-k', archive, stage)
         sparkle.verify_product(sparkle.read_app(staged), version, serial)
-        packager.install_macos(staged, ROOT)
+        source_repository = os.environ.get('GITHUB_REPOSITORY') or REPOSITORY
+        source_binding = packager.verify_product_repository(
+            ROOT, os.environ['GITHUB_SHA'], source_repository, os.environ,
+            allow_unverified=False,
+        )
+        release_args = ROOT / 'apps/browser/args/aegis-release.gn'
+        packager.install_macos(
+            staged, ROOT,
+            source_binding=source_binding,
+            source_commit=os.environ['GITHUB_SHA'],
+            **packager.release_notice_flags(release_args),
+        )
         sparkle.stamp_app(staged)
         info = sparkle.read_app(staged)
         bundle = sparkle.verify_product(info, version, serial, stamped=True)

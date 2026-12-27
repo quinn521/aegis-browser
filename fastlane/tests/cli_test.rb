@@ -73,6 +73,19 @@ class IosReleaseCliTest < Minitest::Test
     assert_match(/tag.*identity|tag.*profile/i, error)
   end
 
+  def test_draft_repository_rejects_fork_and_accepts_canonical_upstream
+    _text, error, status = cli('ios', 'plan', '--profile', 'alpha', '--version', '1.0.0', '--build', '6',
+                               '--destination', 'github-draft', '--tag', 'candidate/ios/1.0.0-alpha.6',
+                               '--repository', 'quinn521/aegis-browser')
+    refute status.success?
+    assert_match(/canonical upstream/i, error)
+    text, ok_error, ok_status = cli('ios', 'plan', '--profile', 'alpha', '--version', '1.0.0', '--build', '6',
+                                    '--destination', 'github-draft', '--tag', 'candidate/ios/1.0.0-alpha.6',
+                                    '--repository', 'gcsagroup/aegis-browser')
+    assert ok_status.success?, ok_error
+    assert_equal 'gcsagroup/aegis-browser', JSON.parse(text).fetch('repository')
+  end
+
   def test_path_traversal_run_id_is_rejected
     _text, error, status = cli('ios', 'plan', '--profile', 'beta', '--run-id', '../escape')
     refute status.success?

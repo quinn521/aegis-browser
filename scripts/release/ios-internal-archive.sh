@@ -8,6 +8,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
+if [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_REPOSITORY:-}" != gcsagroup/aegis-browser ]]; then
+  printf 'iOS internal alpha archive in Actions is limited to canonical upstream.\n' >&2
+  exit 2
+fi
+
 identity="$(ruby scripts/release/ios-project-version.rb "$ROOT")"
 read -r native_version native_build <<< "$identity"
 VERSION="${1:-$native_version}"

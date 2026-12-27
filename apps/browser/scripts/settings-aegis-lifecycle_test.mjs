@@ -109,15 +109,88 @@ function moduleFrom(name, dependencies = {}, globals = {}) {
   return exports;
 }
 const catalog = moduleFrom('aegis_page/settings_catalog.ts');
-const routesFor = (locale, windows, service) => catalog.settingsCatalog(locale, path =>
-  !(windows ? path === '/aegisNetwork' : path === '/aegisProxy') &&
-  !(service ? path === '/aegisExperiments' || path.endsWith('#enable') : path.endsWith('#vision')));
+
+// 使用 Chromium 实际的路由注册、资料限制和侧栏/抽屉共用的菜单类。
+function settingsMenu({locale, refresh, general = true, windows = true, service = false, link = true, extensions = true}) {
+  const flags = {aegisLinkAvailable: link, aegisProxyAvailable: windows, showPeopleSettings: true,
+    aegisAssistantRuntime: service, aegisAgentAvailable: !service, showAiPage: true};
+  const loadTimeData = {
+    getString: key => ({aegisLocale: locale, settingsRefresh2026: refresh ? 'enabled' : ''})[key] ?? '',
+    getBoolean: key => flags[key] ?? false,
+  };
+  const dependencies = {
+    'chrome://resources/js/assert.js': {assert},
+    'chrome://resources/lit/v3_0/lit.rollup.js': {dedupingMixin: fn => fn, CrLitElement: class {}},
+    'chrome://resources/polymer/v3_0/polymer/polymer_bundled.min.js': {dedupingMixin: fn => fn, PolymerElement: class {}},
+    './i18n_setup.js': {loadTimeData},
+  };
+  const window = Object.assign(new EventTarget(), {history: {pushState() {}}});
+  const router = moduleFrom('router.ts', dependencies, {
+    window, document: {}, chrome: {metricsPrivate: {recordSparseValueWithPersistentHash() {}}},
+  });
+  const route = moduleFrom('route.ts', {
+    ...dependencies, './router.js': router, './page_visibility.js': {pageVisibility: {general, extensions}},
+    './aegis_page/settings_catalog.js': catalog,
+  }, {window});
+  const imports = {
+    ...dependencies, '../router.js': router, '../route.js': route, '../i18n_setup.js': {loadTimeData},
+    '../metrics_browser_proxy.js': {MetricsBrowserProxyImpl: {
+      getInstance: () => ({recordSettingsNavCategoryClicked() {}, recordAction() {}}),
+    }},
+  };
+  const globals = {customElements: {define() {}}, history: {state: null}, location: {pathname: '/aegisDownloads'}};
+  const {SettingsMenuElement} = moduleFrom('settings_menu/settings_menu.ts', imports, globals);
+  const {SettingsAegisPageElement} = moduleFrom('aegis_page/aegis_page.ts', imports, globals);
+  const instance = router.Router.getInstance();
+  const menu = new SettingsMenuElement();
+  const drawer = new SettingsMenuElement();
+  for (const element of [menu, drawer]) {
+    element.$ = {menu: {}};
+    instance.addObserver(element);
+  }
+  return {menu, drawer, router: instance, entries: route.getSettingsCatalog(),
+    back: new SettingsAegisPageElement().backPath_('downloads')};
+}
+
+test('刷新版常规设置在侧栏和抽屉可见，搜索旧设置和下载增强返回均使用实际路由', () => {
+  const legacy = ['/downloads', '/onStartup', '/defaultBrowser', '/system', '/reset'];
+  for (const [locale, title] of [['zh-CN', '常规'], ['zh-TW', '一般'], ['en-US', 'General']]) {
+    const {menu, drawer, router, entries, back} = settingsMenu({locale, refresh: true});
+    const general = menu.categories_.filter(row => row.path === '/general');
+    assert.equal(general.length, 1);
+    assert.equal(general[0].primary, true);
+    assert.equal(general[0].title, title);
+    assert.equal(general[0].icon, 'cr:settings-filled');
+    assert.equal(menu.categories_.find(row => row.path === '/aegisDownloads').group, title);
+    drawer.onIronActivate_({detail: {selected: general[0].path}});
+    assert.equal(router.currentRoute, router.getRoutes().GENERAL);
+    assert.equal(menu.$.menu.selected, '/general');
+    assert.equal(drawer.$.menu.selected, '/general');
+    assert.equal(menu.activeGroup_, title);
+    assert.equal(catalog.matchingSettings(entries, '').length, 9);
+    assert.equal(back, '/general');
+    assert.ok(!entries.some(row => legacy.includes(row.path)));
+    for (const query of [title, '下载位置', '啟動時', 'Default browser', 'System settings', 'Reset settings']) {
+      assert.deepEqual(catalog.matchingSettings(entries, query).map(row => row.path), ['/general'], query);
+    }
+  }
+  const restricted = settingsMenu({locale: 'en-US', refresh: true, general: false});
+  assert.ok(!restricted.entries.some(row => row.path === '/general' || legacy.includes(row.path)));
+  assert.ok(restricted.menu.categories_.some(row => row.path === '/aegisDownloads' && row.primary));
+  assert.equal(restricted.back, '');
+  const original = settingsMenu({locale: 'en-US', refresh: false});
+  assert.ok(!original.entries.some(row => row.path === '/general'));
+  for (const path of legacy) assert.ok(original.menu.categories_.some(row => row.path === path), path);
+  assert.equal(original.back, '/downloads');
+});
+
 for (const locale of ['zh-CN', 'zh-TW', 'en-US']) for (const windows of [true, false]) {
-  for (const service of [true, false]) {
-    test([locale, windows ? 'Windows' : 'Mac', service ? '服务版' : '普通版'].join(' '), () => {
-      const list = routesFor(locale, windows, service);
+  for (const service of [true, false]) for (const refresh of [false, true]) {
+    test([locale, windows ? 'Windows' : 'Mac', service ? '服务版' : '普通版', refresh ? '刷新版' : '旧版'].join(' '), () => {
+      const {entries: list} = settingsMenu({locale, windows, service, refresh});
       const find = q => catalog.matchingSettings(list, q).map(item => item.path);
       assert.equal(find('').length, 9);
+      assert.equal(find('')[6], refresh ? '/general' : '/downloads');
       assert.equal(new Set(list.map(item => item.id)).size, list.length);
       assert.deepEqual(find('磁力'), ['chrome://downloads/#magnet', '/aegisDownloads#bt']);
       assert.deepEqual(find('magnet'), ['chrome://downloads/#magnet', '/aegisDownloads#bt']);
@@ -142,10 +215,10 @@ for (const locale of ['zh-CN', 'zh-TW', 'en-US']) for (const windows of [true, f
 }
 
 test('受限资料隐藏未注册入口，浏览器原有选项仍可按地址进入', () => {
-  const list = catalog.settingsCatalog('zh-CN', path => !['/aegisLink','/aegisProxy','/aegisNetwork','chrome://extensions'].includes(path));
+  const {entries: list} = settingsMenu({locale: 'zh-CN', refresh: false, link: false, windows: false, extensions: false});
   const paths = new Set(list.map(item => item.path));
   for (const path of ['/people','/autofill','/privacy','/performance','/ai','/appearance','/search','/defaultBrowser','/onStartup','/languages','/downloads','/accessibility','/system','/reset','/help']) assert.ok(paths.has(path), path);
-  for (const path of ['/aegisLink','/aegisProxy','/aegisNetwork','chrome://extensions']) assert.ok(!paths.has(path), path);
+  for (const path of ['/general','/aegisLink','/aegisProxy','/aegisNetwork','chrome://extensions']) assert.ok(!paths.has(path), path);
 });
 
 const {initializeAssistantModels} = moduleFrom('aegis_page/assistant_models.ts');

@@ -211,6 +211,10 @@ public struct AccessOverseasCatalogue: Sendable {
             return positive.contains(host) && !isExcluded(host)
         }
 
+        public func excludes(_ host: String) -> Bool {
+            isExcluded(host.lowercased())
+        }
+
         private func isExcluded(_ host: String) -> Bool {
             negative.contains(host) || keywords.contains(where: { host.contains($0) })
         }
@@ -459,6 +463,11 @@ public struct AccessOverseasCatalogue: Sendable {
         case .categories(let categories):
             return categories.contains { hosts[$0]?.contains(host) == true }
         }
+    }
+
+    public func excludes(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        return exclusions.contains(normalized) || exclusionKeywords.contains { normalized.contains($0) }
     }
 
     public static func eligibleHost(_ url: URL) -> String? {

@@ -1190,6 +1190,17 @@
       ],
       "additionalChecks": "用两个受控站点核对主文档、专用和共享 Worker、Service Worker 的语言与浏览器标识。分别检查同站重定向和跨站恢复，切换普通与隐私资料并清除例外。",
       "androidAcceptance": "先在隔离模拟器上运行 verify-worker-site-headers.py，再在 ARM64 真机上独立复验站点例外、跨站恢复和隐私资料隔离。"
+    },
+    {
+      "id": "android-access-options-admission",
+      "name": "Android 普通产物拒绝 Access Options",
+      "platforms": [
+        "android-arm64"
+      ],
+      "sourceRegressionTests": [
+        "apps/browser/scripts/android-build-profile_test.sh"
+      ],
+      "additionalChecks": "在隔离设备安装本次普通 APK，记录 APK SHA-256。打开普通 HTTP(S) 标签及浏览器菜单，确认标准菜单项已出现，同时核对 Access Options 行和对话框均未显示。保存实际菜单快照及设备日志。内部 Alpha 和 DEV 的专用测试 APK 单独记录。"
     }
   ]
 }

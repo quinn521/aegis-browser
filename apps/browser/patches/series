@@ -894,3 +894,14 @@
 0894-validate-question-and-translation-controls.patch
 0895-align-question-review-reading-and-translation.patch
 0896-verify-admission-and-unify-reader-and-sources.patch
+0897-backflow-desktop-access-account-and-routing.patch
+0898-backflow-webui-capacity-and-build-fixes.patch
+0899-fix-access-live-portal-directional-quota.patch
+0900-fix-macos-rfh-policy-container-before-must-block.patch
+0901-fix-macos-startup-account-session-restore.patch
+0902-localize-offline-file-reader.patch
+0903-bound-file-reader-search-highlights.patch
+0904-align-text-pagination-and-search-state.patch
+0905-preserve-local-mode-recovery.patch
+0906-fix-windows-strict-site-binding-and-websocket-route.patch
+0907-restore-refreshed-general-settings.patch

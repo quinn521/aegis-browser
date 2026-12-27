@@ -2,6 +2,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+lock_registered_checkout_for_change desktop-output
 ensure_depot_tools_on_path
 
 SRC="$CHROMIUM_ROOT/src"

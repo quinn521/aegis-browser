@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - promote/ios-access-closed-loop-2cd7
   workflow_dispatch:
     inputs:
       operation:
@@ -180,7 +179,7 @@ jobs:
           python3 -B -m unittest scripts/release/test_macos_dmg.py scripts/release/test_macos_stable_matrix.py scripts/release/test_macos_developer_id.py scripts/release/test_macos_stable.py
           bash scripts/release/macos-access-tests.sh
   admission:
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.repository == 'quinn521/aegis-browser' || github.repository == 'gcsagroup/aegis-browser') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'gcsagroup/aegis-browser' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -213,11 +212,37 @@ jobs:
           AEGIS_MACOS_APP_ROOT: ${{ vars.AEGIS_MACOS_APP_ROOT }}
           AEGIS_MACOS_DEVELOPER_ID: ${{ vars.AEGIS_MACOS_DEVELOPER_ID }}
         run: python3 scripts/release/macos-dmg.py plan
+  fork-access-admission:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'quinn521/aegis-browser' && inputs.operation == 'Access tests' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      attempt: ${{ steps.admit.outputs.attempt }}
+      runner: ${{ steps.admit.outputs.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22.23.1
+      - id: admit
+        name: Require fork Admin and resolve Access test runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_OPERATION: ${{ inputs.operation }}
+          AEGIS_MACOS_RUNNER_LABEL: ${{ vars.AEGIS_MACOS_RUNNER_LABEL }}
+          AEGIS_IOS_RUNNER_LABEL: ${{ vars.AEGIS_IOS_RUNNER_LABEL }}
+        run: |
+          node scripts/ci/macos-operator.mjs --context access-test
+          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
   access-tests:
     name: access-tests
-    needs: admission
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation != 'Rebuild DMG' }}
-    runs-on: ${{ fromJSON(needs.admission.outputs.runner) }}
+    needs:
+      - admission
+      - fork-access-admission
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && ((github.repository == 'gcsagroup/aegis-browser' && needs.admission.result == 'success' && inputs.operation != 'Rebuild DMG') || (github.repository == 'quinn521/aegis-browser' && needs.fork-access-admission.result == 'success' && inputs.operation == 'Access tests' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && needs.fork-access-admission.outputs.attempt == github.run_attempt)) }}
+    runs-on: ${{ fromJSON(github.repository == 'gcsagroup/aegis-browser' && needs.admission.result == 'success' && needs.admission.outputs.runner || github.repository == 'quinn521/aegis-browser' && needs.fork-access-admission.result == 'success' && needs.fork-access-admission.outputs.runner) }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -233,7 +258,7 @@ jobs:
     needs:
       - admission
       - access-tests
-    if: ${{ github.event_name == 'workflow_dispatch' && needs.admission.outputs.operation == 'package' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.repository == 'gcsagroup/aegis-browser' && needs.admission.result == 'success' && needs.access-tests.result == 'success' && needs.admission.outputs.operation == 'package' }}
     runs-on: ${{ fromJSON(needs.admission.outputs.runner) }}
     timeout-minutes: 40
     env:
@@ -288,7 +313,7 @@ jobs:
     needs:
       - admission
       - access-tests
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && (inputs.operation == 'Internal DMG' || inputs.operation == 'Rebuild DMG') && needs.admission.result == 'success' && (needs.access-tests.result == 'success' || (inputs.operation == 'Rebuild DMG' && needs.access-tests.result == 'skipped')) }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && github.repository == 'gcsagroup/aegis-browser' && (inputs.operation == 'Internal DMG' || inputs.operation == 'Rebuild DMG') && needs.admission.result == 'success' && (needs.access-tests.result == 'success' || (inputs.operation == 'Rebuild DMG' && needs.access-tests.result == 'skipped')) }}
     runs-on: ${{ fromJSON(needs.admission.outputs.runner) }}
     timeout-minutes: 360
     steps:
@@ -301,6 +326,7 @@ jobs:
           MACOS_PRODUCT_CHECKOUT: ${{ inputs.product_checkout }}
           MACOS_EXPECTED_SOURCE_SHA: ${{ inputs.product_sha }}
           AEGIS_MACOS_APP_ROOT: ${{ vars.AEGIS_MACOS_APP_ROOT }}
+          AEGIS_MACOS_RUNNER_LABEL: ${{ vars.AEGIS_MACOS_RUNNER_LABEL }}
           AEGIS_IOS_RUNNER_LABEL: ${{ vars.AEGIS_IOS_RUNNER_LABEL }}
           MACOS_SIGNING_MODE: ad-hoc
           MACOS_OUTPUT_DIR: ${{ runner.temp }}/aegis-macos-internal-${{ inputs.version }}
@@ -308,6 +334,7 @@ jobs:
       - name: Rebuild GCSA Aegis.app and ad-hoc sign the DMG
         if: ${{ inputs.operation == 'Rebuild DMG' }}
         env:
+          AEGIS_MACOS_RUNNER_LABEL: ${{ vars.AEGIS_MACOS_RUNNER_LABEL }}
           AEGIS_IOS_RUNNER_LABEL: ${{ vars.AEGIS_IOS_RUNNER_LABEL }}
           MACOS_SIGNING_MODE: ad-hoc
           MACOS_OUTPUT_DIR: ${{ runner.temp }}/aegis-macos-internal-${{ inputs.version }}

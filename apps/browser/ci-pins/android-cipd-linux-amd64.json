@@ -1,0 +1,234 @@
+{
+  "chromiumCommit": "320e043c27115e490236803d38a3bac84239eff5",
+  "depsBlob": "28fd564cb21d0747a8b448ce59fb72045f32912d",
+  "dawn": {
+    "revision": "0538bada48babf48af3401c0a34706536fd46a3d",
+    "depsBlob": "e7c87600bed74a02c153e1fbc0d430fe9386fb92"
+  },
+  "packages": {
+    "src/buildtools/linux64": [
+      {
+        "package": "gn/gn/linux-amd64",
+        "instance_id": "I642wOTxGB-buTaLNbPpCmN_bRFdDuAkKjFK2MXID1QC",
+        "version": "git_revision:4df39f484f1f49f5c7f6264adc88d27811cb7b00"
+      }
+    ],
+    "src/buildtools/third_party/mold/cipd": [
+      {
+        "package": "chromium/buildtools/third_party/mold/mold",
+        "instance_id": "w9QqZ-oP3GovA-zjOawYzb5yca-t47GbT-ejPa0BQmYC",
+        "version": "w9QqZ-oP3GovA-zjOawYzb5yca-t47GbT-ejPa0BQmYC"
+      }
+    ],
+    "src/third_party/android_build_tools/aapt2/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/aapt2/linux-amd64",
+        "instance_id": "3QZbwhOz0e3No-tlEKN5ClVTMPBO0S7TvL5PTVmepJEC",
+        "version": "version:2@9.6.0-alpha01-16666295"
+      }
+    ],
+    "src/third_party/android_build_tools/bazel_tools/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/bazel_tools/linux-amd64",
+        "instance_id": "WRpKnIedqlfgdR_eJAN0j_Wv5-3V-BExzakHQMyJZCAC",
+        "version": "version:2@7.4.1"
+      }
+    ],
+    "src/third_party/android_build_tools/bundletool/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/bundletool",
+        "instance_id": "7Vo6ZzIxIaC51ATTBlo_KUkgxJCmmGmXAijlVkXUTpAC",
+        "version": "7Vo6ZzIxIaC51ATTBlo_KUkgxJCmmGmXAijlVkXUTpAC"
+      }
+    ],
+    "src/third_party/android_build_tools/error_prone/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/error_prone",
+        "instance_id": "c93kLThXuMwTaLjHOeXxMVfLXQMwJVmEvH008CA_O9MC",
+        "version": "c93kLThXuMwTaLjHOeXxMVfLXQMwJVmEvH008CA_O9MC"
+      }
+    ],
+    "src/third_party/android_build_tools/error_prone_javac/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/error_prone_javac",
+        "instance_id": "7EcHxlEXEaLRWEyHIAxf0ouPjkmN1Od6jkutuo0sfBIC",
+        "version": "7EcHxlEXEaLRWEyHIAxf0ouPjkmN1Od6jkutuo0sfBIC"
+      }
+    ],
+    "src/third_party/android_build_tools/lint/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/lint",
+        "instance_id": "qGUQ2eyPKmS76AX1fyzzNpV3waj9XWu7RCere0uQoFUC",
+        "version": "qGUQ2eyPKmS76AX1fyzzNpV3waj9XWu7RCere0uQoFUC"
+      }
+    ],
+    "src/third_party/android_build_tools/manifest_merger/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/manifest_merger",
+        "instance_id": "r210EZVHGOLD6PgqyMpRe9DHMckVbi4c15VXmfQaLskC",
+        "version": "r210EZVHGOLD6PgqyMpRe9DHMckVbi4c15VXmfQaLskC"
+      }
+    ],
+    "src/third_party/android_build_tools/protoc/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/protoc/linux-amd64",
+        "instance_id": "BbpIii59vinz2WQrpbGQP7lFV2NK9kEl9qVo3kydMfEC",
+        "version": "version:2@v35.1"
+      }
+    ],
+    "src/third_party/android_build_tools/signflinger/cipd": [
+      {
+        "package": "chromium/third_party/android_build_tools/signflinger",
+        "instance_id": "sR382zqUwar3urYhP_Zf4n9TGzyuJQRGJznAtGCSGOUC",
+        "version": "sR382zqUwar3urYhP_Zf4n9TGzyuJQRGJznAtGCSGOUC"
+      }
+    ],
+    "src/third_party/android_deps/cipd": [
+      {
+        "package": "chromium/third_party/android_deps/autorolled",
+        "instance_id": "jlZgo06Pz5zh0Rcw53Wb8Xg7EIEn7OU4LZVkRuQGcscC",
+        "version": "jlZgo06Pz5zh0Rcw53Wb8Xg7EIEn7OU4LZVkRuQGcscC"
+      }
+    ],
+    "src/third_party/android_sdk/public": [
+      {
+        "package": "chromium/third_party/android_sdk/public/build-tools/37.0.0/linux",
+        "instance_id": "0APHeRHqxK3rBanZD9sBQUDDuIj-CoTmOovgyE-J9KIC",
+        "version": "version_37.0.0"
+      },
+      {
+        "package": "chromium/third_party/android_sdk/public/cmdline-tools/linux",
+        "instance_id": "wHWB9RnuqfRvgikpCf-UwlPHuGRuBzvxzVBMQI0tHtEC",
+        "version": "version:23.0.0"
+      },
+      {
+        "package": "chromium/third_party/android_sdk/public/emulator",
+        "instance_id": "9lGp8nTUCRRWGMnI_96HcKfzjnxEJKUcfvfwmA3wXNkC",
+        "version": "9lGp8nTUCRRWGMnI_96HcKfzjnxEJKUcfvfwmA3wXNkC"
+      },
+      {
+        "package": "chromium/third_party/android_sdk/public/platform-tools",
+        "instance_id": "qTD9QdBlBf3dyHsN1lJ0RH6AhHxR42Hmg2Ih-Vj4zIEC",
+        "version": "qTD9QdBlBf3dyHsN1lJ0RH6AhHxR42Hmg2Ih-Vj4zIEC"
+      },
+      {
+        "package": "chromium/third_party/android_sdk/public/platforms/android-37.2",
+        "instance_id": "AAswZ5rZBFDhMaH4QbKPmVtP4vnjiNUW_zPhdWvNe6wC",
+        "version": "AAswZ5rZBFDhMaH4QbKPmVtP4vnjiNUW_zPhdWvNe6wC"
+      }
+    ],
+    "src/third_party/android_system_sdk/cipd": [
+      {
+        "package": "chromium/third_party/android_system_sdk/public",
+        "instance_id": "QAcOcO9AlzRvhHOaFCxeQAcdO3qiFPwxUHXUIlSbw3kC",
+        "version": "QAcOcO9AlzRvhHOaFCxeQAcdO3qiFPwxUHXUIlSbw3kC"
+      }
+    ],
+    "src/third_party/android_toolchain/ndk": [
+      {
+        "package": "chromium/third_party/android_toolchain/android_toolchain/linux-amd64",
+        "instance_id": "-33zVUIjuaq6ZsJfN7ldhELUrkVuY1knWj8x7E500i0C",
+        "version": "version:2@30.0.16248370"
+      }
+    ],
+    "src/third_party/androidx/cipd": [
+      {
+        "package": "chromium/third_party/androidx",
+        "instance_id": "g_ySK-VqexTbodLujcSCyipjLEK44r1d3KmvmILO9qQC",
+        "version": "g_ySK-VqexTbodLujcSCyipjLEK44r1d3KmvmILO9qQC"
+      }
+    ],
+    "src/third_party/aosp_dalvik/cipd": [
+      {
+        "package": "chromium/third_party/aosp_dalvik/linux-amd64",
+        "instance_id": "rM6HteTn5CdJzMk6TPnhsvxjv83zPBJi8P1qgc7TRUkC",
+        "version": "version:2@13.0.0_r24.cr1"
+      }
+    ],
+    "src/third_party/arcore-android-sdk-client/cipd": [
+      {
+        "package": "chromium/third_party/arcore-android-sdk-client",
+        "instance_id": "gHDxvBRNpM868XTWU9SdfMqtVYTFSvK2tLRAKq4V37wC",
+        "version": "gHDxvBRNpM868XTWU9SdfMqtVYTFSvK2tLRAKq4V37wC"
+      }
+    ],
+    "src/third_party/cpython3/host": [
+      {
+        "package": "infra/3pp/tools/cpython3/linux-amd64",
+        "instance_id": "t7igptFxuJGP2lGu4db_6wyKFMeR-x0LxddFTIydlJsC",
+        "version": "version:3@3.11.9.chromium.38"
+      }
+    ],
+    "src/third_party/dawn/tools/golang/linux-amd64": [
+      {
+        "package": "infra/3pp/tools/go/linux-amd64",
+        "instance_id": "Mf0NcfJEiXdaREt9DByU9IP9spfElIU5qSPjm8QA_-cC",
+        "version": "version:3@1.26.6"
+      }
+    ],
+    "src/third_party/dawn/tools/golang/linux-arm64": [
+      {
+        "package": "infra/3pp/tools/go/linux-arm64",
+        "instance_id": "nDhF1jsIvmuBvWAtRLVtzhs_lQQ8Q1bHmrvLhldyvDMC",
+        "version": "version:3@1.26.6"
+      }
+    ],
+    "src/third_party/gperf/cipd": [
+      {
+        "package": "infra/3pp/tools/gperf/linux-amd64",
+        "instance_id": "SdFRZXXOL0iqj1llLHRtlQIuMc9f2AeWE-Fv1B4BXOEC",
+        "version": "version:3@3.2.chromium.1"
+      }
+    ],
+    "src/third_party/hamcrest/cipd": [
+      {
+        "package": "chromium/third_party/hamcrest",
+        "instance_id": "dBioOAmFJjqAr_DY7dipbXdVfAxUQwjOBNibMPtX8lQC",
+        "version": "dBioOAmFJjqAr_DY7dipbXdVfAxUQwjOBNibMPtX8lQC"
+      }
+    ],
+    "src/third_party/jdk/current": [
+      {
+        "package": "chromium/third_party/jdk/linux-amd64",
+        "instance_id": "yj2y2CRUyPTITv6jaF3KAgJ9Ah_PWcxecMczC6-xnr0C",
+        "version": "version:2@jdk-25.0.5+8.f32c55fd1a.cr0"
+      }
+    ],
+    "src/third_party/kotlinc/current": [
+      {
+        "package": "chromium/third_party/kotlinc",
+        "instance_id": "KONJL1FlbaajWlp8EaVhvWdfCn9vgR-sXxgXdgB5UzwC",
+        "version": "KONJL1FlbaajWlp8EaVhvWdfCn9vgR-sXxgXdgB5UzwC"
+      }
+    ],
+    "src/third_party/ninja": [
+      {
+        "package": "infra/3pp/tools/ninja/linux-amd64",
+        "instance_id": "Px8cwPaaG8_fZ_tsK8dBmx3YEruNDnmvqb-oo1U7UIIC",
+        "version": "version:3@1.12.1.chromium.4"
+      }
+    ],
+    "src/third_party/r8/cipd": [
+      {
+        "package": "chromium/third_party/r8",
+        "instance_id": "_g4PuSmHqDoHr2tisn-rmRfuAht-Aa1hI3YMK8s4AC4C",
+        "version": "_g4PuSmHqDoHr2tisn-rmRfuAht-Aa1hI3YMK8s4AC4C"
+      }
+    ],
+    "src/third_party/turbine/cipd": [
+      {
+        "package": "chromium/third_party/turbine",
+        "instance_id": "b3fPtzl9WgwMPjOjzK9PXT60jVPSU_snUux_tmDvjYUC",
+        "version": "b3fPtzl9WgwMPjOjzK9PXT60jVPSU_snUux_tmDvjYUC"
+      }
+    ],
+    "src/third_party/typescript/linux-amd64/src": [
+      {
+        "package": "chromium/third_party/typescript/linux-amd64",
+        "instance_id": "hIyBmNWGJz0M1vIcZtUlEMJ73s0DlU2azFoMlYlKCnEC",
+        "version": "version:2@7.0.2"
+      }
+    ]
+  },
+  "resolvedVersionsSha256": "f4a5ca0e3974bad987e7b5c3eb059c77651e7323a3d5e05310c60da67243f4b7"
+}

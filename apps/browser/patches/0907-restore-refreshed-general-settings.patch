@@ -1,0 +1,55 @@
+From 3bc80c7bedf0904cf255dcf97cfc27a3dc6a5109 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:22:37 +0800
+Subject: [PATCH] Restore General in the refreshed settings menu and search
+
+Use the registered General route for the native settings consolidated by
+the 2026 refresh. Keep download enhancements in the same menu group
+and resolve its back link against the active route table.
+
+Refs gcsagroup/aegis-browser#359
+---
+ .../resources/settings/aegis_page/aegis_page.ts     |  2 +-
+ .../settings/aegis_page/settings_catalog.ts         | 13 +++++++++++--
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.ts b/chrome/browser/resources/settings/aegis_page/aegis_page.ts
+index 9bc63fac07854118e0d3cff081741f91cd5eaa8d..d053f0a48d886a88bf5378fcf53429b35a62b73b 100644
+--- a/chrome/browser/resources/settings/aegis_page/aegis_page.ts
++++ b/chrome/browser/resources/settings/aegis_page/aegis_page.ts
+@@ -130,7 +130,7 @@ export class SettingsAegisPageElement extends PolymerElement {
+     if (mode === 'ocr') return '/aegisReading';
+     if (mode === 'tools' || mode === 'experiments') return '/aegisAi';
+     if (mode === 'enhancements') return '/aegisScripts';
+-    if (mode === 'downloads') return '/downloads';
++    if (mode === 'downloads') return ['/general', '/downloads'].find(hasRoute) || '';
+     if (mode === 'gestures') return '/appearance';
+     return '';
+   }
+diff --git a/chrome/browser/resources/settings/aegis_page/settings_catalog.ts b/chrome/browser/resources/settings/aegis_page/settings_catalog.ts
+index 6c732a4ba1e9dc51c5b5d057cfae81558ced3923..48b0a5936d499bf997385ca5c2e7c461c03c5b2f 100644
+--- a/chrome/browser/resources/settings/aegis_page/settings_catalog.ts
++++ b/chrome/browser/resources/settings/aegis_page/settings_catalog.ts
+@@ -79,8 +79,17 @@ export function settingsCatalog(locale: string, available: (path: string) => boo
+   add('enhancements', '/aegisEnhancements', '网站增强规则', '網站增強規則', 'Site enhancements', '选取和复制 恢复右键 调试兼容 複製 右鍵 網站規則 copy context menu');
+   add('extensionsLink', 'chrome://extensions', '扩展程序', '擴充功能', 'Extensions');
+ 
+-  section('settings:download', '下载与存储', '下載與儲存', 'Downloads and storage');
+-  add('downloads', '/downloads', '下载与存储', '下載與儲存', 'Downloads and storage', '下载位置 下載位置 文件夹 存储 文件保存 download location folder');
++  // 刷新版把下载等五个原生页面合并到常规设置。下载增强仍是独立子页。
++  if (available('/general')) {
++    section('cr:settings-filled', '常规', '一般', 'General');
++    add('general', '/general', '常规', '一般', 'General',
++        '下载与存储 下載與儲存 下载位置 下載位置 文件夹 文件保存 Downloads and storage download location folder ' +
++        '启动时 啟動時 启动页 啟動頁 On startup 默认浏览器 預設瀏覽器 Default browser ' +
++        '系统设置 系統設定 System settings 系统代理 系統代理 system proxy 重置设置 重設設定 Reset settings');
++  } else {
++    section('settings:download', '下载与存储', '下載與儲存', 'Downloads and storage');
++    add('downloads', '/downloads', '下载与存储', '下載與儲存', 'Downloads and storage', '下载位置 下載位置 文件夹 存储 文件保存 download location folder');
++  }
+   add('parallel', '/aegisDownloads', '下载增强', '下載增強', 'Download enhancements', '并行下载 网络 电量 并发 并行策略 網路 parallel metered battery');
+   add('magnet', 'chrome://downloads/#magnet', '添加磁力链接', '新增磁力連結', 'Add a magnet link', '磁力下载 磁力下載 magnet download', true);
+   add('bt', '/aegisDownloads#bt', 'BT 下载偏好', 'BT 下載偏好', 'BT download preferences', '种子 磁力链接 磁力下载 種子 磁力連結 磁力下載 DHT PEX 限速 上传 下载限制 BitTorrent magnet bandwidth', true);
+-- 
+2.54.0 (Apple Git-157)
+

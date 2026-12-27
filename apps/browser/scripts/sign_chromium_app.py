@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """为本机 Chromium 构建及受控发行构建选择同一张 GCSA Developer ID。"""
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -12,9 +14,109 @@ import tempfile
 
 BROWSER = Path(__file__).resolve().parents[1]
 RELEASE = BROWSER.parents[1] / 'scripts/release'
+LICENSES = BROWSER.parents[1] / 'scripts/licenses'
+if str(LICENSES) not in sys.path:
+    sys.path.insert(0, str(LICENSES))
+import third_party_notices as notices
 DMG = runpy.run_path(str(RELEASE / 'macos-dmg.py'))
 CERT = DMG['SIGNING']
 CODESIGN = os.environ.get('CODESIGN') or '/usr/bin/codesign'
+BUNDLE_SUFFIXES = ('.app', '.framework', '.xpc', '.appex', '.plugin')
+KNOWN_HELPERS = {'chrome_crashpad_handler', 'app_mode_loader', 'web_app_shortcut_copier'}
+
+
+def xray_source_sha():
+    override = os.environ.get('AEGIS_OWNED_CORE_LOCK_FOR_TEST', '')
+    lock_path = Path(override) if override else (notices.ROOT / notices.MAC_CORE_LOCK)
+    return json.loads(lock_path.read_bytes())['artifact']['sha256']
+
+
+def verify_xray_helpers(app, requirement, *, mode):
+    helpers = notices.discover_framework_xray_helpers(app)
+    if not helpers:
+        return [], None
+    source_sha = xray_source_sha()
+    cs_bin = os.path.abspath(CODESIGN)
+    if mode == 'pre-sign':
+        requirements = ((requirement,) if requirement == notices.MAC_CORE_DEFAULT_BUILD_REQUIREMENT
+                        else (requirement, notices.MAC_CORE_DEFAULT_BUILD_REQUIREMENT))
+        require_manifest = False
+    elif mode == 'require-manifest':
+        requirements = (requirement,)
+        require_manifest = True
+    else:
+        raise ValueError(f'Unsupported helper verification mode: {mode}')
+    def verifier(version_dir, binary):
+        notices.verify_framework_xray_codesign(version_dir, binary, requirements, codesign_bin=cs_bin)
+    for version_dir, binary, manifest_path in helpers:
+        notices.verify_framework_xray_helper(
+            version_dir, binary, manifest_path, source_sha,
+            allow_signed=True, require_manifest=require_manifest,
+            signed_provenance_verifier=verifier,
+        )
+    return helpers, source_sha
+
+
+def execute_app_sign_commands(commands, requirement, helpers, source_sha):
+    by_binary = {binary.resolve(): version_dir for version_dir, binary, _ in helpers}
+    sealed = {}
+    cs_bin = os.path.abspath(CODESIGN)
+    for command in commands:
+        target = Path(command[-1])
+        if (by_binary and '--force' in command and target.name.endswith('.framework')
+                and not target.is_symlink() and target.exists()):
+            resolved_fw = target.resolve()
+            for resolved_bin, version_dir in by_binary.items():
+                if (os.path.commonpath([str(resolved_fw), str(version_dir.resolve())]) == str(resolved_fw)
+                        and resolved_bin not in sealed):
+                    raise ValueError('包内 Xray 辅助程序必须在所属 Framework 之前签名并封存清单')
+        subprocess.run(command, check=True)
+        if by_binary and '--force' in command and not target.is_symlink() and target.exists():
+            resolved_target = target.resolve()
+            version_dir = by_binary.get(resolved_target)
+            if version_dir is not None:
+                if resolved_target in sealed:
+                    raise ValueError('包内 Xray 辅助程序不得重复签名')
+                notices.seal_framework_xray_manifest(version_dir, source_sha)
+                sealed[resolved_target] = hashlib.sha256(resolved_target.read_bytes()).hexdigest()
+    if by_binary:
+        if set(sealed) != set(by_binary):
+            raise ValueError('所有包内 Xray 辅助程序都必须完成签名与清单封存')
+        for version_dir, binary, manifest_path in helpers:
+            expected_sha = sealed[binary.resolve()]
+            if hashlib.sha256(binary.read_bytes()).hexdigest() != expected_sha:
+                raise ValueError('包内 Xray 辅助程序在封存清单后被修改')
+            notices.verify_framework_xray_helper(
+                version_dir, binary, manifest_path, source_sha,
+                allow_signed=True, require_manifest=True,
+                signed_provenance_verifier=lambda vd, b: notices.verify_framework_xray_codesign(
+                    vd, b, (requirement,), codesign_bin=cs_bin),
+            )
+
+
+def nested_sign_targets(bundle):
+    targets = []
+    root = bundle.resolve()
+    for dirpath, dirnames, filenames in os.walk(bundle, followlinks=False):
+        current = Path(dirpath)
+        kept = []
+        for entry in dirnames:
+            path = current / entry
+            if path.is_symlink():
+                continue
+            kept.append(entry)
+            if entry.endswith(BUNDLE_SUFFIXES) and path.resolve() != root:
+                targets.append(path)
+        dirnames[:] = kept
+        for entry in filenames:
+            path = current / entry
+            if path.is_symlink() or not path.is_file():
+                continue
+            if DMG['is_macho'](path) or (current.name == 'Helpers' and entry in KNOWN_HELPERS and os.access(path, os.X_OK)):
+                targets.append(path)
+    targets.sort(key=lambda path: (-len(path.parts), str(path)))
+    targets.append(bundle)
+    return targets
 
 
 def developer_id(fingerprint):
@@ -66,12 +168,24 @@ def sign_isolated(app, parent, siblings, args_gn, fingerprint):
             or re.findall(r'^\s*is_official_build\s*=\s*(\w+)\s*$', args_gn, re.M) != ['false']):
         raise ValueError('独立验收需要明确的开发证书、团队和关闭 official build 的本机输出目录')
     requirement = f'=anchor apple generic and certificate leaf = H"{identity}" and certificate leaf[subject.OU] = "{team}"'
-    for path in [*siblings, app]:
+    app_needs_resign = not verify(app, requirement, runtime=False)
+    if not app_needs_resign:
+        try:
+            verify_xray_helpers(app, requirement, mode='require-manifest')
+        except (ValueError, OSError, KeyError):
+            app_needs_resign = True
+    helpers, source_sha = (verify_xray_helpers(app, requirement, mode='pre-sign') if app_needs_resign else ([], None))
+    for path in siblings:
         if not verify(path, requirement, runtime=False):
-            subprocess.run([CODESIGN, '--force', '--sign', identity, '--timestamp=none', '--deep', str(path)],
-                           check=True)
+            cmds = [[CODESIGN, '--force', '--sign', identity, '--timestamp=none', str(t)] for t in nested_sign_targets(path)]
+            execute_app_sign_commands(cmds, requirement, [], None)
             if not verify(path, requirement, runtime=False):
                 raise ValueError(f'独立验收签名校验失败：{path}')
+    if app_needs_resign:
+        cmds = [[CODESIGN, '--force', '--sign', identity, '--timestamp=none', str(t)] for t in nested_sign_targets(app)]
+        execute_app_sign_commands(cmds, requirement, helpers, source_sha)
+        if not verify(app, requirement, runtime=False):
+            raise ValueError(f'独立验收签名校验失败：{app}')
 
 
 def sign_app(app, parent, fingerprint, isolated):
@@ -103,6 +217,23 @@ def sign_app(app, parent, fingerprint, isolated):
         if (parent == app.parent and parent.parent == (source / 'out').resolve()
                 and re.search(r'^is_component_build\s*=\s*true\s*$', args_gn, re.M)):
             siblings.extend(sorted(p for p in parent.glob('*.dylib') if DMG['is_macho'](p)))
+        commands = DMG['sign_plan'](app, identity, str(keychain), True, permissions, fingerprint)
+        # 先检查主包及嵌套组件，避免覆盖已公证且签名完整的 App。
+        def invalid_signature():
+            for command in reversed(commands[:-1]):
+                path = Path(command[-1])
+                role = 'app' if path == app else DMG['helper_role'](path)
+                if not verify(path, requirement, entitlements=permissions.get(role)):
+                    return path
+            try:
+                verify_xray_helpers(app, requirement, mode='require-manifest')
+            except (ValueError, OSError, KeyError):
+                return app
+            return None
+
+        needs_resign = invalid_signature()
+        helpers, source_sha = (verify_xray_helpers(app, requirement, mode='pre-sign') if needs_resign else ([], None))
+
         for path in siblings:
             entitlement = permissions.get(DMG['helper_role'](path))
             if verify(path, requirement, entitlements=entitlement):
@@ -115,20 +246,10 @@ def sign_app(app, parent, fingerprint, isolated):
             if not verify(path, requirement, entitlements=entitlement):
                 raise ValueError(f'同级组件签名校验失败：{path}')
 
-        commands = DMG['sign_plan'](app, identity, str(keychain), True, permissions, fingerprint)
-        # 先检查主包及嵌套组件，避免覆盖已公证且签名完整的 App。
-        def invalid_signature():
-            for command in reversed(commands[:-1]):
-                path = Path(command[-1])
-                role = 'app' if path == app else DMG['helper_role'](path)
-                if not verify(path, requirement, entitlements=permissions.get(role)):
-                    return path
-            return None
-
-        if invalid_signature():
-            # 最后的校验由 invalid_signature() 对整包及嵌套组件逐一执行。
-            for command in commands[:-1]:
-                subprocess.run([CODESIGN, *command[1:]], check=True)
+        if needs_resign:
+            # 外层 App 不使用 --deep，避免重签已封存摘要的 Helpers/xray 并破坏其清单。
+            app_commands = [[CODESIGN, *command[1:]] for command in commands[:-1]]
+            execute_app_sign_commands(app_commands, requirement, helpers, source_sha)
             failed = invalid_signature()
             if failed:
                 raise ValueError(f'Developer ID 签名校验失败：{failed}')

@@ -59,6 +59,30 @@ TEST(AccessProxyRouteContextTest, FixedTlsGroupUsesCanonicalPeerAndPort) {
   EXPECT_FALSE(net::FixedHttpsProxyGroup("node.test", 0));
 }
 
+TEST(AccessProxyRouteContextTest, FixedTlsRouteRejectsBetaAndReleaseChannels) {
+  auto group = net::FixedHttpsProxyGroup("node.test", 8443);
+  ASSERT_TRUE(group);
+  const auto chain = net::ProxyChain::FromSchemeHostAndPort(
+      net::ProxyServer::SCHEME_HTTPS, "node.test", 8443);
+  for (uint8_t channel : {uint8_t{2}, uint8_t{3}}) {
+    auto key = RouteKey();
+    key.channel = channel;
+    key.group = *group;
+    EXPECT_FALSE(net::AccessProxyRoute::Create(key, chain));
+  }
+  for (uint8_t channel : {uint8_t{0}, uint8_t{1}}) {
+    auto key = RouteKey();
+    key.channel = channel;
+    key.group = *group;
+    auto route = net::AccessProxyRoute::Create(key, chain);
+#if defined(OFFICIAL_BUILD)
+    EXPECT_FALSE(route);
+#else
+    EXPECT_TRUE(route);
+#endif
+  }
+}
+
 TEST(AccessProxyRouteContextTest, AcceptsOnlyCompleteLoopbackProxyValues) {
   for (auto scheme : {net::ProxyServer::SCHEME_HTTP,
                       net::ProxyServer::SCHEME_SOCKS5}) {

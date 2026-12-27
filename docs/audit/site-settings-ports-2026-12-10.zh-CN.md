@@ -51,7 +51,7 @@ Mac 381 的本地网页对照中，A 站选择法语后，服务器和网页均�
 
 Pixel 385 的全局入口是「Aegis 设置 → 隐私与防护 → 防护设置 → 指纹防护」。地址栏也可直接打开 `chrome://aegis/#privacy`。Pixel 的复选框实测已勾选。专用模拟器中，关闭并重新进入页面后仍显示关闭，恢复后显示开启。
 
-在 Pixel 9 Pro Fold 的普通网页打开「网站控制 → 本站设置与权限」，页面列出城市、内容语言、时区、分享位置和重置权限。385 使用的 Android 补丁注册了默认开启的全局指纹防护，支持暂停站点保护。Android 的本站面板没有指纹专用设置，其浏览器服务也没有桌面版保存本站指纹模式的接口。[Android 基础防护](../../apps/browser/patches-android/0052-feat-aegis-harden-fingerprint-protection.patch) · [本站面板的现行实现](../../apps/browser/patches-android/0395-integrate-validated-site-settings.patch)
+在 Pixel 9 Pro Fold 的普通网页打开「网站控制 → 本站设置与权限」，页面列出城市、内容语言、时区、分享位置和重置权限。385 使用的 Android 补丁注册了默认开启的全局指纹防护，支持暂停站点保护。Android 的本站面板没有指纹专用设置，其浏览器服务也没有桌面版保存本站指纹模式的接口。[Android 基础防护](../../apps/browser/patches-android/0052-feat-aegis-harden-fingerprint-protection.patch) · [本站面板的现行实现](../../apps/browser/patches-android/0399-integrate-validated-site-settings.patch)
 
 Mac 的盾牌列出「跟随全局、本站固定、每次启动随机、本站关闭」。Windows 共用这段界面，本轮没有 Windows 实机四档验证。iOS 有「严格指纹限制（实验）」和独立的指纹资源拦截；当前城市预设会停用页面的严格限制脚本。网站调用系统通行密钥登录是另一项能力。[桌面盾牌](../../apps/browser/overlay/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc) · [iOS 设置](../../apps/ios/AegisApp/BrowserSettings.swift) · [iOS 网页设置](../../apps/ios/BrowserKit/BrowserSession.swift)
 

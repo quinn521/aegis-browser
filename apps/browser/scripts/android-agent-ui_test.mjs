@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   actionRequest,
+  downloadJacoco,
   helperApkPath,
   JACOCO_ARTIFACTS,
   parseCoverageExec,
@@ -84,6 +86,47 @@ test('JaCoCo 固定为 Maven Central 0.8.14 的已核验工件', () => {
   });
   assert.equal(fs.readFileSync(new URL('./android-ui-driver/jacoco-agent.properties', import.meta.url), 'utf8'),
     'output=none\ndumponexit=false\n');
+});
+
+test('JaCoCo 仅在明确的临时 HTTP 错误时切换一次固定镜像，两个来源都须通过双摘要', t => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-jacoco-'));
+  t.after(() => fs.rmSync(work, {recursive: true, force: true}));
+  const warn = t.mock.method(console, 'warn', () => {});
+  const bytes = Buffer.from('fixture');
+  const artifact = {...JACOCO_ARTIFACTS.cli, sha1: createHash('sha1').update(bytes).digest('hex'),
+    sha256: createHash('sha256').update(bytes).digest('hex')};
+  const mirror = artifact.url.replace('repo.maven.apache.org', 'maven-central.storage-download.googleapis.com');
+  const ok = {status: 0, stdout: '200'};
+  const limited = {status: 22, stdout: '429'};
+  const check = (responses, pin, failure) => {
+    const file = path.join(work, pin.file);
+    const urls = [];
+    const run = (program, args) => {
+      assert.equal(program, 'curl');
+      assert.equal(args[0], '--disable');
+      assert.equal(args[args.indexOf('--write-out') + 1], '%{http_code}');
+      assert.ok(args.includes('--fail') && !args.includes('--retry') && !args.includes('--location'));
+      urls.push(args.at(-1));
+      fs.writeFileSync(args[args.indexOf('--output') + 1], bytes);
+      return responses[urls.length - 1];
+    };
+    if (failure) assert.throws(() => downloadJacoco(pin, file, run), failure);
+    else {
+      assert.equal(downloadJacoco(pin, file, run), responses.length === 1 ? artifact.url : mirror);
+      assert.deepEqual(fs.readFileSync(file), bytes);
+      fs.unlinkSync(file);
+    }
+    assert.deepEqual(urls, [artifact.url, mirror].slice(0, responses.length));
+    assert.deepEqual(fs.readdirSync(work), []);
+  };
+  check([ok], artifact);
+  check([limited, ok], artifact);
+  assert.match(warn.mock.calls[0].arguments[0], /repo\.maven\.apache\.org HTTP 429/);
+  check([{status: 22, stdout: '503'}, limited], artifact, /googleapis\.com HTTP 429/);
+  for (const response of [{status: 22, stdout: '404'}, {status: 22, stdout: ''}, {status: 60, stdout: '000'},
+    {status: 0, stdout: '302'}]) check([response], artifact, /repo\.maven\.apache\.org HTTP/);
+  check([ok], {...artifact, sha256: '0'.repeat(64)}, /校验失败/);
+  check([limited, ok], {...artifact, sha1: '0'.repeat(40)}, /校验失败/);
 });
 
 test('coverage exec 必须来自唯一 instrumentation 结果，normal 结果不得夹带', () => {

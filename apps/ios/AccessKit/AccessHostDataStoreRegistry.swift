@@ -10,9 +10,22 @@ public struct AccessManagedProxyEndpoint: Sendable, Equatable {
     public var port: UInt16
     public var state: AccessProxyEndpointState
     public var transport: AccessInboundTransport
+    public var contractVersion: UInt32
+    public var coreID: String
+
+    public var bindingCompatibility: AccessSiteBindingCompatibility {
+        if contractVersion != AccessSiteBindingContract.currentVersion {
+            return .requiresRebindUnsupportedVersion
+        }
+        if coreID != AccessSiteBindingContract.defaultCoreID {
+            return .requiresRebindUnsupportedCore
+        }
+        return .compatible
+    }
 
     public var hasAdmittedBinding: Bool {
-        !identity.isEmpty && generation != 0
+        bindingCompatibility == .compatible
+            && !identity.isEmpty && generation != 0
             && (loopbackHost == "127.0.0.1" || loopbackHost == "::1")
             && port != 0 && (transport != .socks5 || port != 1080)
     }
@@ -23,7 +36,9 @@ public struct AccessManagedProxyEndpoint: Sendable, Equatable {
         loopbackHost: String,
         port: UInt16,
         state: AccessProxyEndpointState,
-        transport: AccessInboundTransport = .http
+        transport: AccessInboundTransport = .http,
+        contractVersion: UInt32 = AccessSiteBindingContract.currentVersion,
+        coreID: String = AccessSiteBindingContract.defaultCoreID
     ) {
         self.identity = identity
         self.generation = generation
@@ -31,6 +46,8 @@ public struct AccessManagedProxyEndpoint: Sendable, Equatable {
         self.port = port
         self.state = state
         self.transport = transport
+        self.contractVersion = contractVersion
+        self.coreID = coreID
     }
 }
 

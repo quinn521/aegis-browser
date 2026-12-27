@@ -60,6 +60,7 @@ def validate_catalog(contract, catalog, probes):
     additions.update(contract["websiteAccelerationAddedKeys"])
     additions.update(contract["deviceEnrollmentAddedKeys"])
     additions.update(contract["siteEnvironmentAddedKeys"])
+    additions.update(contract["externalAppAddedKeys"])
     additions.update(contract["filePreviewAddedKeys"])
     additions.update(contract["pageWatchAddedKeys"])
     additions.update(contract["sitePrivacyAddedKeys"])

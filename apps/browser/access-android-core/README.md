@@ -20,6 +20,12 @@ HTTP 转发会去除逐跳标头与本机代理认证标头。C 调用方负责�
 bash apps/browser/scripts/build-android-access-core.sh "$CHROMIUM_ROOT/src" "$CHROMIUM_ROOT/src/out/AegisAndroid"
 ```
 
+手动构建期间请独占该输出目录。所有 GN 和 Ninja 进程退出后（包括构建失败时），运行以下命令移除本次构建的库和许可输入，避免 Ninja 留下的硬链接影响下次校验。命令保留 GN 输出和其他文件。
+
+```sh
+bash apps/browser/scripts/build-android-access-core.sh "$CHROMIUM_ROOT/src" "$CHROMIUM_ROOT/src/out/AegisAndroid" --cleanup
+```
+
 从本目录运行核心测试。受控 VLESS 用例验证 HTTP CONNECT 和 SOCKS5 的双向传输、撤销以及上游失联后的行为。
 
 ```sh

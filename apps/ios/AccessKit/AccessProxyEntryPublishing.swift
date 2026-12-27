@@ -2,11 +2,13 @@ import Foundation
 
 public struct AccessProxyEntryPrepareRequest: Sendable, Equatable {
     public let operationID: UUID
+    public let isPrivate: Bool
     public let deadline: Duration
 
-    public init(operationID: UUID, deadline: Duration) {
+    public init(operationID: UUID, deadline: Duration, isPrivate: Bool = false) {
         self.operationID = operationID
         self.deadline = deadline
+        self.isPrivate = isPrivate
     }
 }
 
@@ -24,6 +26,7 @@ public struct AccessProxyEntryPrepareResult: Sendable, Equatable {
 @MainActor
 public protocol AccessProxyEntryPublishing: AnyObject {
     var currentEndpoint: AccessManagedProxyEndpoint? { get }
+    func currentEndpoint(for key: AccessHostStoreKey) -> AccessManagedProxyEndpoint?
     var stateChanges: AsyncStream<AccessManagedProxyEndpoint> { get }
     func prepare(_ request: AccessProxyEntryPrepareRequest) async throws -> AccessProxyEntryPrepareResult
     func cancel(operationID: UUID)
@@ -35,6 +38,8 @@ public protocol AccessProxyEntryPublishing: AnyObject {
 }
 
 public extension AccessProxyEntryPublishing {
+    func currentEndpoint(for key: AccessHostStoreKey) -> AccessManagedProxyEndpoint? { currentEndpoint }
+
     func retain(_ endpoint: AccessManagedProxyEndpoint, for key: AccessHostStoreKey) -> Bool {
         retain(endpoint, for: key, admitting: { true })
     }

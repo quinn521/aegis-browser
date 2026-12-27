@@ -5,7 +5,67 @@ final class FilePreviewItem: Identifiable, Sendable {
     static let maximumBytes = 20 * 1024 * 1024
     static let readerExtensions: Set<String> = ["txt", "log", "json", "csv", "docx", "xls", "xlsx"]
     static let systemExtensions: Set<String> = ["pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff"]
-    static let shareTypes = (readerExtensions.union(systemExtensions).sorted()).compactMap { UTType(filenameExtension: $0) }
+    private static let shareFormats: [(suffix: String, type: UTType)] = readerExtensions.union(systemExtensions)
+        .sorted().compactMap { suffix in UTType(filenameExtension: suffix).map { (suffix, $0) } }
+    static let shareTypes = shareFormats.map(\.type)
+
+    private static func documentType(for name: String) -> UTType? {
+        let suffix = (name as NSString).pathExtension.lowercased()
+        return shareFormats.first { $0.suffix == suffix }?.type
+    }
+
+    fileprivate static func isValidShareName(_ name: String) -> Bool {
+        !name.isEmpty && !name.hasPrefix(".") && (name as NSString).lastPathComponent == name && name.utf8.count <= 255
+    }
+
+    // 临时文件和建议名称都可能沿用原格式。回退时只保留与所请求类型一致的扩展名。
+    static func documentName(_ name: String, for type: UTType) -> String? {
+        guard isValidShareName(name) else { return nil }
+        if documentType(for: name) == type { return name }
+        let formats = shareFormats.filter { $0.type == type }
+        guard let format = formats.first(where: { $0.suffix == type.preferredFilenameExtension }) ?? formats.first else {
+            return nil
+        }
+        return (name as NSString).deletingPathExtension + "." + format.suffix
+    }
+
+    enum ShareRepresentation: Equatable {
+        case file(String)
+        case document(UTType)
+        case link(UTType)
+    }
+
+    static func selectShare(from providers: [NSItemProvider]) -> (provider: NSItemProvider, representation: ShareRepresentation)? {
+        let markdown = "net.daringfireball.markdown"
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(markdown) { return (provider, .file(markdown)) }
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                return (provider, .file(UTType.fileURL.identifier))
+            }
+        }
+        if let provider = providers.first {
+            let name = provider.suggestedName
+            func offers(_ type: UTType) -> Bool {
+                // 链接也可能带有建议名称，不能据此把它的纯文本副本当作文件。
+                if type == .plainText && (name == nil || provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)) {
+                    return false
+                }
+                return provider.hasItemConformingToTypeIdentifier(type.identifier)
+            }
+            if let name, let matching = documentType(for: name), offers(matching) {
+                return (provider, .document(matching))
+            }
+            if let fallback = shareTypes.first(where: offers) {
+                return (provider, .document(fallback))
+            }
+        }
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) { return (provider, .link(.url)) }
+            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) { return (provider, .link(.plainText)) }
+        }
+        return nil
+    }
+
     let id = UUID()
     let url: URL
     private let hasScope: Bool
@@ -58,8 +118,7 @@ struct FilePreviewInbox {
     func store(_ source: URL, name: String, now: Date = Date()) throws {
         let fm = FileManager.default
         _ = try availableEntries(now: now)
-        guard !name.isEmpty, !name.hasPrefix("."), (name as NSString).lastPathComponent == name,
-              name.utf8.count <= 255 else { throw ShareInboxError.invalidEnvelope }
+        guard FilePreviewItem.isValidShareName(name) else { throw ShareInboxError.invalidEnvelope }
         let id = UUID().uuidString
         let staging = root.appendingPathComponent(".file-staging-" + id, isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.complete])

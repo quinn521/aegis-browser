@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import os
 import json
+import runpy
 import subprocess
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -386,9 +388,94 @@ SuiteTwo/Variant.
             self.assertEqual(row["build"], "PASS")
             self.assertEqual(row["listing"], "PASS")
 
+    @unittest.skipUnless(os.name == "posix", "Linux build-site lease")
+    def test_linux_run_keeps_site_lease_in_build_children(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as temp:
+            site = Path(temp).resolve()
+            source = site / "src"
+            source.mkdir()
+            owner = site.stat().st_uid
+            (site / ".aegis-cipd.lock").touch()
+            sut.git(source, "init", "-q", "--template=")
+            hook = source / ".git/hooks/commit-msg"
+            hook.parent.mkdir()
+            hook.write_text("#!/bin/sh\nexit 0\n")
+            hook.chmod(0o755)
+
+            # Run the Linux guards with fixture mount records on any POSIX host.
+            guards = runpy.run_path(str(sut.BROWSER / "scripts/ci/android_cipd.py"))
+            guard_globals = guards["require_writable_site"].__globals__
+            linux = mock.Mock(platform="linux")
+            mounts = []
+
+            lstat = Path.lstat
+
+            def split_ownership(path):
+                entry = lstat(path)
+                if path != source:
+                    return entry
+                fields = list(entry)
+                fields[stat.ST_UID] = owner + 1
+                return os.stat_result(fields)
+
+            def build(_options, src):
+                self.assertEqual(src, source)
+                fd, = sut.SITE_LEASE_FDS.get()
+                # Open an independent descriptor and check it in the build child.
+                command = ("import fcntl, os, sys\n"
+                           "assert os.path.samestat(os.fstat(int(sys.argv[1])), os.stat(sys.argv[2]))\n"
+                           "with open(sys.argv[2], 'rb') as competing:\n"
+                           "    try: fcntl.flock(competing, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+                           "    except BlockingIOError: pass\n"
+                           "    else: sys.exit(1)\n")
+                lock = sut.acquire_lock(src)
+                try:
+                    self.assertEqual(lock, site / ".aegis-ci-lock")
+                    sut.run_process([sys.executable, "-c", command, str(fd), str(site / ".aegis-cipd.lock")])
+                finally:
+                    lock.rmdir()
+                return site
+            with (mock.patch.object(sut, "resolve_chromium_root", return_value=site),
+                  mock.patch.object(sut, "sys", linux),
+                  mock.patch.object(sut.runpy, "run_path", return_value=guards),
+                  mock.patch.dict(guard_globals, sys=linux, linux_mounts=lambda: iter(mounts)),
+                  mock.patch.object(Path, "lstat", split_ownership),
+                  mock.patch.object(sut, "execute_checkout", side_effect=build) as checkout):
+                with (site / ".aegis-cipd.lock").open("rb") as reader:
+                    fcntl.flock(reader, fcntl.LOCK_SH)
+                    with self.assertRaises(BlockingIOError):
+                        sut.execute(None)
+                checkout.assert_not_called()
+                self.assertEqual(sut.execute(None), site)
+
+                hook.unlink()
+                sut.git(source, "config", "core.hooksPath", "custom-hooks")
+                self.assertEqual(sut.execute(None), site)
+
+                competing = site / ".aegis-ci-lock"
+                competing.mkdir()
+                with self.assertRaisesRegex(ValueError, "candidate operation"):
+                    sut.execute(None)
+                competing.rmdir()
+                mounts.append((b"0:0", Path("/"), source))
+                with self.assertRaisesRegex(ValueError, "mounted Android source"):
+                    sut.execute(None)
+                mounts.clear()
+
+                (site / ".aegis-android-sync-architecture").touch()
+                with self.assertRaisesRegex(ValueError, "restore the protected"):
+                    sut.execute(None)
+                with mock.patch.object(Path, "lstat", lstat):
+                    with self.assertRaisesRegex(ValueError, "Executable Git configuration"):
+                        sut.execute(None)
+                self.assertEqual(checkout.call_args_list, [mock.call(None, source)] * 2)
+                self.assertEqual(sut.SITE_LEASE_FDS.get(), ())
+
     def test_acquire_lock_rejects_candidate_or_parallel_run(self):
         with tempfile.TemporaryDirectory() as root:
-            parent = Path(root)
+            parent = Path(root).resolve()
             src = parent / "src"
             src.mkdir()
 
@@ -414,6 +501,31 @@ SuiteTwo/Variant.
             with self.assertRaisesRegex(ValueError, "older Access"):
                 sut.acquire_lock(src)
             self.assertFalse(candidate.exists())
+
+    def test_provisioned_site_excludes_non_android_candidates_in_both_orders(self):
+        candidate = runpy.run_path(str(sut.BROWSER / 'scripts/ci/candidate.py'))
+        checkout = candidate['candidate_checkout']
+        for provisioned in (False, True):
+            with self.subTest(provisioned=provisioned), tempfile.TemporaryDirectory() as directory:
+                site = Path(directory).resolve()
+                src = site / 'src'
+                src.mkdir()
+                coordination = site
+                if provisioned:
+                    coordination = site / ('.aegis-producer-site-' + 'a' * 32)
+                    coordination.mkdir()
+                lock = sut.acquire_lock(src)
+                try:
+                    self.assertEqual(lock, coordination / '.aegis-ci-lock')
+                    with self.assertRaises(FileExistsError):
+                        with checkout(site / '.aegis-ci-lock', False):
+                            self.fail('candidate overlapped GTest')
+                finally:
+                    lock.rmdir()
+                with checkout(site / '.aegis-ci-lock', False):
+                    with self.assertRaisesRegex(ValueError, 'already active'):
+                        sut.acquire_lock(src)
+                self.assertFalse(lock.exists())
 
 
 if __name__ == "__main__":
