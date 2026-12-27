@@ -525,3 +525,4 @@
 0525-preserve-text-file-previews.patch
 0526-preserve-plain-text-routing-and-download-access.patch
 0527-isolate-site-choices-and-fence-cold-retry.patch
+0528-restore-collapsed-translations-and-scope-venue-terms.patch

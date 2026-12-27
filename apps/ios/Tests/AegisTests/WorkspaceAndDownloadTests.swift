@@ -96,8 +96,10 @@ final class WorkspaceAndDownloadTests: XCTestCase {
         _ = try await view.evaluateJavaScript("document.querySelector('p').firstChild.data = '新鲜内容'")
         do { _ = try await tab.translatedReading(); XCTFail("正文已变化，不应返回过期译文") }
         catch { XCTAssertTrue(error is PageSnapshotError) }
+        _ = try await view.evaluateJavaScript("document.querySelector('h1').style.display = 'none'")
         try await tab.restorePageTranslation()
         let restored = try await view.evaluateJavaScript("""
+            document.querySelector('h1').style.display = '';
             document.querySelector('h1').textContent === '城市绿地观察' &&
             document.querySelector('p').textContent === '新鲜内容' && window.originalLink === document.querySelector('a')
         """)

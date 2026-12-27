@@ -293,14 +293,19 @@ struct PageTranslationView: View {
     // 仅对场馆语境中明确对应的本机误译校词。文件访问、网页可访问性及其他句子不受影响。
     static func venueTranslation(_ text: String, source: String, traditional: Bool) -> String {
         let english = source.lowercased()
-        guard english.contains("entrance") || english.contains("museum") || english.contains("visitor center") else { return text }
+        func matches(_ pattern: String) -> Bool {
+            english.range(of: pattern, options: .regularExpression) != nil
+        }
+        guard matches(#"\b(?:entrance|museum|visitor center)\b"#),
+              !matches(#"\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b"#)
+        else { return text }
         var corrected = text
-        if english.contains("accessible route map") {
+        if matches(#"\baccessible route maps?\b"#) {
             for phrase in ["可访问的路线图", "可訪問的路線圖", "可存取的路線圖"] {
                 corrected = corrected.replacingOccurrences(of: phrase, with: traditional ? "無障礙路線圖" : "无障碍路线图")
             }
         }
-        if english.contains("accessible exits") {
+        if matches(#"\baccessible exits?\b"#) {
             for phrase in ["可进入的出口", "可進入的出口", "可访问的出口", "可訪問的出口"] {
                 corrected = corrected.replacingOccurrences(of: phrase, with: traditional ? "無障礙出口" : "无障碍出口")
             }

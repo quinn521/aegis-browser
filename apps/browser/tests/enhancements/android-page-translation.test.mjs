@@ -140,10 +140,46 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
   assert.equal(translated(article, output, null), output);
   assert.equal(translated('Accessible route map and accessible exits',
       '可访问的路线图和可进入的出口'), '无障碍路线图和无障碍出口');
+  for (const source of ['The network lists an accessible route map.', 'The museum has no accessible route map.',
+    'The museum offers an accessible route map file.', 'The museum website lists an accessible route map.']) {
+    assert.equal(translated(source, '可访问的路线图'), '可访问的路线图', source);
+  }
+  assert.equal(translated('Ask at the entrance for an accessible route map.', '可訪問的路線圖', 'zh-TW'),
+    '無障礙路線圖');
+  assert.equal(translated('Accessible exits', '可进入的出口'), '可进入的出口');
   assert.equal(translated('Accessible file', '可访问的文件'), '可访问的文件');
   // 原结果在 64 KiB 边缘时仍保留模型输出，不因措辞修正而扩大上限。
   const long = output + 'x'.repeat(65536 - Buffer.byteLength(JSON.stringify([output])));
   assert.equal(translated(article, long) === long, true);
+});
+
+test('Android 恢复折叠的段落，保留后来编辑的内容和可编辑区域', t => {
+  const dom = new JSDOM('<section><p>One</p><p>Two</p><p>Three</p></section>', {runScripts: 'outside-only'});
+  t.after(() => dom.window.close());
+  const w = dom.window;
+  w.TextEncoder = TextEncoder;
+  w.Element.prototype.checkVisibility = () => true;
+  const code = files.get(core).split('kPageText[] = R"js(')[1].split(')js";')[0];
+  const capture = runInContext(code, dom.getInternalVMContext(), {filename: core});
+  const section = w.document.querySelector('section');
+  const [first, second, third] = section.children;
+  for (const attr of ['hidden', 'inert', 'aria-hidden']) {
+    second.textContent = 'Two';
+    third.textContent = 'Three';
+    third.removeAttribute('contenteditable');
+    assert.deepEqual([...capture('qa')], ['One', 'Two', 'Three']);
+    const page = w.aegisPageTranslation;
+    assert.equal(page.apply('qa', ['一', '二', '三'], 'zh-CN'), true);
+    section.setAttribute(attr, 'true');
+    assert.equal(page.reading(), null);
+    second.firstChild.data = 'Updated';
+    third.setAttribute('contenteditable', 'true');
+    page.restore();
+    section.removeAttribute(attr);
+    assert.equal(first.textContent, 'One');
+    assert.equal(second.textContent, 'Updated');
+    assert.equal(third.textContent, '三');
+  }
 });
 
 test('Android 阅读使用当前译文对应的原段落，控件和后来变动的正文不可混入', t => {

@@ -39,11 +39,15 @@ public struct PageTranslation: Sendable {
         rows.push({node, parent:node.parentElement, original});
     }
     if (!rows.length) return {segments:[]};
-    const intact = row => row.node.isConnected && row.node.ownerDocument === document &&
-        row.node.parentElement === row.parent && readable(row.parent);
+    const attached = row => row.node.isConnected && row.node.ownerDocument === document &&
+        row.node.parentElement === row.parent;
+    const intact = row => attached(row) && readable(row.parent);
     const restore = () => {
         for (const row of rows) {
-            if (intact(row) && row.node.data === row.translated) row.node.data = row.original;
+            if (attached(row) && row.node.data === row.translated && document.designMode !== 'on' &&
+                !row.parent.isContentEditable && !row.parent.closest('\#(PageSnapshot.protectedElements),code,pre')) {
+                row.node.data = row.original;
+            }
         }
         delete globalThis.originalAt;
         delete globalThis.readTranslation;
