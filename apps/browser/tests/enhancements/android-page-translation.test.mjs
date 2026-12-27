@@ -121,6 +121,11 @@ function passageTranslator(t) {
 }
 
 test('Android 不把跨标签的通行条件改写成设施', t => {
+  const filtered = openPage(t, '<p><span translate=no>For registered users, </span>the museum map shows accessible exits.</p>' +
+      '<p>The museum map shows accessible exits<span class="notranslate"> in your access zone.</span></p>');
+  assert.deepEqual(Array.from(filtered.capture('safe')), ['the museum map shows accessible exits.', 'The museum map shows accessible exits']);
+  assert.equal(filtered.w.aegisPageTranslation.apply('safe', ['可进入的出口。', '可进入的出口'], 'zh-CN'), true);
+  assert.equal(filtered.w.document.body.textContent, 'For registered users, 可进入的出口。可进入的出口 in your access zone.');
   for (const tag of ['strong', 'span']) {
     const {w, capture} = openPage(t, '<p>The museum map shows accessible exits <' + tag +
         '>in your access zone.</' + tag + '></p><p>For registered users, <' + tag +

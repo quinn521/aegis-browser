@@ -1,6 +1,6 @@
-From 051919b0876fdcc45b693ac545d838c8c54cc952 Mon Sep 17 00:00:00 2001
+From 5c308930bed5ada1fcfe980163cdf625932f8810 Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 06:17:43 +0800
+Date: Mon, 28 Dec 2026 06:25:25 +0800
 Subject: [PATCH] Protect reader page actions and source evidence
 
 ---
@@ -10,14 +10,14 @@ Subject: [PATCH] Protect reader page actions and source evidence
  .../aegis/webpage_capture_browsertest.cc      | 49 ++++++++++++-
  .../render_view_context_menu.cc               |  3 +-
  chrome/browser/resources/aegis_agent/agent.ts | 54 +++++++++++---
- .../aegis_agent/reading_workspace.ts          | 53 ++++++++++----
+ .../aegis_agent/reading_workspace.ts          | 60 ++++++++++++----
  chrome/browser/ui/toolbar/app_menu_model.cc   | 25 +++++--
  .../aegis_agent/aegis_agent_side_panel.cc     |  9 +--
  .../aegis_agent/aegis_agent_page_handler.cc   | 27 +++----
  .../ui/webui/aegis_agent/aegis_agent_ui.cc    | 12 ++--
  .../ui/webui/aegis_agent/aegis_agent_ui.h     |  4 +-
- .../ui/webui/aegis_agent/reading_workspace.cc | 28 +++++---
- 13 files changed, 281 insertions(+), 86 deletions(-)
+ .../ui/webui/aegis_agent/reading_workspace.cc | 45 +++++++++---
+ 13 files changed, 303 insertions(+), 88 deletions(-)
 
 diff --git a/chrome/browser/aegis/agent/aegis_agent_browsertest.cc b/chrome/browser/aegis/agent/aegis_agent_browsertest.cc
 index e0899b5615e35d4f434243dc5471310978d4f26b..fb99ede123be6b3d4724a698689d9f548b48db8d 100644
@@ -346,18 +346,19 @@ index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..9cf1bdd01b41a53b95979226a6d24c05
    // 分别核对免票与赠图的资格，不将模型的首句直接当作核实结果。
    const map = source.match(/\bvisitors aged (\d{1,2}) and under receive a free (?:pocket )?map\./i);
 diff --git a/chrome/browser/resources/aegis_agent/reading_workspace.ts b/chrome/browser/resources/aegis_agent/reading_workspace.ts
-index b84dded631b365255b263f3559da409806e4659e..ebbbdf88edf0a974a21de2b0577b3bb84b846e8d 100644
+index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31102a4279 100644
 --- a/chrome/browser/resources/aegis_agent/reading_workspace.ts
 +++ b/chrome/browser/resources/aegis_agent/reading_workspace.ts
-@@ -14,6 +14,7 @@ interface ReadingRecord {
+@@ -14,6 +14,8 @@ interface ReadingRecord {
  interface ReadingState {
    method?: string; translated?: boolean; limited?: boolean;
    reading?: Array<[string, string]>;
 +  readingParagraphs?: string[];
++  standalone?: boolean[];
    aiBlocked?: 'forms'|'protected'|'length'|'settings';
    records?: ReadingRecord[]; revision?: string;
    tabsTruncated?: boolean;
-@@ -91,20 +92,41 @@ function clarifyChildAge(source: string, text: string): string {
+@@ -91,20 +93,41 @@ function clarifyChildAge(source: string, text: string): string {
  // 仅处理线下导览中的明确设施名。文件、网络和否定语境沿用原译。
  function clarifyAccessibleRoute(source: string, translated: string): string {
    if (!/\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i.test(source) ||
@@ -408,7 +409,17 @@ index b84dded631b365255b263f3559da409806e4659e..ebbbdf88edf0a974a21de2b0577b3bb8
  }
  
  export class ReadingWorkspace {
-@@ -269,8 +291,14 @@ export class ReadingWorkspace {
+@@ -254,7 +277,8 @@ export class ReadingWorkspace {
+   }
+ 
+   // 单次输入沿用阅读语言包的上限。所有批次完成且文档仍匹配才一起应用。
+-  private async translateNodes(lines: string[], direction: string, status: HTMLElement) {
++  private async translateNodes(lines: string[], direction: string, status: HTMLElement,
++                               standalone?: boolean[]) {
+     const result: string[] = [];
+     const encoder = new TextEncoder();
+     while (result.length < lines.length) {
+@@ -269,8 +293,15 @@ export class ReadingWorkspace {
        const batch = await this.pageLocal.run({op: 'translate', direction, paragraphs},
            progress => { this.localProgress(status, progress); });
        if (batch.translations?.length !== paragraphs.length) throw Error('invalid_result');
@@ -419,13 +430,23 @@ index b84dded631b365255b263f3559da409806e4659e..ebbbdf88edf0a974a21de2b0577b3bb8
 +      const ended = (i: number) => /[.!?。！？]\s*$/u.test(lines[i] ?? '');
 +      result.push(...batch.translations.map((text, index) => {
 +        const i = offset + index;
-+        const complete = (i === 0 || ended(i - 1)) && (i === lines.length - 1 || ended(i));
++        const complete = standalone?.[i] === true &&
++            (i === 0 || ended(i - 1)) && (i === lines.length - 1 || ended(i));
 +        return localTranslation(direction, lines[i] ?? '', text, complete);
 +      }));
      }
      return result;
    }
-@@ -543,9 +571,10 @@ export class ReadingWorkspace {
+@@ -496,7 +527,7 @@ export class ReadingWorkspace {
+           }
+           awaitingModel = method === 'model';
+           let translation = method === 'local' ?
+-              await this.translateNodes(record.paragraphs, direction.value, status) :
++              await this.translateNodes(record.paragraphs, direction.value, status, state.standalone) :
+               (await this.pageCommand({op: 'translate', id, language: target.value,
+                 destination: state.destination, model: state.model})).draft?.translation;
+           awaitingModel = false;
+@@ -543,9 +574,10 @@ export class ReadingWorkspace {
          const article = node('article');
          article.dir = 'auto';
          article.tabIndex = 0;
@@ -691,14 +712,26 @@ index 5605175b1b68ae8efa4c2ace9dd34f1002b21299..d0ba3f9f1a8066b55ae83851f0c30ecd
                               base::WeakPtr<Embedder> host);
  #endif
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..25c08b919b1929c6fecb196da22eed08cfd20fcf 100644
+index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..0e32c40acd8075c9635947030fd4583ecd523598 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-@@ -347,31 +347,35 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
+@@ -347,31 +347,48 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
        const allowed = el => el && !el.isContentEditable && el.translate &&
          !el.closest('script,style,noscript,textarea,select,option,button,pre,code,svg,math,template,form,[contenteditable],[role=textbox],[aria-hidden=true],[hidden],[inert],.notranslate') &&
          el.checkVisibility({opacityProperty: true, visibilityProperty: true});
 -      const items = [], paragraphs = [];
++      // 在原 DOM 上判断是否独占一个块。只传布尔值，不读取被过滤或截断的相邻正文。
++      const standalone = node => {
++        let child = node;
++        for (let depth = 0; depth < 16; ++depth) {
++          const parent = child.parentElement;
++          if (!parent || child.previousSibling || child.nextSibling) return false;
++          if (/^(block|list-item|table-cell|flow-root)$/.test(document.defaultView.getComputedStyle(parent).display))
++            return true;
++          child = parent;
++        }
++        return false;
++      };
 +      const items = [], paragraphs = [], readingItems = [];
        let bytes = 0, scanned = 0, limited = false;
        const encoder = new TextEncoder();
@@ -725,7 +758,8 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..25c08b919b1929c6fecb196da22eed08
        const sensitive = Boolean(document.querySelector(
          'form,input,textarea,[contenteditable],[role=textbox],iframe,frame'));
 -      return {paragraphs, sensitive, limited};
-+      return {paragraphs, sensitive, limited, readingParagraphs: readingItems.map(i => i.before.trim())};
++      return {paragraphs, sensitive, limited, standalone: items.map(i => standalone(i.node)),
++              readingParagraphs: readingItems.map(i => i.before.trim())};
      })(')JS" + id + "')";
    } else if (op == "read") {
      // 只读仍属于该文档且未被网页改写的片段，不重新抓取或发送页面。
@@ -737,7 +771,7 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..25c08b919b1929c6fecb196da22eed08
            i.node.parentElement === i.parent && i.node.data === i.after && state.allowed(i.parent))
            .map(i => [i.before.trim(), i.after.trim()]);
        return reading.length ? {reading} : null;
-@@ -447,7 +451,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+@@ -447,7 +464,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
    }
    auto* paragraphs = result.FindList("paragraphs");
    const bool translated = result.FindBool("translated").value_or(false);
@@ -749,12 +783,16 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..25c08b919b1929c6fecb196da22eed08
      Reply(std::move(callback), {}, "page_text_unavailable");
      return;
    }
-@@ -461,7 +468,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+@@ -461,7 +481,14 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
    if (!translated) {
      std::string text;
      const bool has_forms = result.FindBool("sensitive").value_or(true);
 -    bool safe = !has_forms;
 +    bool safe = !has_forms && !paragraphs->empty();
++    if (auto* standalone = result.FindList("standalone");
++        standalone && standalone->size() == paragraphs->size()) {
++      state.Set("standalone", std::move(*standalone));
++    }
 +    if (read_page && reading) {
 +      state.Set("readingParagraphs", std::move(*reading));
 +    }

@@ -66,10 +66,16 @@ final class WorkspaceAndDownloadTests: XCTestCase {
                 '<div hidden>SECRET</div><div contenteditable>SECRET</div><div translate=NO>SECRET</div><form>SECRET</form>' +
                 '<div class="notranslate"><span>SECRET</span></div><div role=searchbox>SECRET</div><div role=combobox>SECRET</div>' +
                 '<math><mi>SECRET</mi></math><datalist><option>SECRET</option></datalist>');
+            document.body.insertAdjacentHTML('beforeend',
+                '<p><span translate=no>SECRET</span>the museum map shows accessible exits.</p>' +
+                '<p>The museum map shows accessible exits<span class="notranslate">SECRET</span></p>' +
+                '<p><strong>The museum has accessible exits.</strong></p>');
             window.originalLink = document.querySelector('a'); true;
         """)
         let draft = try await tab.pageTranslation()
         XCTAssertFalse(draft.segments.joined().contains("SECRET"))
+        XCTAssertEqual(draft.standalone.count, draft.segments.count)
+        XCTAssertEqual(Array(draft.standalone.suffix(3)), [false, false, true])
         XCTAssertFalse(draft.segments.joined().contains("private form text"))
         _ = try await view.evaluateJavaScript("document.querySelector('p').textContent = '内容变化'")
         do { try await tab.checkPageTranslation(draft, applying: draft.segments.map { _ in "错位" }); XCTFail("已变更") }

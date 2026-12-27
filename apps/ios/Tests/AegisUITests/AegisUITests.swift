@@ -2239,7 +2239,17 @@ extension AegisUITests {
         XCTAssertTrue(translation.label.contains("12 hectares"))
         try await assertFixtureRequests(marker, model: 1, download: 0)
         attachScreenshot("网页阅读翻译", app)
-        app.buttons["reading-editor-done"].tap()
+        let close = app.buttons["reading-editor-done"]
+        let discard = app.alerts["放弃未保存的修改？"]
+        close.tap()
+        XCTAssertTrue(discard.waitForExistence(timeout: 5))
+        discard.buttons["继续编辑"].tap()
+        XCTAssertTrue(discard.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(translation.label.contains("12 hectares"))
+        close.tap()
+        XCTAssertTrue(discard.waitForExistence(timeout: 5))
+        discard.buttons["放弃更改"].tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
         tapBrowserButton("translate-page", in: app)
         app.buttons["AI 翻译"].firstMatch.tap()
         app.buttons["translate-in-assistant"].tap()

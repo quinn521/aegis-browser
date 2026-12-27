@@ -15,6 +15,7 @@ interface ReadingState {
   method?: string; translated?: boolean; limited?: boolean;
   reading?: Array<[string, string]>;
   readingParagraphs?: string[];
+  standalone?: boolean[];
   aiBlocked?: 'forms'|'protected'|'length'|'settings';
   records?: ReadingRecord[]; revision?: string;
   tabsTruncated?: boolean;
@@ -276,7 +277,8 @@ export class ReadingWorkspace {
   }
 
   // 单次输入沿用阅读语言包的上限。所有批次完成且文档仍匹配才一起应用。
-  private async translateNodes(lines: string[], direction: string, status: HTMLElement) {
+  private async translateNodes(lines: string[], direction: string, status: HTMLElement,
+                               standalone?: boolean[]) {
     const result: string[] = [];
     const encoder = new TextEncoder();
     while (result.length < lines.length) {
@@ -296,7 +298,8 @@ export class ReadingWorkspace {
       const ended = (i: number) => /[.!?。！？]\s*$/u.test(lines[i] ?? '');
       result.push(...batch.translations.map((text, index) => {
         const i = offset + index;
-        const complete = (i === 0 || ended(i - 1)) && (i === lines.length - 1 || ended(i));
+        const complete = standalone?.[i] === true &&
+            (i === 0 || ended(i - 1)) && (i === lines.length - 1 || ended(i));
         return localTranslation(direction, lines[i] ?? '', text, complete);
       }));
     }
@@ -524,7 +527,7 @@ export class ReadingWorkspace {
           }
           awaitingModel = method === 'model';
           let translation = method === 'local' ?
-              await this.translateNodes(record.paragraphs, direction.value, status) :
+              await this.translateNodes(record.paragraphs, direction.value, status, state.standalone) :
               (await this.pageCommand({op: 'translate', id, language: target.value,
                 destination: state.destination, model: state.model})).draft?.translation;
           awaitingModel = false;

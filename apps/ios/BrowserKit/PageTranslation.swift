@@ -4,6 +4,7 @@ import WebKit
 /// 原文与节点的对应关系仅保存在当前文档的独立脚本环境里。
 public struct PageTranslation: Sendable {
     public let segments: [String]
+    public let standalone: [Bool]
     fileprivate let id: String
     fileprivate let tab: UUID
     fileprivate let url: URL
@@ -27,6 +28,18 @@ public struct PageTranslation: Sendable {
         return true;
     };
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    // 在原 DOM 上判断是否独占一个块。只传布尔值，不读取被过滤或截断的相邻正文。
+    const standalone = node => {
+      let child = node;
+      for (let depth = 0; depth < 16; ++depth) {
+        const parent = child.parentElement;
+        if (!parent || child.previousSibling || child.nextSibling) return false;
+        if (/^(block|list-item|table-cell|flow-root)$/.test(document.defaultView.getComputedStyle(parent).display))
+          return true;
+        child = parent;
+      }
+      return false;
+    };
     const segments = [], rows = [];
     let length = 0, node;
     while ((node = walker.nextNode())) {
@@ -85,7 +98,7 @@ public struct PageTranslation: Sendable {
         addEventListener('pagehide', restore, {once:true});
         return true;
     }};
-    return {segments};
+    return {segments, standalone: rows.map(row => standalone(row.node))};
     """#
 }
 
@@ -103,7 +116,9 @@ extension BrowserTab {
         guard result["sensitive"] == nil else { throw PageSnapshotError.sensitive }
         guard result["tooLarge"] == nil else { throw PageSnapshotError.tooLarge }
         guard let segments = result["segments"] as? [String], !segments.isEmpty else { throw PageSnapshotError.unavailable }
-        return PageTranslation(segments: segments, id: id, tab: instanceID, url: url, epoch: epoch, generation: generation)
+        let standalone = result["standalone"] as? [Bool] ?? []
+        return PageTranslation(segments: segments, standalone: standalone.count == segments.count ? standalone : [],
+                               id: id, tab: instanceID, url: url, epoch: epoch, generation: generation)
     }
 
     /// 发送前和写回前都重新核对。仅修改原文本节点，模型输出永远不作为 HTML 或脚本执行。

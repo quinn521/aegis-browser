@@ -347,6 +347,18 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
       const allowed = el => el && !el.isContentEditable && el.translate &&
         !el.closest('script,style,noscript,textarea,select,option,button,pre,code,svg,math,template,form,[contenteditable],[role=textbox],[aria-hidden=true],[hidden],[inert],.notranslate') &&
         el.checkVisibility({opacityProperty: true, visibilityProperty: true});
+      // 在原 DOM 上判断是否独占一个块。只传布尔值，不读取被过滤或截断的相邻正文。
+      const standalone = node => {
+        let child = node;
+        for (let depth = 0; depth < 16; ++depth) {
+          const parent = child.parentElement;
+          if (!parent || child.previousSibling || child.nextSibling) return false;
+          if (/^(block|list-item|table-cell|flow-root)$/.test(document.defaultView.getComputedStyle(parent).display))
+            return true;
+          child = parent;
+        }
+        return false;
+      };
       const items = [], paragraphs = [], readingItems = [];
       let bytes = 0, scanned = 0, limited = false;
       const encoder = new TextEncoder();
@@ -368,7 +380,8 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
       globalThis.__aegisTranslation = {id, items, readingItems, allowed, applied: false};
       const sensitive = Boolean(document.querySelector(
         'form,input,textarea,[contenteditable],[role=textbox],iframe,frame'));
-      return {paragraphs, sensitive, limited, readingParagraphs: readingItems.map(i => i.before.trim())};
+      return {paragraphs, sensitive, limited, standalone: items.map(i => standalone(i.node)),
+              readingParagraphs: readingItems.map(i => i.before.trim())};
     })(')JS" + id + "')";
   } else if (op == "read") {
     // 只读仍属于该文档且未被网页改写的片段，不重新抓取或发送页面。
@@ -469,6 +482,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
     std::string text;
     const bool has_forms = result.FindBool("sensitive").value_or(true);
     bool safe = !has_forms && !paragraphs->empty();
+    if (auto* standalone = result.FindList("standalone");
+        standalone && standalone->size() == paragraphs->size()) {
+      state.Set("standalone", std::move(*standalone));
+    }
     if (read_page && reading) {
       state.Set("readingParagraphs", std::move(*reading));
     }

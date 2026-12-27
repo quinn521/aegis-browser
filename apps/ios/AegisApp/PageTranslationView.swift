@@ -392,7 +392,7 @@ struct PageTranslationView: View {
         guard translations.count == preview.page.segments.count else { throw ModelClientError.invalidResponse }
         var corrected = translations
         if method == .local && language != .english {
-            for i in corrected.indices {
+            for i in corrected.indices where preview.page.standalone.indices.contains(i) && preview.page.standalone[i] {
                 corrected[i] = Self.venueTranslation(corrected[i], segments: preview.page.segments, at: i, traditional: language == .traditional)
             }
         }

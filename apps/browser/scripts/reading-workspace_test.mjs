@@ -36,6 +36,22 @@ const code = ts.transpileModule(readFileSync(base + 'reading_workspace.ts', 'utf
   assert.equal(pairs().length, 3);
   assert.equal(vm.runInContext(apply + "abc' , null)", context), true);
   assert.equal(bodyDocument.querySelector('p').textContent, '$99');
+  // 可见但不参与翻译的前后缀不能让半句话成为完整导览。截断时同样处理。
+  Object.defineProperty(article.window.HTMLSpanElement.prototype, 'translate',
+    {get() { return !this.closest('[translate=no], .notranslate'); }});
+  bodyDocument.body.innerHTML = '<p><span translate=no>For registered users, </span>the museum map shows accessible exits.</p>' +
+      '<p>The museum map shows accessible exits<span class="notranslate"> in your access zone.</span></p>' +
+      '<p><strong>The museum has accessible exits.</strong></p>';
+  const filtered = vm.runInContext(capture + "def')", context);
+  assert.deepEqual(Array.from(filtered.paragraphs), ['the museum map shows accessible exits.',
+    'The museum map shows accessible exits', 'The museum has accessible exits.']);
+  assert.deepEqual(Array.from(filtered.standalone ?? []), [false, false, true]);
+  bodyDocument.body.innerHTML = '<p>Text.</p>'.repeat(1023) +
+      '<p>The museum map shows accessible exits<span> in your access zone.</span></p>';
+  const truncated = vm.runInContext(capture + "ghi')", context);
+  assert.equal(truncated.limited, true);
+  assert.equal(truncated.standalone.length, 1024);
+  assert.equal(truncated.standalone.at(-1), false);
 }
 const exports = {};
 const localCalls = [];
@@ -526,6 +542,9 @@ const childAgeCases = [
   [fare, '12岁以下儿童和 60 岁以上人士免费。'],
   [fare, '12歲以下兒童免費。'],
 ];
+localReply = {translations: ['可进入的出口', '可进入的出口']};
+assert.deepEqual(Array.from(await page.translateNodes(Array(2).fill('The museum map shows accessible exits.'),
+    'en-zh', el('view'), [false, true])), ['可进入的出口', '无障碍出口']);
 // 跨 strong/span 的限定词可能在前一节点、后一节点，甚至另一批次。
 for (const tag of ['strong', 'span']) {
   const fragment = new JSDOM('<p>The museum map shows accessible exits <' + tag +
@@ -544,7 +563,7 @@ for (const tag of ['strong', 'span']) {
     return {translations};
   };
   try {
-    assert.deepEqual(Array.from(await page.translateNodes(original, 'en-zh', el('view'))).slice(-5), expected.slice(-5));
+    assert.deepEqual(Array.from(await page.translateNodes(original, 'en-zh', el('view'), original.map(() => true))).slice(-5), expected.slice(-5));
   } finally {
     page.pageLocal.run = previous;
     fragment.window.close();
