@@ -1,6 +1,6 @@
-From 5c308930bed5ada1fcfe980163cdf625932f8810 Mon Sep 17 00:00:00 2001
+From b2e27af7636406ca9e64972ca945fdd9f663f4d3 Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 06:25:25 +0800
+Date: Mon, 28 Dec 2026 06:34:15 +0800
 Subject: [PATCH] Protect reader page actions and source evidence
 
 ---
@@ -10,14 +10,14 @@ Subject: [PATCH] Protect reader page actions and source evidence
  .../aegis/webpage_capture_browsertest.cc      | 49 ++++++++++++-
  .../render_view_context_menu.cc               |  3 +-
  chrome/browser/resources/aegis_agent/agent.ts | 54 +++++++++++---
- .../aegis_agent/reading_workspace.ts          | 60 ++++++++++++----
+ .../aegis_agent/reading_workspace.ts          | 64 +++++++++++++----
  chrome/browser/ui/toolbar/app_menu_model.cc   | 25 +++++--
  .../aegis_agent/aegis_agent_side_panel.cc     |  9 +--
  .../aegis_agent/aegis_agent_page_handler.cc   | 27 +++----
  .../ui/webui/aegis_agent/aegis_agent_ui.cc    | 12 ++--
  .../ui/webui/aegis_agent/aegis_agent_ui.h     |  4 +-
- .../ui/webui/aegis_agent/reading_workspace.cc | 45 +++++++++---
- 13 files changed, 303 insertions(+), 88 deletions(-)
+ .../ui/webui/aegis_agent/reading_workspace.cc | 50 ++++++++++---
+ 13 files changed, 310 insertions(+), 90 deletions(-)
 
 diff --git a/chrome/browser/aegis/agent/aegis_agent_browsertest.cc b/chrome/browser/aegis/agent/aegis_agent_browsertest.cc
 index e0899b5615e35d4f434243dc5471310978d4f26b..fb99ede123be6b3d4724a698689d9f548b48db8d 100644
@@ -346,7 +346,7 @@ index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..9cf1bdd01b41a53b95979226a6d24c05
    // 分别核对免票与赠图的资格，不将模型的首句直接当作核实结果。
    const map = source.match(/\bvisitors aged (\d{1,2}) and under receive a free (?:pocket )?map\./i);
 diff --git a/chrome/browser/resources/aegis_agent/reading_workspace.ts b/chrome/browser/resources/aegis_agent/reading_workspace.ts
-index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31102a4279 100644
+index b84dded631b365255b263f3559da409806e4659e..e9db4cbfd7a6c8511488eacf3dc2a3debd317e5d 100644
 --- a/chrome/browser/resources/aegis_agent/reading_workspace.ts
 +++ b/chrome/browser/resources/aegis_agent/reading_workspace.ts
 @@ -14,6 +14,8 @@ interface ReadingRecord {
@@ -358,7 +358,7 @@ index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31
    aiBlocked?: 'forms'|'protected'|'length'|'settings';
    records?: ReadingRecord[]; revision?: string;
    tabsTruncated?: boolean;
-@@ -91,20 +93,41 @@ function clarifyChildAge(source: string, text: string): string {
+@@ -91,20 +93,42 @@ function clarifyChildAge(source: string, text: string): string {
  // 仅处理线下导览中的明确设施名。文件、网络和否定语境沿用原译。
  function clarifyAccessibleRoute(source: string, translated: string): string {
    if (!/\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i.test(source) ||
@@ -382,7 +382,8 @@ index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31
 +    if (!match || matches.length !== 1) return false;
 +    // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
 +    const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
-+    const tail = source.slice((match.index ?? 0) + match[0].length).trim().split(/[.!?;]/, 1)[0]?.trim() ?? '';
++    // 不能丢弃分号、句号之后的资格解释。
++    const tail = source.slice((match.index ?? 0) + match[0].length).trim().replace(/[.!?]$/, '');
 +    const guide =
 +        /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
 +        /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
@@ -402,14 +403,14 @@ index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31
  
 -function localTranslation(direction: string, source: string, text: string): string {
 -  return direction === 'en-zh' ? clarifyAccessibleRoute(source, clarifyChildAge(source, text)) : text;
-+function localTranslation(direction: string, source: string, text: string, complete = true): string {
++function localTranslation(direction: string, source: string, text: string, complete: boolean): string {
 +  if (direction !== 'en-zh') return text;
 +  const age = clarifyChildAge(source, text);
 +  return complete ? clarifyAccessibleRoute(source, age) : age;
  }
  
  export class ReadingWorkspace {
-@@ -254,7 +277,8 @@ export class ReadingWorkspace {
+@@ -254,7 +278,8 @@ export class ReadingWorkspace {
    }
  
    // 单次输入沿用阅读语言包的上限。所有批次完成且文档仍匹配才一起应用。
@@ -419,7 +420,7 @@ index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31
      const result: string[] = [];
      const encoder = new TextEncoder();
      while (result.length < lines.length) {
-@@ -269,8 +293,15 @@ export class ReadingWorkspace {
+@@ -269,8 +294,15 @@ export class ReadingWorkspace {
        const batch = await this.pageLocal.run({op: 'translate', direction, paragraphs},
            progress => { this.localProgress(status, progress); });
        if (batch.translations?.length !== paragraphs.length) throw Error('invalid_result');
@@ -437,7 +438,7 @@ index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31
      }
      return result;
    }
-@@ -496,7 +527,7 @@ export class ReadingWorkspace {
+@@ -496,7 +528,7 @@ export class ReadingWorkspace {
            }
            awaitingModel = method === 'model';
            let translation = method === 'local' ?
@@ -446,7 +447,7 @@ index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31
                (await this.pageCommand({op: 'translate', id, language: target.value,
                  destination: state.destination, model: state.model})).draft?.translation;
            awaitingModel = false;
-@@ -543,9 +574,10 @@ export class ReadingWorkspace {
+@@ -543,9 +575,10 @@ export class ReadingWorkspace {
          const article = node('article');
          article.dir = 'auto';
          article.tabIndex = 0;
@@ -458,6 +459,16 @@ index b84dded631b365255b263f3559da409806e4659e..70fe70f7ba720055febcfe1daf326a31
          choices.replaceChildren(translate, article);
          status.textContent = packText('临时阅读 · 未保存', 'Temporary reading · not saved', '暫時閱讀 · 未儲存');
          article.focus();
+@@ -876,7 +909,8 @@ export class ReadingWorkspace {
+           this.localBusy = false;
+           const ok = await this.run({op: 'translate_local', id: record.id, draft, language: result.language,
+             translation: result.translations.map((line: string, i: number) =>
+-                localTranslation(direction.value, record.paragraphs.at(i) ?? '', line)),
++                // 保存的阅读记录没有原网页的节点边界，不能推断无障碍设施。
++                localTranslation(direction.value, record.paragraphs.at(i) ?? '', line, false)),
+             quote: quote.value, note: note.value, group: group.value});
+           if (!ok) status.textContent = element('status').textContent;
+         } catch (error) {
 diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
 index 8890ad80d8e69d45b95dde7424344e999de1af07..f54f2397dc67f26f84168c65aae9475d3a0a107e 100644
 --- a/chrome/browser/ui/toolbar/app_menu_model.cc
@@ -712,10 +723,10 @@ index 5605175b1b68ae8efa4c2ace9dd34f1002b21299..d0ba3f9f1a8066b55ae83851f0c30ecd
                               base::WeakPtr<Embedder> host);
  #endif
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..0e32c40acd8075c9635947030fd4583ecd523598 100644
+index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..a280fba6fee26c2416cf66f5c2fbacfb8a04af74 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-@@ -347,31 +347,48 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
+@@ -347,31 +347,51 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
        const allowed = el => el && !el.isContentEditable && el.translate &&
          !el.closest('script,style,noscript,textarea,select,option,button,pre,code,svg,math,template,form,[contenteditable],[role=textbox],[aria-hidden=true],[hidden],[inert],.notranslate') &&
          el.checkVisibility({opacityProperty: true, visibilityProperty: true});
@@ -754,11 +765,14 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..0e32c40acd8075c9635947030fd4583e
          paragraphs.push(text);
        }
 -      globalThis.__aegisTranslation = {id, items, allowed, applied: false};
-+      globalThis.__aegisTranslation = {id, items, readingItems, allowed, applied: false};
++      const whole = items.map(i => standalone(i.node));
++      const boundariesIntact = () => items.every((item, index) =>
++          !whole[index] || !/\baccessible\b/i.test(item.before) || standalone(item.node));
++      globalThis.__aegisTranslation = {id, items, readingItems, allowed, boundariesIntact, applied: false};
        const sensitive = Boolean(document.querySelector(
          'form,input,textarea,[contenteditable],[role=textbox],iframe,frame'));
 -      return {paragraphs, sensitive, limited};
-+      return {paragraphs, sensitive, limited, standalone: items.map(i => standalone(i.node)),
++      return {paragraphs, sensitive, limited, standalone: whole,
 +              readingParagraphs: readingItems.map(i => i.before.trim())};
      })(')JS" + id + "')";
    } else if (op == "read") {
@@ -771,7 +785,16 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..0e32c40acd8075c9635947030fd4583e
            i.node.parentElement === i.parent && i.node.data === i.after && state.allowed(i.parent))
            .map(i => [i.before.trim(), i.after.trim()]);
        return reading.length ? {reading} : null;
-@@ -447,7 +464,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+@@ -411,7 +431,7 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
+         delete globalThis.__aegisTranslation;
+         return true;
+       }
+-      if (values.length !== state.items.length ||
++      if (values.length !== state.items.length || !state.boundariesIntact() ||
+           state.items.some(i => !current(i) || i.node.data !== i.before || !state.allowed(i.parent))) return false;
+       state.items.forEach((i, index) => {
+         i.after = i.before.replace(i.before.trim(), () => values[index]);
+@@ -447,7 +467,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
    }
    auto* paragraphs = result.FindList("paragraphs");
    const bool translated = result.FindBool("translated").value_or(false);
@@ -783,7 +806,7 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..0e32c40acd8075c9635947030fd4583e
      Reply(std::move(callback), {}, "page_text_unavailable");
      return;
    }
-@@ -461,7 +481,14 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+@@ -461,7 +484,14 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
    if (!translated) {
      std::string text;
      const bool has_forms = result.FindBool("sensitive").value_or(true);

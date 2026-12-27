@@ -106,7 +106,8 @@ function clarifyAccessibleRoute(source: string, translated: string): string {
     if (!match || matches.length !== 1) return false;
     // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
     const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
-    const tail = source.slice((match.index ?? 0) + match[0].length).trim().split(/[.!?;]/, 1)[0]?.trim() ?? '';
+    // 不能丢弃分号、句号之后的资格解释。
+    const tail = source.slice((match.index ?? 0) + match[0].length).trim().replace(/[.!?]$/, '');
     const guide =
         /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
         /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
@@ -124,7 +125,7 @@ function clarifyAccessibleRoute(source: string, translated: string): string {
   return translated;
 }
 
-function localTranslation(direction: string, source: string, text: string, complete = true): string {
+function localTranslation(direction: string, source: string, text: string, complete: boolean): string {
   if (direction !== 'en-zh') return text;
   const age = clarifyChildAge(source, text);
   return complete ? clarifyAccessibleRoute(source, age) : age;
@@ -908,7 +909,8 @@ export class ReadingWorkspace {
           this.localBusy = false;
           const ok = await this.run({op: 'translate_local', id: record.id, draft, language: result.language,
             translation: result.translations.map((line: string, i: number) =>
-                localTranslation(direction.value, record.paragraphs.at(i) ?? '', line)),
+                // 保存的阅读记录没有原网页的节点边界，不能推断无障碍设施。
+                localTranslation(direction.value, record.paragraphs.at(i) ?? '', line, false)),
             quote: quote.value, note: note.value, group: group.value});
           if (!ok) status.textContent = element('status').textContent;
         } catch (error) {

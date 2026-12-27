@@ -46,6 +46,10 @@ const code = ts.transpileModule(readFileSync(base + 'reading_workspace.ts', 'utf
   assert.deepEqual(Array.from(filtered.paragraphs), ['the museum map shows accessible exits.',
     'The museum map shows accessible exits', 'The museum has accessible exits.']);
   assert.deepEqual(Array.from(filtered.standalone ?? []), [false, false, true]);
+  bodyDocument.querySelector('p:last-child').insertAdjacentHTML('beforeend',
+      '<span translate=no> that your wristband can unlock.</span>');
+  assert.equal(vm.runInContext(apply + "def', ['出口', '出口', '无障碍出口'])", context), false);
+  assert.equal(bodyDocument.querySelector('strong').textContent, 'The museum has accessible exits.');
   bodyDocument.body.innerHTML = '<p>Text.</p>'.repeat(1023) +
       '<p>The museum map shows accessible exits<span> in your access zone.</span></p>';
   const truncated = vm.runInContext(capture + "ghi')", context);
@@ -231,6 +235,18 @@ assert.equal(el('draft-note').value, '离线翻译前的批注');
 assert.equal(el('draft').querySelector('.reading-local-controls select').value, 'fr-en', '翻译回包重绘后保留用户选择的方向');
 assert.equal(el('draft').querySelector('.reading-pairs').textContent.includes('Offline translation'), true);
 assert.equal(localCalls.some(request => request.op === 'research'), false);
+// 阅读库缺少原页面的节点边界。不能把跨段限定词当成独立的翻译任务做设施校词。
+reply = {draft: {...fixture, id: 'split', paragraphs: ['The museum map shows accessible exits',
+    'that your wristband can unlock.'], translation: []}, canTranslate: true};
+event(el('capture'), 'click'); await flush();
+const splitDirection = el('draft').querySelector('.reading-local-controls select');
+splitDirection.add(new dom.window.Option('en-zh', 'en-zh'));
+splitDirection.value = 'en-zh'; event(splitDirection, 'change');
+localReply = {translations: ['博物馆地图显示可进入的出口', '您的手环可以打开。'], language: 'zh'};
+event(button('LocalTranslate'), 'click'); await flush(); await flush();
+assert.equal(calls.at(-1).op, 'translate_local');
+assert.equal(localCalls.at(-1).direction, 'en-zh');
+assert.deepEqual(Array.from(calls.at(-1).translation), localReply.translations);
 // 下载管理会刷新资料列表；已保存条目里尚未提交的批注不能因此丢失。
 reply = {records: [fixture], minimEnabled: true, phishlangEnabled: false};
 el('search').value = ''; event(el('search'), 'input');
@@ -339,7 +355,8 @@ const chooseDefault = async method => {
 const panel = selector => document.querySelector('#page-translation ' + selector);
 const action = text => [...document.querySelectorAll('#page-translation button')].find(b => b.textContent === text);
 // 新用户只预选本机，缺包时保留管理入口，不下载也不转交在线服务。
-const local = vm.runInNewContext(code + '\nlocalTranslation', {exports: {}, require: () => ({})});
+const translateStandalone = vm.runInNewContext(code + '\nlocalTranslation', {exports: {}, require: () => ({})});
+const local = (direction, source, text) => translateStandalone(direction, source, text, true);
 for (const modifier of ['publicly', 'publicly and easily', 'digitally', 'privately', 'remotely', 'freely']) {
   const source = 'The museum has ' + modifier + ' accessible exits.';
   assert.equal(local('en-zh', source, '博物馆有可进入的出口。'), '博物馆有可进入的出口。');
@@ -361,6 +378,8 @@ for (const restricted of [
 assert.equal(local('en-zh', 'The museum lists accessible route maps for staff only.', '可访问的路线图'), '可访问的路线图');
 for (const phrase of [
   'Your wristband color determines the accessible exits at the museum.',
+  'The museum map shows accessible exits; here “accessible” means your wristband unlocks the gate.',
+  'The museum map shows accessible exits. Your wristband unlocks them.',
   'The museum lists accessible exits for registered users.',
   'Your pass color determines which accessible exits the museum lists.',
   'The museum map shows accessible exits in your access zone.',

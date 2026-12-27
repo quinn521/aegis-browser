@@ -225,6 +225,8 @@ test('Android 场馆出口和路线图受门禁、资格或账户限制时保留
   ]) assert.equal(translated(source, text, language), text, source);
   for (const phrase of [
     'Your wristband color determines the accessible exits at the museum.',
+    'The museum map shows accessible exits; here “accessible” means your wristband unlocks the gate.',
+    'The museum map shows accessible exits. Your wristband unlocks them.',
     'The museum lists accessible exits for registered users.',
     'Your pass color determines which accessible exits the museum lists.',
     'The museum map shows accessible exits in your access zone.',

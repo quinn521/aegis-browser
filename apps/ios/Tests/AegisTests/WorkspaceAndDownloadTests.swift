@@ -76,6 +76,13 @@ final class WorkspaceAndDownloadTests: XCTestCase {
         XCTAssertFalse(draft.segments.joined().contains("SECRET"))
         XCTAssertEqual(draft.standalone.count, draft.segments.count)
         XCTAssertEqual(Array(draft.standalone.suffix(3)), [false, false, true])
+        _ = try await view.evaluateJavaScript("""
+            document.body.lastElementChild.insertAdjacentHTML('beforeend',
+              '<span id="late-access" translate=no> that your wristband can unlock.</span>')
+        """)
+        do { try await tab.checkPageTranslation(draft, applying: draft.segments.map { _ in "过期" }); XCTFail("句界已变") }
+        catch { XCTAssertTrue(error is PageSnapshotError) }
+        _ = try await view.evaluateJavaScript("document.getElementById('late-access').remove()")
         XCTAssertFalse(draft.segments.joined().contains("private form text"))
         _ = try await view.evaluateJavaScript("document.querySelector('p').textContent = '内容变化'")
         do { try await tab.checkPageTranslation(draft, applying: draft.segments.map { _ in "错位" }); XCTFail("已变更") }

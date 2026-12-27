@@ -1,15 +1,15 @@
-From 4ebb112d1cb8a22822dd56bb2ecb03a394541c0a Mon Sep 17 00:00:00 2001
+From 6bbd85d8af14b5ef51138ef262b9049eafa099d5 Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 06:24:49 +0800
+Date: Mon, 28 Dec 2026 06:34:02 +0800
 Subject: [PATCH] Keep numeric rows in Android reading and preserve access
  conditions
 
 ---
- .../ui/webui/aegis_agent/reading_workspace.cc | 69 +++++++++++++++----
- 1 file changed, 54 insertions(+), 15 deletions(-)
+ .../ui/webui/aegis_agent/reading_workspace.cc | 72 +++++++++++++++----
+ 1 file changed, 57 insertions(+), 15 deletions(-)
 
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index ef4c6d2b35b333b024c4f7f131a2572d63d64017..3353c198dd3239409c2359252c94f77de62dc19f 100644
+index ef4c6d2b35b333b024c4f7f131a2572d63d64017..be5c5da4ef109b99d263c6bc58fc287b12335930 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 @@ -90,19 +90,33 @@ constexpr char kPageText[] = R"js((id => {
@@ -50,7 +50,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..3353c198dd3239409c2359252c94f77d
    if (!rows.length) return [];
    // 只消除一个明确的儿童年龄上限歧义。排除否定、区间、多个年龄和不同数字。
    const clarifyChildAge = (source, text, target) => {
-@@ -128,20 +142,37 @@ constexpr char kPageText[] = R"js((id => {
+@@ -128,20 +142,40 @@ constexpr char kPageText[] = R"js((id => {
          /\b(?:inaccessible|no|not|never|without|except|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
        return text;
      }
@@ -73,7 +73,10 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..3353c198dd3239409c2359252c94f77d
 +      const match = matches[0];
 +      // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
 +      const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
-+      const tail = source.slice(match.index + match[0].length).trim().split(/[.!?;]/, 1)[0].trim();
++      // 独立的设施状态说明不改变导览语义。其他后续条款可能是通行资格解释。
++      const tail = source.slice(match.index + match[0].length).trim()
++          .replace(/[.!?]\s+(?:the )?(?:lifts?|elevators?|ramps?|restrooms?) (?:is|are) (?:unavailable|closed|open)[.!?]?$/i, '')
++          .replace(/[.!?]$/, '');
 +      const guide =
 +          /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
 +          /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
@@ -93,7 +96,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..3353c198dd3239409c2359252c94f77d
                            target === 'zh-TW' ? '無障礙出口' : '无障碍出口');
      return text;
    };
-@@ -190,8 +221,15 @@ constexpr char kPageText[] = R"js((id => {
+@@ -190,8 +224,15 @@ constexpr char kPageText[] = R"js((id => {
            !rows.every(r => canRead(r.node) && r.node.parentNode === r.parent &&
                r.node.data === r.original)) return false;
        if (target) {
@@ -111,7 +114,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..3353c198dd3239409c2359252c94f77d
          if (bytes.encode(JSON.stringify(clarified)).length <= 65536) values = clarified;
        }
        for (const [i, r] of rows.entries()) {
-@@ -206,11 +244,12 @@ constexpr char kPageText[] = R"js((id => {
+@@ -206,11 +247,12 @@ constexpr char kPageText[] = R"js((id => {
        return true;
      },
      reading() {

@@ -67,9 +67,11 @@ public struct PageTranslation: Sendable {
         delete globalThis.restorePage;
         removeEventListener('pagehide', restore);
     };
+    const whole = rows.map(row => standalone(row.node));
     globalThis.pageDraft = {id, run(translations, language) {
         if (location.href !== expectedURL || sensitive() ||
-            rows.some(row => !intact(row) || row.node.data !== row.original)) return false;
+            rows.some((row, index) => !intact(row) || row.node.data !== row.original ||
+                (whole[index] && /\baccessible\b/i.test(row.original) && !standalone(row.node)))) return false;
         if (!translations) return true;
         if (translations.length !== rows.length) return false;
         rows.forEach((row, index) => {
@@ -98,7 +100,7 @@ public struct PageTranslation: Sendable {
         addEventListener('pagehide', restore, {once:true});
         return true;
     }};
-    return {segments, standalone: rows.map(row => standalone(row.node))};
+    return {segments, standalone: whole};
     """#
 }
 

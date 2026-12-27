@@ -377,10 +377,13 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
         items.push(item);
         paragraphs.push(text);
       }
-      globalThis.__aegisTranslation = {id, items, readingItems, allowed, applied: false};
+      const whole = items.map(i => standalone(i.node));
+      const boundariesIntact = () => items.every((item, index) =>
+          !whole[index] || !/\baccessible\b/i.test(item.before) || standalone(item.node));
+      globalThis.__aegisTranslation = {id, items, readingItems, allowed, boundariesIntact, applied: false};
       const sensitive = Boolean(document.querySelector(
         'form,input,textarea,[contenteditable],[role=textbox],iframe,frame'));
-      return {paragraphs, sensitive, limited, standalone: items.map(i => standalone(i.node)),
+      return {paragraphs, sensitive, limited, standalone: whole,
               readingParagraphs: readingItems.map(i => i.before.trim())};
     })(')JS" + id + "')";
   } else if (op == "read") {
@@ -428,7 +431,7 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
         delete globalThis.__aegisTranslation;
         return true;
       }
-      if (values.length !== state.items.length ||
+      if (values.length !== state.items.length || !state.boundariesIntact() ||
           state.items.some(i => !current(i) || i.node.data !== i.before || !state.allowed(i.parent))) return false;
       state.items.forEach((i, index) => {
         i.after = i.before.replace(i.before.trim(), () => values[index]);
