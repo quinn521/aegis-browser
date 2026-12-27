@@ -294,7 +294,7 @@ test('Android 横屏盾牌共用底栏留白，宽短窗口合并页签并保留
 
 test('Android 工具栏翻译沿用网页菜单的默认方式、原文恢复和发送确认', () => {
   const toolbar = readFileSync(new URL(
-      '../../patches-android/0503-android-toolbar-page-translation.patch', import.meta.url), 'utf8');
+      '../../patches-android/0504-android-toolbar-page-translation.patch', import.meta.url), 'utf8');
   const catalog = files.get(catalogPath);
   const changes = toolbar.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++'))
       .map(line => line.slice(1).trim()).join(' ');
