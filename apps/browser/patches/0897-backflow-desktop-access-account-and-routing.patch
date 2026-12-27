@@ -16135,7 +16135,7 @@ index 0000000000000000000000000000000000000000..f63091975e66ae1ea77c9e89a393e8c1
 +}  // namespace
 +}  // namespace aegis::access
 diff --git a/chrome/browser/aegis/aegis_prefs.cc b/chrome/browser/aegis/aegis_prefs.cc
-index fa45d74865e00343b9e47249a48a60c839af6bab..63d0121bf2eeac02be1da37b81f10b6360ba507e 100644
+index d78250847c43b05b884894dfa7e93dfe2dd3deb3..29a6d602ff2864795666ee1a1621311ebbf60a8c 100644
 --- a/chrome/browser/aegis/aegis_prefs.cc
 +++ b/chrome/browser/aegis/aegis_prefs.cc
 @@ -34,6 +34,39 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
@@ -16179,7 +16179,7 @@ index fa45d74865e00343b9e47249a48a60c839af6bab..63d0121bf2eeac02be1da37b81f10b63
                                     GestureSettings::Defaults().ToValue());
    registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);
 diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
-index ed76f9c9889f7b360f38c3dc7ca85f84a1c1c0d8..50322e7339ee78808b01a48094864bf9b89418f7 100644
+index 50c7ca1589a6f36c6421ca7a9b14a000cec2b2ca..13b37f423dc4ea94ef6bb96c0dfdc8c27744e21d 100644
 --- a/chrome/browser/aegis/aegis_service.cc
 +++ b/chrome/browser/aegis/aegis_service.cc
 @@ -42,6 +42,11 @@
@@ -17094,7 +17094,7 @@ index a37f070c254c4bd622f3ad382e0ad708d21c8f2a..5205a32f88a92b64a3af6e72cee44ca4
 +  return refresh();
 +}
 diff --git a/chrome/browser/resources/aegis/aegis.html b/chrome/browser/resources/aegis/aegis.html
-index 2944794b678e6aac218b065ecd1ec4aebadc1dd6..50dfce736b27bd233f50649b46cace178138dd52 100644
+index 1965972897a52f3017e5489c02e7748d5e4afcb9..97f0aea28f03adcf15b216efc92b64fe2f8830f0 100644
 --- a/chrome/browser/resources/aegis/aegis.html
 +++ b/chrome/browser/resources/aegis/aegis.html
 @@ -26,6 +26,29 @@
@@ -17128,7 +17128,7 @@ index 2944794b678e6aac218b065ecd1ec4aebadc1dd6..50dfce736b27bd233f50649b46cace17
          <div class="health">
            <span class="health-dot" id="health-dot" aria-hidden="true"></span>
 diff --git a/chrome/browser/resources/aegis/aegis.ts b/chrome/browser/resources/aegis/aegis.ts
-index fc436d8ca163d2f912a6ade7ab8bd44a867e4e21..b4cdb32c9ba27476d9ced3bba94e5a7cdfb94c32 100644
+index c5512d669689edb7d712a757a6353dc1fc02e015..aaa8e75bf4fd8edd90854ac9dbdd9b3b37bfb18d 100644
 --- a/chrome/browser/resources/aegis/aegis.ts
 +++ b/chrome/browser/resources/aegis/aegis.ts
 @@ -68,6 +68,7 @@ interface AegisStatus {
@@ -17165,7 +17165,7 @@ index fc436d8ca163d2f912a6ade7ab8bd44a867e4e21..b4cdb32c9ba27476d9ced3bba94e5a7c
      void initializeImageOcrSettings().catch((error) => { console.error(error); });
    }
 diff --git a/chrome/browser/resources/aegis/mobile_settings.ts b/chrome/browser/resources/aegis/mobile_settings.ts
-index d04cec73432aef79521127db283083cc8e19ff22..e485d00d3ab93c10b0ceebf11321910b2451cda9 100644
+index 056537e6c2a383d4d40307e9517c4427037c0fa3..64d2660c26941389f4dcf9a935613d43f4e18153 100644
 --- a/chrome/browser/resources/aegis/mobile_settings.ts
 +++ b/chrome/browser/resources/aegis/mobile_settings.ts
 @@ -1,7 +1,13 @@
@@ -17486,7 +17486,7 @@ index 556d08ea38d499deb35fc605d296fa38018f3924..fd662be7adea7c8a8709ae60616cfadd
  
  if (location.origin === "chrome://aegis" && location.pathname === "/proxy.html") {
 diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.html b/chrome/browser/resources/settings/aegis_page/aegis_page.html
-index 0bcddfc1f7d598668b7da20854d1a8562b4b5507..09eebcd5950200689b3cc24ed5274b36c111e2f9 100644
+index f477b384911e3b1b56a228f87775da5521d14607..5f7358ef2e0ca29965b9e65adfb408fe7b2abe61 100644
 --- a/chrome/browser/resources/settings/aegis_page/aegis_page.html
 +++ b/chrome/browser/resources/settings/aegis_page/aegis_page.html
 @@ -185,7 +185,12 @@
@@ -17615,7 +17615,7 @@ index 0bcddfc1f7d598668b7da20854d1a8562b4b5507..09eebcd5950200689b3cc24ed5274b36
    </div>
  </template>
 diff --git a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
-index f2101b07417e102df57e160cc6203800321caa1b..06f72e16567e8224c17c01341db7b0b2dc0b7663 100644
+index 0473bc3d83452cf68984efc4e0980435ce3ec421..94a58dda64552e521b5ba82aea6168e8c08c7251 100644
 --- a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
 +++ b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
 @@ -44,6 +44,8 @@
@@ -19716,7 +19716,7 @@ index 7b40eeb91b8395243e38802d844d41fdcc1eb78f..ef3cd62948a3697def5d177dbbf374d6
  }
  }  // namespace aegis::link
 diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
-index 46cc7bca5a924319e5b7b44e0adbc1c2589ea3a1..b199ea5ab7cab07cf7526fffdc9c26f587d453db 100644
+index 73337aae82c1580bf3a3f389f217f1239363f18e..4c2d912c18d5d0bb20e0a624fba67ea7467e21b3 100644
 --- a/chrome/browser/ui/webui/settings/settings_ui.cc
 +++ b/chrome/browser/ui/webui/settings/settings_ui.cc
 @@ -313,7 +313,7 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)

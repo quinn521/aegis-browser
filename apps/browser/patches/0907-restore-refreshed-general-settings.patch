@@ -14,7 +14,7 @@ Refs gcsagroup/aegis-browser#359
  2 files changed, 12 insertions(+), 3 deletions(-)
 
 diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.ts b/chrome/browser/resources/settings/aegis_page/aegis_page.ts
-index 9bc63fac07854118e0d3cff081741f91cd5eaa8d..d053f0a48d886a88bf5378fcf53429b35a62b73b 100644
+index c96d3ddfd655f43f3282f754c847ded61ff2bec7..f9216c350a0e16384da320ac49ddd61e0198790e 100644
 --- a/chrome/browser/resources/settings/aegis_page/aegis_page.ts
 +++ b/chrome/browser/resources/settings/aegis_page/aegis_page.ts
 @@ -130,7 +130,7 @@ export class SettingsAegisPageElement extends PolymerElement {
