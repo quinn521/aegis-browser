@@ -1,6 +1,6 @@
-From 255836945861111fe645ada206759f21eae9a0cf Mon Sep 17 00:00:00 2001
+From 0ee3a8a52f54303ae99edd2035a547e16db376dd Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 05:48:27 +0800
+Date: Mon, 28 Dec 2026 06:01:21 +0800
 Subject: [PATCH] Protect reader page actions and source evidence
 
 ---
@@ -9,15 +9,15 @@ Subject: [PATCH] Protect reader page actions and source evidence
  chrome/browser/aegis/reading_translation.h    | 70 +++++++++++++------
  .../aegis/webpage_capture_browsertest.cc      | 49 ++++++++++++-
  .../render_view_context_menu.cc               |  3 +-
- chrome/browser/resources/aegis_agent/agent.ts | 24 +++++--
- .../aegis_agent/reading_workspace.ts          | 28 +++++---
+ chrome/browser/resources/aegis_agent/agent.ts | 48 +++++++++++--
+ .../aegis_agent/reading_workspace.ts          | 37 +++++++---
  chrome/browser/ui/toolbar/app_menu_model.cc   | 25 +++++--
  .../aegis_agent/aegis_agent_side_panel.cc     |  9 +--
  .../aegis_agent/aegis_agent_page_handler.cc   | 27 +++----
  .../ui/webui/aegis_agent/aegis_agent_ui.cc    | 12 ++--
  .../ui/webui/aegis_agent/aegis_agent_ui.h     |  4 +-
  .../ui/webui/aegis_agent/reading_workspace.cc | 28 +++++---
- 13 files changed, 236 insertions(+), 76 deletions(-)
+ 13 files changed, 267 insertions(+), 78 deletions(-)
 
 diff --git a/chrome/browser/aegis/agent/aegis_agent_browsertest.cc b/chrome/browser/aegis/agent/aegis_agent_browsertest.cc
 index e0899b5615e35d4f434243dc5471310978d4f26b..fb99ede123be6b3d4724a698689d9f548b48db8d 100644
@@ -270,10 +270,15 @@ index 1ff0eb908847c7b8d1ab8d7c6769b24b8f773d47..3d54ada7059c097ed4da8a8d06d81403
        return navigation_allowed && IsTranslateEnabled();
  
 diff --git a/chrome/browser/resources/aegis_agent/agent.ts b/chrome/browser/resources/aegis_agent/agent.ts
-index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..fc13ea7b0a6f4b5d0fe9f72af22822572f022d3e 100644
+index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..517419fba173fbe6b8bcf40eef1e9c54e47af324 100644
 --- a/chrome/browser/resources/aegis_agent/agent.ts
 +++ b/chrome/browser/resources/aegis_agent/agent.ts
-@@ -576,23 +576,39 @@ function checkAdmission(question: string, source: string, answer: string): strin
+@@ -572,27 +572,63 @@ function initializeQuestions(separate = false) {
+ 
+ // 只核对网页明确给出的成人价和免票年龄。缺乏依据时保留可展开的完整模型原答。
+ function checkAdmission(question: string, source: string, answer: string): string {
+-  const age = question.match(/\baged?\s+(\d{1,2})\b|\b(\d{1,2})[ -]years?[ -]old\b|(\d{1,2})\s*[岁歲]/i);
++  const age = question.match(/\baged?\s+(\d{1,2})\b|\b(\d{1,2})[ -]years?[ -]old\b|(\d{1,2})\s*[周週]?[岁歲]/i);
    if (!age || !/admission|ticket|entr(?:y|ance)|enter|free|票|入[场場馆館園园]/i.test(question) ||
        /\badults?\b|成人|大人/i.test(question)) return '';
    const boundary = source.match(/(?:children|kids)\s+under\s+(\d{1,2})\s+enter\s+free\b|未[满滿]\s*(\d{1,2})\s*[岁歲](?:的)?(?:儿童|兒童)?(?:免票|免费入场|免費入場)/i);
@@ -284,6 +289,17 @@ index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..fc13ea7b0a6f4b5d0fe9f72af2282257
 +      /\b(?:months?|mos?|weeks?|wks?|days?|hours?|half|under|over|younger|older|almost|about|at least|up to)\b/i.test(question) ||
 +      /[个個]月|[月周週][龄齡]|未[满滿]|[以之][上下]|以[内內]|不到|[岁歲]半/.test(question) ||
        /\b(?:unless|except|discounts?|teenagers?|youth|excluding)\b|(?<!\d)\d+\s*(?:[-–—]|through|to)\s*\d+/i.test(source)) return '';
++  // 中文只接受直接陈述周岁的主语，不能从“快到”“还没满”等叙述推断实岁。
++  if (age[3] && !/^(?:请问|請問)?[，, ]*(?:我[家們们的]*|这[名个個]|這[名個]|一[名个個])?(?:孩子|儿童|兒童|小孩|小朋友|游客|遊客|儿子|兒子|女儿|女兒)?(?:今年|现在|現在|年龄为|年齡為|已满|已滿|刚满|剛滿)?$/u.test(
++      question.slice(0, age.index).trim())) return '';
++  if (age[3] && !/^(?:[，,。?？ ]|的|能|可|免|需|要|入|票|孩子|儿童|兒童|小孩|是否|可以|$)/u.test(
++      question.slice((age.index ?? 0) + age[0].length))) return '';
++  if (!age[3]) {
++    const prefix = question.slice(0, age.index).trimStart();
++    const suffix = question.slice((age.index ?? 0) + age[0].length).trim();
++    if (!/^(?:(?:can|does|do|will|is|are|may|should|must|would|could)\s+)?(?:(?:my|our|a|an|the|this)\s+)?(?:(?:child|children|kids?|visitors?|guests?|son|daughter)\s+)?$/i.test(prefix) ||
++        !/^(?:(?:child|visitor|kid|guest) )?(?:enter|get|qualify|need|pay|buy|free|admitted|eligible|allowed)\b/i.test(suffix)) return '';
++  }
    const years = Number(age[1] || age[2] || age[3]);
    if (!boundary || years < Number(boundary[1] || boundary[2]) || years >= 18) return '';
    const rate = source.match(/[$£€¥]\s*(\d+[.,]\d+|\d+)\s*(?:per|an?)\s+adult\b|成人票[价價]?[为為]?(?:\s*[¥￥]\s*|\s*)(\d+[.,]\d+|\d+)/i);
@@ -303,22 +319,32 @@ index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..fc13ea7b0a6f4b5d0fe9f72af2282257
    const unquoted = answer.replace(/“[^”]*”|"[^"]*"|「[^」]*」/g, '');
 -  const asserted = unquoted.split(/[。！；\n;!?]/).some(line => line.includes(price) &&
 -      !/\d\s+per\s+adult\b/i.test(line) &&
-+  const asserted = unquoted.split(/[。！；\n;!?]/).some(line => {
+-      /票价|票價|费用|費用|需付|支付|应付|應付|花费|收[费費]|需购|须购|买票|購票|中的|costs?|pays?|charged|price|fare/i.test(line) &&
+-      !/(?:仅|只|僅)?(?:说明|說明|列出|提到|明确|明確)?(?:了)?成人票(?:价|價)?(?:是|为|為|仅|僅|[，、（(]|[:：]|[ $¥￥\d])|per adult|adult (?:price|ticket|fare)|未说明|未說明|not (?:specified|stated)/i.test(line.split(price)[0] || ''));
++  const asserted = unquoted.split(/[。！；\n;!]/).some(line => {
 +    const index = line.indexOf(price);
 +    if (index < 0 || /\d$/.test(line.slice(0, index)) || /^\d/.test(line.slice(index + price.length))) return false;
-+    const before = line.slice(0, index);
-+    // 模型可以同时回答儿童免费和家长付费。成人主语或价款归属不明确时保留原答。
-+    return !/\b(?:adults?|parents?|guardians?)\b|成人|大人|家[长長]|父母/i.test(before) &&
-+      !/\b(?:per|for|an?)\s+(?:an?\s+)?(?:adult|parent|guardian)s?\b/i.test(line) &&
-       /票价|票價|费用|費用|需付|支付|应付|應付|花费|收[费費]|需购|须购|买票|購票|中的|costs?|pays?|charged|price|fare/i.test(line) &&
--      !/(?:仅|只|僅)?(?:说明|說明|列出|提到|明确|明確)?(?:了)?成人票(?:价|價)?(?:是|为|為|仅|僅|[，、（(]|[:：]|[ $¥￥\d])|per adult|adult (?:price|ticket|fare)|未说明|未說明|not (?:specified|stated)/i.test(line.split(price)[0] || ''));
-+      !/未说明|未說明|无需|無需|不必|不[需用应應须須]|\b(?:not|never|may|might|unknown|unspecified)\b|n['’]t\b/i.test(before);
++    // 数字相同仍可能是另一种币种、另一位游客，或者只是复述成人价格。
++    const before = line.slice(0, index).trim();
++    const after = line.slice(index + price.length).trim();
++    const currency = before.match(/[$£€¥￥]$/)?.[0] ||
++        (/^(?:美元|dollars?)/i.test(after) ? '$' : /^euros?/i.test(after) ? '€' :
++         /^pounds?/i.test(after) ? '£' : /^元/.test(after) ? '¥' : '');
++    if (currency && currency.replace('￥', '¥') !== rate[0].match(/[$£€¥￥]/)?.[0].replace('￥', '¥')) return false;
++    if (!/^(?:美?元|dollars?|euros?|pounds?)?\s*(?:[（(](?:该句|原文|该段)(?:只|仅)(?:提到|给出|说明)(?:了)?成人票价[）)])?\.?$/i.test(after)) return false;
++    const claim = before.replace(/[$£€¥￥]$/, '').trimEnd();
++    const subject = claim.match(/^(?:an? )?(\d{1,2})(?:[ -]years?[ -]old\b|\s*[周週]?[岁歲]的?)\s*/i);
++    if (subject && Number(subject[1]) !== years) return false;
++    const action = claim.slice(subject?.[0].length ?? 0);
++    return /^(?:所以|因此)?(?:孩子|儿童|兒童|小孩)?(?:需要支付|需支付|应付|應付|需付|支付|须付|須付|要买票[，,]\s*票[价價][为為是]?(?:中的)?)$/u.test(action) ||
++        /^(?:(?:a |the )?(?:child|kid|visitor|it|they|he|she) )(?:(?:must|will|has to|needs to) )?(?:costs?|pays?)$/i.test(action) ||
++        (!!subject && /^(?:must )?pays?$/i.test(action));
 +  });
    if (!asserted) return '';
    // 分别核对免票与赠图的资格，不将模型的首句直接当作核实结果。
    const map = source.match(/\bvisitors aged (\d{1,2}) and under receive a free (?:pocket )?map\./i);
 diff --git a/chrome/browser/resources/aegis_agent/reading_workspace.ts b/chrome/browser/resources/aegis_agent/reading_workspace.ts
-index b84dded631b365255b263f3559da409806e4659e..c45f9b088564aa5154f33c4fafc15d7fba1664f3 100644
+index b84dded631b365255b263f3559da409806e4659e..1fe4a504abc3854644b4e9569f4682e3725841af 100644
 --- a/chrome/browser/resources/aegis_agent/reading_workspace.ts
 +++ b/chrome/browser/resources/aegis_agent/reading_workspace.ts
 @@ -14,6 +14,7 @@ interface ReadingRecord {
@@ -329,7 +355,7 @@ index b84dded631b365255b263f3559da409806e4659e..c45f9b088564aa5154f33c4fafc15d7f
    aiBlocked?: 'forms'|'protected'|'length'|'settings';
    records?: ReadingRecord[]; revision?: string;
    tabsTruncated?: boolean;
-@@ -91,15 +92,25 @@ function clarifyChildAge(source: string, text: string): string {
+@@ -91,15 +92,34 @@ function clarifyChildAge(source: string, text: string): string {
  // 仅处理线下导览中的明确设施名。文件、网络和否定语境沿用原译。
  function clarifyAccessibleRoute(source: string, translated: string): string {
    if (!/\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i.test(source) ||
@@ -349,8 +375,17 @@ index b84dded631b365255b263f3559da409806e4659e..c45f9b088564aa5154f33c4fafc15d7f
 +  // 修饰词只约束紧随其后的设施。多个原文或译文候选无法一一对应时保留原译。
 +  const eligible = (phrase: RegExp, candidate: RegExp) => {
 +    const matches = [...source.matchAll(phrase)];
-+    if (matches.length !== 1 || /(?:[-‐‑–—]|\b(?:non|[a-z]+ly)\s+)$/i.test(
-+        source.slice(0, matches[0]!.index))) return false;
++    const match = matches[0];
++    if (!match || matches.length !== 1) return false;
++    // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
++    const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
++    const tail = source.slice((match.index ?? 0) + match[0].length).trim().split(/[.!?;]/, 1)[0]?.trim() ?? '';
++    const guide =
++        /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
++        /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
++        /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
++    const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
++    if (!guide || !location.test(tail)) return false;
 +    const targets = [...translated.matchAll(candidate)];
 +    return targets.length === 1 && !/(?:[不未无無非]|无法|無法)$/u.test(
 +        translated.slice(0, targets[0]!.index).trimEnd().slice(-2));
@@ -362,7 +397,7 @@ index b84dded631b365255b263f3559da409806e4659e..c45f9b088564aa5154f33c4fafc15d7f
    return translated;
  }
  
-@@ -543,9 +554,10 @@ export class ReadingWorkspace {
+@@ -543,9 +563,10 @@ export class ReadingWorkspace {
          const article = node('article');
          article.dir = 'auto';
          article.tabIndex = 0;

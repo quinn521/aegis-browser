@@ -1,15 +1,15 @@
-From 2f6dfeebfc71ef0b98ccf6aa74b7ab30b58f6720 Mon Sep 17 00:00:00 2001
-From: Quinn <coderquinn@gmail.com>
-Date: Mon, 28 Dec 2026 05:40:54 +0800
+From 06432b7c281c68a850d7c44d6bbd112e11b2db0c Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:00:16 +0800
 Subject: [PATCH] Keep numeric rows in Android reading and preserve access
  conditions
 
 ---
- .../ui/webui/aegis_agent/reading_workspace.cc | 35 +++++++++++++------
- 1 file changed, 25 insertions(+), 10 deletions(-)
+ .../ui/webui/aegis_agent/reading_workspace.cc | 46 +++++++++++++------
+ 1 file changed, 33 insertions(+), 13 deletions(-)
 
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index ef4c6d2b35b333b024c4f7f131a2572d63d64017..d25321928a5bb97068323943becd6fc017e7a0f3 100644
+index ef4c6d2b35b333b024c4f7f131a2572d63d64017..331a57ab8d0a923aaed40368fb891125ecca857d 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 @@ -90,19 +90,21 @@ constexpr char kPageText[] = R"js((id => {
@@ -38,7 +38,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..d25321928a5bb97068323943becd6fc0
    if (!rows.length) return [];
    // 只消除一个明确的儿童年龄上限歧义。排除否定、区间、多个年龄和不同数字。
    const clarifyChildAge = (source, text, target) => {
-@@ -128,12 +130,24 @@ constexpr char kPageText[] = R"js((id => {
+@@ -128,20 +130,37 @@ constexpr char kPageText[] = R"js((id => {
          /\b(?:inaccessible|no|not|never|without|except|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
        return text;
      }
@@ -52,20 +52,36 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..d25321928a5bb97068323943becd6fc0
      // 分别核对路线图和出口。只有单个、非否定的候选译词可以被替换。
      const eligible = (noun, translation) => {
        const phrase = String.raw`\baccessible ${noun}\b`;
-       const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)(?:(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:freely|publicly|digitally|anonymously|openly|remotely|privately|directly|easily|readily|securely|universally|electronically|independently|legally|globally))*\s+)`;
+-      const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)(?:(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:freely|publicly|digitally|anonymously|openly|remotely|privately|directly|easily|readily|securely|universally|electronically|independently|legally|globally))*\s+)`;
 -      return new RegExp(phrase, 'i').test(source) &&
 -          !new RegExp(modifier + phrase, 'i').test(source) &&
+-          text.match(translation)?.length === 1 &&
 +      const matches = [...source.matchAll(new RegExp(phrase, 'gi'))];
 +      if (matches.length !== 1) return false;
-+      // 仅接受短语结束、并列、位置或明确的无障碍说明，未知的后置条件保留原译。
-+      const tail = source.slice(matches[0].index + matches[0][0].length);
-+      if (!/^(?:$|[.,;:!?]|\s+(?:and|or|at|by|in|near|on)\b)/i.test(tail) &&
-+          !/^\s+(?:for|with)\b[^.!?;]*\b(?:wheelchairs?|ramps?|mobility|disabilit(?:y|ies))\b/i.test(tail)) return false;
-+      return !new RegExp(modifier + phrase, 'i').test(source) &&
-           text.match(translation)?.length === 1 &&
++      const match = matches[0];
++      // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
++      const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
++      const tail = source.slice(match.index + match[0].length).trim().split(/[.!?;]/, 1)[0].trim();
++      const guide =
++          /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
++          /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
++          /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
++      const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
++      const pair = /^accessible route maps? and accessible exits?[.!]?$/i.test(source.trim());
++      if (!pair && (!guide || !location.test(tail))) return false;
++      return text.match(translation)?.length === 1 &&
            !new RegExp(String.raw`(?:不|未|无|無|非|无法|無法)\s*` + translation.source, 'u').test(text);
      };
-@@ -206,11 +220,12 @@ constexpr char kPageText[] = R"js((id => {
+     if (eligible('route maps?', /可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu))
+       text = text.replace(/可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu,
+                           target === 'zh-TW' ? '無障礙路線圖' : '无障碍路线图');
+     if (eligible('exits?', /可(?:进入|進入|访问|訪問|存取)的?出口/gu))
+-      text = text.replace(/可(?:进入|進入|访问|訪問)的?出口/gu,
++      text = text.replace(/可(?:进入|進入|访问|訪問|存取)的?出口/gu,
+                           target === 'zh-TW' ? '無障礙出口' : '无障碍出口');
+     return text;
+   };
+@@ -206,11 +225,12 @@ constexpr char kPageText[] = R"js((id => {
        return true;
      },
      reading() {
@@ -82,6 +98,3 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..d25321928a5bb97068323943becd6fc0
      },
      restore() {
        if (!active) return;
--- 
-2.54.0 (Apple Git-157)
-

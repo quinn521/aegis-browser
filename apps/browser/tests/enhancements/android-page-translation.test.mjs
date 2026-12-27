@@ -168,6 +168,7 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
   assert.equal(translated('The museum publicly announced accessible exits.', '可进入的出口'), '无障碍出口');
   assert.equal(translated('Museum staff share information freely and supply accessible route maps at the entrance.',
     '可存取的路線圖', 'zh-TW'), '無障礙路線圖');
+  assert.equal(translated('The museum map shows accessible exits.', '可存取的出口', 'zh-TW'), '無障礙出口');
   const staff = '綠色標出可存取的出口，紅色標出僅員工可進入的出口';
   assert.equal(translated('The museum marks accessible exits in green and staff-only exits in red.',
     staff, 'zh-TW'), staff);
@@ -204,6 +205,17 @@ test('Android 场馆出口和路线图受门禁、资格或账户限制时保留
     ['Your museum account lists accessible exits.', '可进入的出口。'],
     ['The museum provides an accessible route map.', '依權限可存取的路線圖。', 'zh-TW'],
   ]) assert.equal(translated(source, text, language), text, source);
+  for (const phrase of [
+    'Your wristband color determines the accessible exits at the museum.',
+    'The museum lists accessible exits for registered users.',
+    'Your pass color determines which accessible exits the museum lists.',
+    'The museum map shows accessible exits in your access zone.',
+    'The museum lists accessible exits that you are permitted to use.',
+    'Your wristband color determines the accessible route maps at the museum.',
+  ]) {
+    const line = phrase.includes('route maps') ? '手环颜色决定可访问的路线图。' : '您的手环颜色决定可进入的出口。';
+    assert.equal(translated(phrase, line), line, phrase);
+  }
   assert.equal(translated('The museum map shows accessible exits for wheelchair users.',
       '博物馆地图标出供轮椅使用者通行的可进入的出口。'),
       '博物馆地图标出供轮椅使用者通行的无障碍出口。');

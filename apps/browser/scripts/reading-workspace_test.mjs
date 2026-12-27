@@ -343,6 +343,17 @@ for (const restricted of [
   assert.equal(local('en-zh', restricted, existing), existing, restricted);
 }
 assert.equal(local('en-zh', 'The museum lists accessible route maps for staff only.', '可访问的路线图'), '可访问的路线图');
+for (const phrase of [
+  'Your wristband color determines the accessible exits at the museum.',
+  'The museum lists accessible exits for registered users.',
+  'Your pass color determines which accessible exits the museum lists.',
+  'The museum map shows accessible exits in your access zone.',
+  'The museum lists accessible exits that you are permitted to use.',
+  'Your wristband color determines the accessible route maps at the museum.',
+]) {
+  const line = phrase.includes('route maps') ? '手环颜色决定可访问的路线图。' : '您的手环颜色决定可进入的出口。';
+  assert.equal(local('en-zh', phrase, line), line, phrase);
+}
 const guidance = 'Ask at the entrance for an accessible route map.';
 assert.equal(local('en-zh', guidance, '可访问的路线图'), '无障碍路线图');
 assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口'), '无障碍出口');

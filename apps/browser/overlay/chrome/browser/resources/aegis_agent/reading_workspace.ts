@@ -101,8 +101,17 @@ function clarifyAccessibleRoute(source: string, translated: string): string {
   // 修饰词只约束紧随其后的设施。多个原文或译文候选无法一一对应时保留原译。
   const eligible = (phrase: RegExp, candidate: RegExp) => {
     const matches = [...source.matchAll(phrase)];
-    if (matches.length !== 1 || /(?:[-‐‑–—]|\b(?:non|[a-z]+ly)\s+)$/i.test(
-        source.slice(0, matches[0]!.index))) return false;
+    const match = matches[0];
+    if (!match || matches.length !== 1) return false;
+    // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
+    const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
+    const tail = source.slice((match.index ?? 0) + match[0].length).trim().split(/[.!?;]/, 1)[0]?.trim() ?? '';
+    const guide =
+        /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
+        /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
+        /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
+    const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
+    if (!guide || !location.test(tail)) return false;
     const targets = [...translated.matchAll(candidate)];
     return targets.length === 1 && !/(?:[不未无無非]|无法|無法)$/u.test(
         translated.slice(0, targets[0]!.index).trimEnd().slice(-2));
