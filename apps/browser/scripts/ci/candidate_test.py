@@ -859,7 +859,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 ci.os.waitpid(int(child_pid.read_text()), ci.os.WNOHANG)
 
     def test_desktop_stages_monitor_the_volume_they_write(self):
-        gesture = next(f for f in ci.contract.load(ci.BROWSER)[0]['features'] if f['id'] == 'MouseGestures')
+        # 在隔离环境变量前读取真实清单，避免 Windows 清空 PATH 后找不到 Git。
+        contract = ci.contract.load(ci.BROWSER)
+        gesture = next(f for f in contract[0]['features'] if f['id'] == 'MouseGestures')
         for name, upstream in (('mac', False), ('mac', True), ('windows', False)):
             with self.subTest(platform=name, upstream=upstream), tempfile.TemporaryDirectory() as directory:
                 site = Path(directory).resolve()
@@ -906,6 +908,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                       patch.object(ci, 'read_build_config', return_value=config),
                       patch.object(ci, 'git', side_effect=git), patch.object(ci, 'apply_if_base'),
                       patch.object(ci, 'verify_tree', return_value='d' * 40),
+                      patch.object(ci.contract, 'load', return_value=contract),
                       patch.object(ci, 'candidate_pin', return_value=({'commit': 'a' * 40}, site)),
                       ExitStack() as desktop_checks,
                       patch.object(ci.shutil, 'disk_usage', side_effect=disk_usage),
