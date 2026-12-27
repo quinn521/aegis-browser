@@ -526,3 +526,4 @@
 0526-preserve-plain-text-routing-and-download-access.patch
 0527-isolate-site-choices-and-fence-cold-retry.patch
 0528-restore-collapsed-translations-and-scope-venue-terms.patch
+0529-guard-reading-edits-and-preserve-access-meaning.patch

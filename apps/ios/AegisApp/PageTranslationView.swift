@@ -297,7 +297,7 @@ struct PageTranslationView: View {
             english.range(of: pattern, options: .regularExpression) != nil
         }
         guard matches(#"\b(?:entrance|museum|visitor center)\b"#),
-              !matches(#"\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b"#)
+              !matches(#"\b(?:inaccessible|non|no|not|never|without|except|publicly|digitally|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b"#)
         else { return text }
         var corrected = text
         if matches(#"\baccessible route maps?\b"#) {

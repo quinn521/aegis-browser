@@ -30,7 +30,7 @@ test('Android 本地 PDF 指定页单次传递，隐私模式与无文字层不�
   assert.match(files.get(reading), /NewEntry\(GURL\(\), name, "pdf", page\)[\s\S]*model_allowed_ = false/);
 });
 
-test('Android PDF 批注只提交笔记、选段与分组，不发送文件名、内容或 URI', t => {
+test('Android PDF 批注只提交笔记、选段与分组，不发送文件名、内容或 URI', async t => {
   const dom = new JSDOM('<input id="reading-group">', {runScripts: 'outside-only'});
   t.after(() => dom.window.close());
   const w = dom.window;
@@ -40,7 +40,7 @@ test('Android PDF 批注只提交笔记、选段与分组，不发送文件名�
       '\nglobalThis.Reader = ReadingWorkspace;');
   const commands = [];
   const workspace = Object.assign(Object.create(w.Reader.prototype), {
-    edits: new Map(), run: request => commands.push(request),
+    edits: new Map(), run: async request => { commands.push(request); return true; },
   });
   const record = {title: '报告.pdf', kind: 'pdf', id: 'pdf-5', page: 5, url: '',
     text: '<img src=x>\n第五页', note: '', quote: '', group: '', paragraphs: ['第五页'],
@@ -60,6 +60,11 @@ test('Android PDF 批注只提交笔记、选段与分组，不发送文件名�
   draft.querySelector('#reading-draft-note').value = '要点';
   draft.querySelector('#reading-draft-group').value = '样例';
   save.click();
+  assert.equal(save.disabled, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(save.disabled, false);
+  assert.match(save.textContent, /保存更改|Save changes|儲存變更/);
+  assert.match(draft.querySelector('[role=status]').textContent, /已保存|Saved to library|已儲存/);
   assert.deepEqual(JSON.parse(JSON.stringify(commands)), [{
     op: 'save', id: 'pdf-5', quote: '第五页', note: '要点', group: '样例', archived: false,
   }]);

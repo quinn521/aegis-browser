@@ -277,11 +277,14 @@ final class InterfaceRegressionTests: XCTestCase {
             traditional: false), "文件可访问。")
         XCTAssertEqual(PageTranslationView.venueTranslation("可访问的路线图", source: "An accessible route map file.",
             traditional: false), "可访问的路线图")
-        for source in ["The museum marks inaccessible exits.", "The museum has no accessible exits.",
+        for source in ["The museum marks inaccessible exits.", "The museum marks non-accessible exits.", "The museum has no accessible exits.",
                        "The museum website lists accessible exits."] {
             XCTAssertEqual(PageTranslationView.venueTranslation("不可进入的出口", source: source,
                 traditional: false), "不可进入的出口")
         }
+        XCTAssertEqual(PageTranslationView.venueTranslation("公开可访问的路线图",
+            source: "The museum publishes a publicly accessible route map at https://example.org/map.pdf.",
+            traditional: false), "公开可访问的路线图")
         XCTAssertEqual(PageTranslationView.venueTranslation("不可访问的路线图",
             source: "The entrance has an inaccessible route map.", traditional: false), "不可访问的路线图")
     }

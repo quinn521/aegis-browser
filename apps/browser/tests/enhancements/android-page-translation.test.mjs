@@ -141,7 +141,8 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
   assert.equal(translated('Accessible route map and accessible exits',
       '可访问的路线图和可进入的出口'), '无障碍路线图和无障碍出口');
   for (const source of ['The network lists an accessible route map.', 'The museum has no accessible route map.',
-    'The museum offers an accessible route map file.', 'The museum website lists an accessible route map.']) {
+    'The museum publishes a publicly accessible route map at https://example.org/map.pdf.',
+    'The museum has a non-accessible route map.', 'The museum offers an accessible route map file.', 'The museum website lists an accessible route map.']) {
     assert.equal(translated(source, '可访问的路线图'), '可访问的路线图', source);
   }
   assert.equal(translated('Ask at the entrance for an accessible route map.', '可訪問的路線圖', 'zh-TW'),
