@@ -860,9 +860,6 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
 
     def test_desktop_stages_monitor_the_volume_they_write(self):
         gesture = next(f for f in ci.contract.load(ci.BROWSER)[0]['features'] if f['id'] == 'MouseGestures')
-        # 账号同步与助手工作页的筛选测试另有用例覆盖；此处只核对各阶段写入的卷。
-        filtered = [{'id': feature, 'platforms': ['mac-arm64', 'win-x64'], 'nativeTargets': []}
-                    for feature in ('aegis-link-desktop-sync', 'desktop-assistant-workpage')]
         for name, upstream in (('mac', False), ('mac', True), ('windows', False)):
             with self.subTest(platform=name, upstream=upstream), tempfile.TemporaryDirectory() as directory:
                 site = Path(directory).resolve()
@@ -880,6 +877,13 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                 app_info = out / 'Aegis Browser.app/Contents/Info.plist'
                 app_info.parent.mkdir(parents=True)
                 app_info.write_bytes(ci.plistlib.dumps({}))
+                config = {'sourceRoot': str(src)}
+                if name == 'mac':
+                    inputs = site / 'private-inputs'
+                    inputs.mkdir()
+                    for filename in ci.MAC_ACCESS_FILES:
+                        (inputs / filename).write_text('{}', encoding='utf-8')
+                    config['macAccessTestDir'] = str(inputs)
                 monitored = {}
 
                 def invoke(command, cwd, log, disk_path, minimum, **_):
@@ -888,7 +892,7 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                         if str(argument).startswith('--test-launcher-summary-output='):
                             Path(str(argument).split('=', 1)[1]).write_text('{}', encoding='utf-8')
                     if log.name == 'build.log':
-                        self.assertEqual(command[-2:], gesture['nativeTargets'])
+                        self.assertTrue(set(gesture['nativeTargets']).issubset(command))
                     if log.name == 'package.log':
                         Path(command[-1]).write_bytes(b'fixture')
 
@@ -899,10 +903,9 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                     return 'b' * 40 if args[-1].endswith(':v8') else 'c' * 40
 
                 with (patch.dict(ci.os.environ, {'AEGIS_CI_CONFIG': 'fixture'}, clear=True), patch.object(ci, 'product_status', return_value=''),
-                      patch.object(ci, 'read_build_config', return_value={'sourceRoot': str(src)}),
+                      patch.object(ci, 'read_build_config', return_value=config),
                       patch.object(ci, 'git', side_effect=git), patch.object(ci, 'apply_if_base'),
                       patch.object(ci, 'verify_tree', return_value='d' * 40),
-                      patch.object(ci.contract, 'load', return_value=({'features': [*filtered, gesture]}, 'digest')),
                       patch.object(ci, 'candidate_pin', return_value=({'commit': 'a' * 40}, site)),
                       ExitStack() as desktop_checks,
                       patch.object(ci.shutil, 'disk_usage', side_effect=disk_usage),
@@ -923,15 +926,19 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
                         patch.object(ci, 'run_filtered_tests', return_value={'executed': 1}))
                     ci.build(name, evidence, mac_upstream=upstream)
                 gestures.assert_called_once_with(gesture, name, src, out, evidence, 100)
-                self.assertEqual(suites.call_count, 2)
+                self.assertEqual(suites.call_count, 6)
                 result = json.loads((evidence / 'result.json').read_bytes())
                 self.assertEqual(result['gestureTests'], {'executed': 1})
                 self.assertEqual(result['torrentCases'], ['fixture'])
                 for target in ('aegis_agent_core_unittests', 'aegis_github_update_unittests', 'aegis_torrent_unittests'):
                     self.assertEqual(monitored[target + '.log'], out)
                 if name == 'mac':
+                    self.assertEqual(monitored['access-gn.log'], src)
+                    self.assertEqual(monitored['access-build.log'], src)
                     self.assertEqual(monitored['candidate-sign-0.log' if upstream else 'gcsa-sign.log'], out)
                     self.assertEqual(monitored['package.log'], evidence)
+                else:
+                    self.assertEqual(monitored['assistant-package.log'], out)
 
     def test_torrent_needs_safety_and_transfer_without_retries(self):
         safety = 'AegisTorrentSafetyTest.RejectsSymlinkEntry'
