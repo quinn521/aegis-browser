@@ -292,6 +292,13 @@ final class InterfaceRegressionTests: XCTestCase {
         XCTAssertEqual(PageTranslationView.venueTranslation("非会员也可访问的路线图",
             source: "The museum app offers a freely accessible route map for non-members.",
             traditional: false), "非会员也可访问的路线图")
+        XCTAssertEqual(PageTranslationView.venueTranslation("任何人无需登录即可访问的路线图",
+            source: "The museum app offers a publicly and anonymously accessible route map.",
+            traditional: false), "任何人无需登录即可访问的路线图")
+        let staff = "綠色標出可存取的出口，紅色標出僅員工可進入的出口"
+        XCTAssertEqual(PageTranslationView.venueTranslation(staff,
+            source: "The museum marks accessible exits in green and staff-only exits in red.",
+            traditional: true), staff)
         let mixed = "绿色标出可进入的出口，红色标出不可进入的出口"
         XCTAssertEqual(PageTranslationView.venueTranslation(mixed,
             source: "The museum marks accessible exits in green and blocked exits in red.", traditional: false), mixed)

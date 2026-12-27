@@ -529,3 +529,4 @@
 0529-guard-reading-edits-and-preserve-access-meaning.patch
 0530-preserve-reading-drafts-on-capture-and-split.patch
 0531-scope-venue-modifiers-to-target-phrase.patch
+0532-preserve-ambiguous-access-statements.patch
