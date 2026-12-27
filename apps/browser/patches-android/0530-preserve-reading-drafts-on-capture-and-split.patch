@@ -1,0 +1,153 @@
+From 3e8bbf90d915b5303070257081a25a35c6961d77 Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Sun, 27 Dec 2026 16:34:03 +0800
+Subject: [PATCH] Keep unsaved reading drafts distinct and roll back failed
+ captures
+
+---
+ .../aegis_agent/reading_workspace.ts          | 26 ++++++++-------
+ .../ui/webui/aegis_agent/reading_workspace.cc | 33 ++++++++++++++++---
+ 2 files changed, 43 insertions(+), 16 deletions(-)
+
+diff --git a/chrome/browser/resources/aegis_agent/reading_workspace.ts b/chrome/browser/resources/aegis_agent/reading_workspace.ts
+index f364de3df304df2d836efc09b518c71aea297346..83aacfce140aa7e7790525407ac9215cf82478c8 100644
+--- a/chrome/browser/resources/aegis_agent/reading_workspace.ts
++++ b/chrome/browser/resources/aegis_agent/reading_workspace.ts
+@@ -59,7 +59,7 @@ export class ReadingWorkspace {
+   private edits = new Map<string, Record<string, string>>();
+   // 内嵌阅读窗口只保留尚未提交的编辑状态。写入阅读库仍要求用户明确点保存。
+   private dirty = new Set<string>();
+-  private confirmDiscard(accept: () => void, afterCapture = false) {
++  private confirmDiscard(accept: () => void, deferDiscard = false) {
+     if (!this.dirty.size) { accept(); return; }
+     if (document.getElementById('reading-discard')) return;
+     const prompt = node('dialog');
+@@ -73,7 +73,7 @@ export class ReadingWorkspace {
+     keep.addEventListener('click', () => prompt.close());
+     discard.addEventListener('click', () => {
+       prompt.close();
+-      if (!afterCapture) this.discardChanges();
++      if (!deferDiscard) this.discardChanges();
+       accept();
+     });
+     prompt.addEventListener('close', () => prompt.remove());
+@@ -85,7 +85,7 @@ export class ReadingWorkspace {
+     for (const id of this.dirty) this.edits.delete(id);
+     this.dirty.clear();
+     this.renderRecords();
+-    document.title = 'AegisReadingClean';
++    if (location.search === '?view=reading') document.title = 'AegisReadingClean';
+   }
+   constructor(private proxy: BrowserProxy) {
+     if (location.search === '?view=reading') {
+@@ -238,9 +238,9 @@ export class ReadingWorkspace {
+     actions.replaceChildren(title, capture, file);
+   }
+ 
+-  private async run(request: Record<string, unknown>, discardOnCapture = false): Promise<boolean> {
++  private async run(request: Record<string, unknown>, confirmed = false): Promise<boolean> {
+     if (this.busy || this.localBusy) return false;
+-    if (request['op'] === 'capture' && this.dirty.size && !discardOnCapture) {
++    if ((request['op'] === 'capture' || request['op'] === 'split') && this.dirty.size && !confirmed) {
+       this.confirmDiscard(() => void this.run(request, true), true);
+       return false;
+     }
+@@ -282,16 +282,18 @@ export class ReadingWorkspace {
+         return true;
+       }
+       if (['save', 'update', 'translate_local'].includes(String(request['op']))) {
+-        this.edits.delete(String(request['id']));
+-        if (request['op'] !== 'translate_local' || !request['draft']) {
+-          this.dirty.delete(String(request['id']));
++        const id = String(request['id']);
++        const draft = request['op'] === 'save' || request['draft'] === true;
++        if (!draft) this.edits.delete(id);
++        if (request['op'] !== 'translate_local' || !draft) {
++          this.dirty.delete(draft ? 'draft:' + id : id);
+           if (!this.dirty.size && location.search === '?view=reading') {
+             document.title = 'AegisReadingClean';
+           }
+         }
+       }
+       // 保留旧批注，直到新正文确实可用，避免提取失败后丢失未保存提示。
+-      if (discardOnCapture && state.draft) this.discardChanges();
++      if (confirmed && state.draft) this.discardChanges();
+       if (state.minimEnabled !== undefined) this.minimEnabled = state.minimEnabled;
+       if (state.phishlangEnabled !== undefined) this.phishlangEnabled = state.phishlangEnabled;
+       element<HTMLInputElement>('minim').checked = this.minimEnabled;
+@@ -503,9 +505,9 @@ export class ReadingWorkspace {
+       input.disabled = this.busy || this.localBusy;
+       input.value = (draft ? undefined : this.edits.get(record.id)?.[name]) ?? value;
+       input.addEventListener('input', () => {
+-        if (location.search === '?view=reading') {
+-          this.dirty.add(record.id);
+-          document.title = 'AegisReadingDirty';
++        if (new URLSearchParams(location.search).get('view') === 'reading') {
++          this.dirty.add(draft ? 'draft:' + record.id : record.id);
++          if (location.search === '?view=reading') document.title = 'AegisReadingDirty';
+           saved.textContent = t('更改未保存', 'Unsaved changes', '變更未儲存');
+         }
+         if (draft) return;
+diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+index d43a847d0f4018bdca9db35aad0434336263a88f..7efd366b07d97943a0fb04ad4facf2ad4639df9d 100644
+--- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
++++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+@@ -125,9 +125,13 @@ constexpr char kPageText[] = R"js((id => {
+     const venue = /\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i;
+     const directions = /\broute maps?\b/i.test(source) && /\bexits?\b/i.test(source);
+     if ((!venue.test(source) && !directions) ||
+-        /\b(?:inaccessible|non|no|not|never|without|except|publicly|digitally|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
++        /\b(?:inaccessible|no|not|never|without|except|publicly|digitally|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b|(?:[-‐‑–—]|\bnon\s+)accessible\b/i.test(source)) {
+       return text;
+     }
++    const terms = text.match(/可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖|出口)/gu) || [];
++    if (/(?:不|未|无|無|非|无法|無法)\s*可/u.test(text) ||
++        terms.filter(term => term.endsWith('出口')).length > 1 ||
++        terms.filter(term => !term.endsWith('出口')).length > 1) return text;
+     if (/\baccessible route maps?\b/i.test(source))
+       text = text.replace(/可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu,
+                           target === 'zh-TW' ? '無障礙路線圖' : '无障碍路线图');
+@@ -761,9 +765,6 @@ void AegisReadingWorkspace::Capture(int tab_id, int page, bool compare,
+     if (tab->GetHandle().raw_value() == tab_id && listed != listed_tabs_.end() &&
+         tab->GetProfile() == profile_ && listed->second == tab->GetURL()) source = tab;
+   }
+-  draft_.clear();
+-  pending_local_pdf_ = false;
+-  model_allowed_ = false;
+   if (!source || (compare && source != tabs->GetActiveTab()) || page < 1 || page > 10000 || !AllowedUrl(source->GetURL())) {
+     Reply(std::move(callback), {}, "tabs_changed"); return;
+   }
+@@ -775,6 +776,30 @@ void AegisReadingWorkspace::Capture(int tab_id, int page, bool compare,
+         source_document_.AsRenderFrameHostIfValid() != contents->GetPrimaryMainFrame()))) {
+     Reply(std::move(callback), {}, "page_text_unavailable"); return;
+   }
++  // 正文、PDF 和来源权限一起回滚。超时及异步失败也经过此回调。
++  if (!page_translation_ && !draft_.empty()) {
++    callback = base::BindOnce(
++        [](base::WeakPtr<AegisReadingWorkspace> self, Callback done,
++           base::DictValue draft, content::WeakDocumentPtr document,
++           GURL url, base::TimeTicks captured, bool allowed, bool pdf,
++           std::string result, std::string error) {
++          if (self && !error.empty()) {
++            self->draft_ = std::move(draft);
++            self->source_document_ = std::move(document);
++            self->source_url_ = std::move(url);
++            self->captured_at_ = captured;
++            self->model_allowed_ = allowed;
++            self->pending_local_pdf_ = pdf;
++          }
++          std::move(done).Run(std::move(result), std::move(error));
++        },
++        weak_factory_.GetWeakPtr(), std::move(callback), draft_.Clone(),
++        std::move(source_document_), source_url_, captured_at_,
++        model_allowed_, pending_local_pdf_);
++  }
++  draft_.clear();
++  pending_local_pdf_ = false;
++  model_allowed_ = false;
+   // 原生设置会隐藏来源标签；仅在主动提取期间恢复渲染调度，防止后台冻结。
+   // 不切换标签或改变视口；成功、失败、超时和页面销毁都会释放此作用域。
+   capture_keep_alive_ = contents->IncrementCapturerCount(
+-- 
+2.54.0 (Apple Git-157)
+

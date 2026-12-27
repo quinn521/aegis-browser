@@ -215,8 +215,11 @@ test('Android 临时阅读批注可取消退出，只主动保存一次，空库
   const record = {id: 'record1', title: '博物馆', kind: 'web', url: 'https://example.invalid/',
     text: 'Open', paragraphs: ['Open'], translation: ['开放'], archived: false, note: '', quote: ''};
   const r = new Reader({handler: {readingCommand: async cmd => {
-    const {op, note} = JSON.parse(cmd);
+    const {op, note, page} = JSON.parse(cmd);
     calls.push(op);
+    if (op === 'split') return {error: 'split_unavailable'};
+    if (page === 0) return {error: 'tabs_changed'};
+    if (op === 'update') return {result: JSON.stringify({records: [{...record, note}]})};
     const state = op === 'save' ? {records: [{...record, note}]} : {draft: record};
     return {result: JSON.stringify(state)};
   }}});
@@ -254,6 +257,20 @@ test('Android 临时阅读批注可取消退出，只主动保存一次，空库
   assert.equal(find('records').querySelectorAll('.reading-entry').length, 1);
   assert.match(find('draft').textContent, /已保存到阅读库/);
   assert.equal(note.disabled, false);
+  note.value = '另一个草稿';
+  note.dispatchEvent(new w.Event('input'));
+  assert.ok(await r.run({op: 'update', id: record.id, note: '需要地图', archived: true}));
+  assert.equal(w.document.title, 'AegisReadingDirty');
+  for (const request of [{op: 'split'}, {op: 'capture', page: 0}]) {
+    const before = calls.length;
+    await r.run(request);
+    assert.equal(calls.length, before);
+    find('discard').querySelectorAll('button')[1].click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.at(-1), request.op);
+    assert.equal(w.document.title, 'AegisReadingDirty');
+    assert.equal(note.value, '另一个草稿');
+  }
   const entry = find('records').querySelector('details');
   entry.open = true;
   entry.dispatchEvent(new w.Event('toggle'));

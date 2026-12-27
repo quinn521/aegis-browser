@@ -297,8 +297,14 @@ struct PageTranslationView: View {
             english.range(of: pattern, options: .regularExpression) != nil
         }
         guard matches(#"\b(?:entrance|museum|visitor center)\b"#),
-              !matches(#"\b(?:inaccessible|non|no|not|never|without|except|publicly|digitally|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b"#)
+              !matches(#"\b(?:inaccessible|no|not|never|without|except|publicly|digitally|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b|(?:[-‐‑–—]|\bnon\s+)accessible\b"#)
         else { return text }
+        // 同段出现否定或多个候选时，无法可靠地建立原文与译词的一一对应。
+        for noun in ["(?:路线图|路線圖)", "出口"] {
+            let candidate = #"可(?:访问|訪問|存取|进入|進入)的?"# + noun
+            let ambiguous = #"(?:不|未|无|無|非|无法|無法)\s*"# + candidate + "|" + candidate + #"(?s:.*?)"# + candidate
+            if text.range(of: ambiguous, options: .regularExpression) != nil { return text }
+        }
         var corrected = text
         if matches(#"\baccessible route maps?\b"#) {
             for phrase in ["可访问的路线图", "可訪問的路線圖", "可存取的路線圖"] {

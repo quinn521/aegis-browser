@@ -142,11 +142,15 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
       '可访问的路线图和可进入的出口'), '无障碍路线图和无障碍出口');
   for (const source of ['The network lists an accessible route map.', 'The museum has no accessible route map.',
     'The museum publishes a publicly accessible route map at https://example.org/map.pdf.',
+    'The museum app offers a member-accessible route map.',
     'The museum has a non-accessible route map.', 'The museum offers an accessible route map file.', 'The museum website lists an accessible route map.']) {
     assert.equal(translated(source, '可访问的路线图'), '可访问的路线图', source);
   }
   assert.equal(translated('Ask at the entrance for an accessible route map.', '可訪問的路線圖', 'zh-TW'),
     '無障礙路線圖');
+  assert.equal(translated('The museum map shows accessible exits and non-slip ramps.', '可进入的出口'), '无障碍出口');
+  const mixed = '绿色标出可进入的出口，红色标出不可进入的出口';
+  assert.equal(translated('The museum marks accessible exits in green and blocked exits in red.', mixed), mixed);
   assert.equal(translated('Accessible exits', '可进入的出口'), '可进入的出口');
   assert.equal(translated('Accessible file', '可访问的文件'), '可访问的文件');
   // 原结果在 64 KiB 边缘时仍保留模型输出，不因措辞修正而扩大上限。
