@@ -50,6 +50,14 @@ const code = ts.transpileModule(readFileSync(base + 'reading_workspace.ts', 'utf
       '<span translate=no> that your wristband can unlock.</span>');
   assert.equal(vm.runInContext(apply + "def', ['出口', '出口', '无障碍出口'])", context), false);
   assert.equal(bodyDocument.querySelector('strong').textContent, 'The museum has accessible exits.');
+  // Flex 子项即使计算为块，也可能只是同一段落中的半句话。
+  bodyDocument.body.innerHTML = '<p style="display:flex"><span style="display:block">' +
+      'The museum map shows accessible exits</span><span translate=no> for registered users.</span></p>';
+  assert.equal(vm.runInContext(capture + "flex')", context).standalone[0], false);
+  bodyDocument.querySelector('span:last-child').remove();
+  assert.equal(vm.runInContext(capture + "flex2')", context).standalone[0], true);
+  bodyDocument.querySelector('p').insertAdjacentHTML('beforeend', '<span> that your wristband can unlock.</span>');
+  assert.equal(vm.runInContext(apply + "flex2', ['无障碍出口'])", context), false);
   bodyDocument.body.innerHTML = '<p>Text.</p>'.repeat(1023) +
       '<p>The museum map shows accessible exits<span> in your access zone.</span></p>';
   const truncated = vm.runInContext(capture + "ghi')", context);

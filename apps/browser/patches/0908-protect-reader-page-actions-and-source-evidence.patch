@@ -1,6 +1,6 @@
-From b2e27af7636406ca9e64972ca945fdd9f663f4d3 Mon Sep 17 00:00:00 2001
+From e5ade5dd6438c1c3d3d490ca03f15dc66115daec Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 06:34:15 +0800
+Date: Mon, 28 Dec 2026 06:40:47 +0800
 Subject: [PATCH] Protect reader page actions and source evidence
 
 ---
@@ -16,8 +16,8 @@ Subject: [PATCH] Protect reader page actions and source evidence
  .../aegis_agent/aegis_agent_page_handler.cc   | 27 +++----
  .../ui/webui/aegis_agent/aegis_agent_ui.cc    | 12 ++--
  .../ui/webui/aegis_agent/aegis_agent_ui.h     |  4 +-
- .../ui/webui/aegis_agent/reading_workspace.cc | 50 ++++++++++---
- 13 files changed, 310 insertions(+), 90 deletions(-)
+ .../ui/webui/aegis_agent/reading_workspace.cc | 51 +++++++++++---
+ 13 files changed, 311 insertions(+), 90 deletions(-)
 
 diff --git a/chrome/browser/aegis/agent/aegis_agent_browsertest.cc b/chrome/browser/aegis/agent/aegis_agent_browsertest.cc
 index e0899b5615e35d4f434243dc5471310978d4f26b..fb99ede123be6b3d4724a698689d9f548b48db8d 100644
@@ -346,7 +346,7 @@ index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..9cf1bdd01b41a53b95979226a6d24c05
    // 分别核对免票与赠图的资格，不将模型的首句直接当作核实结果。
    const map = source.match(/\bvisitors aged (\d{1,2}) and under receive a free (?:pocket )?map\./i);
 diff --git a/chrome/browser/resources/aegis_agent/reading_workspace.ts b/chrome/browser/resources/aegis_agent/reading_workspace.ts
-index b84dded631b365255b263f3559da409806e4659e..e9db4cbfd7a6c8511488eacf3dc2a3debd317e5d 100644
+index b84dded631b365255b263f3559da409806e4659e..d69eb0d3d8b101fda63d19345f5803fc948bccda 100644
 --- a/chrome/browser/resources/aegis_agent/reading_workspace.ts
 +++ b/chrome/browser/resources/aegis_agent/reading_workspace.ts
 @@ -14,6 +14,8 @@ interface ReadingRecord {
@@ -389,7 +389,7 @@ index b84dded631b365255b263f3559da409806e4659e..e9db4cbfd7a6c8511488eacf3dc2a3de
 +        /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
 +        /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
 +    const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
-+    if (!guide || !location.test(tail)) return false;
++    if (!guide || !location.test(tail) || !/[.!?]$/.test(source.trim())) return false;
 +    const targets = [...translated.matchAll(candidate)];
 +    return targets.length === 1 && !/(?:[不未无無非]|无法|無法)$/u.test(
 +        translated.slice(0, targets[0]!.index).trimEnd().slice(-2));
@@ -723,10 +723,10 @@ index 5605175b1b68ae8efa4c2ace9dd34f1002b21299..d0ba3f9f1a8066b55ae83851f0c30ecd
                               base::WeakPtr<Embedder> host);
  #endif
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..a280fba6fee26c2416cf66f5c2fbacfb8a04af74 100644
+index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..87a8d5df8b7c6c083f8280a3fc1394eb8d0371be 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-@@ -347,31 +347,51 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
+@@ -347,31 +347,52 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
        const allowed = el => el && !el.isContentEditable && el.translate &&
          !el.closest('script,style,noscript,textarea,select,option,button,pre,code,svg,math,template,form,[contenteditable],[role=textbox],[aria-hidden=true],[hidden],[inert],.notranslate') &&
          el.checkVisibility({opacityProperty: true, visibilityProperty: true});
@@ -737,7 +737,8 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..a280fba6fee26c2416cf66f5c2fbacfb
 +        for (let depth = 0; depth < 16; ++depth) {
 +          const parent = child.parentElement;
 +          if (!parent || child.previousSibling || child.nextSibling) return false;
-+          if (/^(block|list-item|table-cell|flow-root)$/.test(document.defaultView.getComputedStyle(parent).display))
++          // 只认段落、标题和列表项等语义边界。Flex 子项或样式指定的块仍可能只是半句话。
++          if (parent.matches('p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,caption,figcaption,body'))
 +            return true;
 +          child = parent;
 +        }
@@ -785,7 +786,7 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..a280fba6fee26c2416cf66f5c2fbacfb
            i.node.parentElement === i.parent && i.node.data === i.after && state.allowed(i.parent))
            .map(i => [i.before.trim(), i.after.trim()]);
        return reading.length ? {reading} : null;
-@@ -411,7 +431,7 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
+@@ -411,7 +432,7 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
          delete globalThis.__aegisTranslation;
          return true;
        }
@@ -794,7 +795,7 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..a280fba6fee26c2416cf66f5c2fbacfb
            state.items.some(i => !current(i) || i.node.data !== i.before || !state.allowed(i.parent))) return false;
        state.items.forEach((i, index) => {
          i.after = i.before.replace(i.before.trim(), () => values[index]);
-@@ -447,7 +467,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+@@ -447,7 +468,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
    }
    auto* paragraphs = result.FindList("paragraphs");
    const bool translated = result.FindBool("translated").value_or(false);
@@ -806,7 +807,7 @@ index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..a280fba6fee26c2416cf66f5c2fbacfb
      Reply(std::move(callback), {}, "page_text_unavailable");
      return;
    }
-@@ -461,7 +484,14 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+@@ -461,7 +485,14 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
    if (!translated) {
      std::string text;
      const bool has_forms = result.FindBool("sensitive").value_or(true);

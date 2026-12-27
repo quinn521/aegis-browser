@@ -34,7 +34,8 @@ public struct PageTranslation: Sendable {
       for (let depth = 0; depth < 16; ++depth) {
         const parent = child.parentElement;
         if (!parent || child.previousSibling || child.nextSibling) return false;
-        if (/^(block|list-item|table-cell|flow-root)$/.test(document.defaultView.getComputedStyle(parent).display))
+        // 只认段落、标题和列表项等语义边界。Flex 子项或样式指定的块仍可能只是半句话。
+        if (parent.matches('p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,caption,figcaption,body'))
           return true;
         child = parent;
       }

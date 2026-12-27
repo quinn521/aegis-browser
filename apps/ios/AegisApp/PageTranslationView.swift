@@ -382,7 +382,7 @@ struct PageTranslationView: View {
             guard let last = segments[i].last else { return false }
             return ".!?。！？".contains(last)
         }
-        guard index == 0 || ended(index - 1), index == segments.count - 1 || ended(index) else { return text }
+        guard index == 0 || ended(index - 1), ended(index) else { return text }
         return venueTranslation(text, source: segments[index], traditional: traditional)
     }
 

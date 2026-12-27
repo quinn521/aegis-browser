@@ -113,7 +113,7 @@ function clarifyAccessibleRoute(source: string, translated: string): string {
         /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
         /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
     const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
-    if (!guide || !location.test(tail)) return false;
+    if (!guide || !location.test(tail) || !/[.!?]$/.test(source.trim())) return false;
     const targets = [...translated.matchAll(candidate)];
     return targets.length === 1 && !/(?:[不未无無非]|无法|無法)$/u.test(
         translated.slice(0, targets[0]!.index).trimEnd().slice(-2));

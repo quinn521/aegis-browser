@@ -1,18 +1,18 @@
-From 6bbd85d8af14b5ef51138ef262b9049eafa099d5 Mon Sep 17 00:00:00 2001
+From 767fb33d42c59ea20aa7b4bcb94817cd46a6a413 Mon Sep 17 00:00:00 2001
 From: quinn521 <287940781+quinn521@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 06:34:02 +0800
+Date: Mon, 28 Dec 2026 06:40:43 +0800
 Subject: [PATCH] Keep numeric rows in Android reading and preserve access
  conditions
 
 ---
- .../ui/webui/aegis_agent/reading_workspace.cc | 72 +++++++++++++++----
- 1 file changed, 57 insertions(+), 15 deletions(-)
+ .../ui/webui/aegis_agent/reading_workspace.cc | 73 +++++++++++++++----
+ 1 file changed, 58 insertions(+), 15 deletions(-)
 
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index ef4c6d2b35b333b024c4f7f131a2572d63d64017..be5c5da4ef109b99d263c6bc58fc287b12335930 100644
+index ef4c6d2b35b333b024c4f7f131a2572d63d64017..86fdd830a9bd200d278f673ee35526e4604b542b 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-@@ -90,19 +90,33 @@ constexpr char kPageText[] = R"js((id => {
+@@ -90,19 +90,34 @@ constexpr char kPageText[] = R"js((id => {
    };
    const href = location.href;
    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -23,7 +23,8 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..be5c5da4ef109b99d263c6bc58fc287b
 +    for (let depth = 0; depth < 16; ++depth) {
 +      const parent = child.parentElement;
 +      if (!parent || child.previousSibling || child.nextSibling) return false;
-+      if (/^(block|list-item|table-cell|flow-root)$/.test(document.defaultView.getComputedStyle(parent).display))
++      // 只认段落、标题和列表项等语义边界。Flex 子项或样式指定的块仍可能只是半句话。
++      if (parent.matches('p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,caption,figcaption,body'))
 +        return true;
 +      child = parent;
 +    }
@@ -50,7 +51,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..be5c5da4ef109b99d263c6bc58fc287b
    if (!rows.length) return [];
    // 只消除一个明确的儿童年龄上限歧义。排除否定、区间、多个年龄和不同数字。
    const clarifyChildAge = (source, text, target) => {
-@@ -128,20 +142,40 @@ constexpr char kPageText[] = R"js((id => {
+@@ -128,20 +143,40 @@ constexpr char kPageText[] = R"js((id => {
          /\b(?:inaccessible|no|not|never|without|except|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
        return text;
      }
@@ -83,7 +84,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..be5c5da4ef109b99d263c6bc58fc287b
 +          /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
 +      const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
 +      const pair = /^accessible route maps? and accessible exits?[.!]?$/i.test(source.trim());
-+      if (!pair && (!guide || !location.test(tail))) return false;
++      if (!pair && (!guide || !location.test(tail) || !/[.!?]$/.test(source.trim()))) return false;
 +      return text.match(translation)?.length === 1 &&
            !new RegExp(String.raw`(?:不|未|无|無|非|无法|無法)\s*` + translation.source, 'u').test(text);
      };
@@ -96,7 +97,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..be5c5da4ef109b99d263c6bc58fc287b
                            target === 'zh-TW' ? '無障礙出口' : '无障碍出口');
      return text;
    };
-@@ -190,8 +224,15 @@ constexpr char kPageText[] = R"js((id => {
+@@ -190,8 +225,15 @@ constexpr char kPageText[] = R"js((id => {
            !rows.every(r => canRead(r.node) && r.node.parentNode === r.parent &&
                r.node.data === r.original)) return false;
        if (target) {
@@ -114,7 +115,7 @@ index ef4c6d2b35b333b024c4f7f131a2572d63d64017..be5c5da4ef109b99d263c6bc58fc287b
          if (bytes.encode(JSON.stringify(clarified)).length <= 65536) values = clarified;
        }
        for (const [i, r] of rows.entries()) {
-@@ -206,11 +247,12 @@ constexpr char kPageText[] = R"js((id => {
+@@ -206,11 +248,12 @@ constexpr char kPageText[] = R"js((id => {
        return true;
      },
      reading() {

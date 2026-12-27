@@ -69,13 +69,15 @@ final class WorkspaceAndDownloadTests: XCTestCase {
             document.body.insertAdjacentHTML('beforeend',
                 '<p><span translate=no>SECRET</span>the museum map shows accessible exits.</p>' +
                 '<p>The museum map shows accessible exits<span class="notranslate">SECRET</span></p>' +
-                '<p><strong>The museum has accessible exits.</strong></p>');
+                '<p style="display:flex"><span style="display:block">The museum map shows accessible exits</span>' +
+                '<span translate=no>SECRET</span></p>' +
+                '<p style="display:flex"><span style="display:block">The museum has accessible exits.</span></p>');
             window.originalLink = document.querySelector('a'); true;
         """)
         let draft = try await tab.pageTranslation()
         XCTAssertFalse(draft.segments.joined().contains("SECRET"))
         XCTAssertEqual(draft.standalone.count, draft.segments.count)
-        XCTAssertEqual(Array(draft.standalone.suffix(3)), [false, false, true])
+        XCTAssertEqual(Array(draft.standalone.suffix(4)), [false, false, false, true])
         _ = try await view.evaluateJavaScript("""
             document.body.lastElementChild.insertAdjacentHTML('beforeend',
               '<span id="late-access" translate=no> that your wristband can unlock.</span>')
