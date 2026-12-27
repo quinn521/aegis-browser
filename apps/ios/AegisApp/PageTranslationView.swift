@@ -297,21 +297,23 @@ struct PageTranslationView: View {
             english.range(of: pattern, options: .regularExpression) != nil
         }
         guard matches(#"\b(?:entrance|museum|visitor center)\b"#),
-              !matches(#"\b(?:inaccessible|no|not|never|without|except|publicly|digitally|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b|(?:[-‐‑–—]|\bnon\s+)accessible\b"#)
+              !matches(#"\b(?:inaccessible|no|not|never|without|except|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b"#)
         else { return text }
-        // 同段出现否定或多个候选时，无法可靠地建立原文与译词的一一对应。
-        for noun in ["(?:路线图|路線圖)", "出口"] {
-            let candidate = #"可(?:访问|訪問|存取|进入|進入)的?"# + noun
+        func eligible(_ noun: String, translation: String) -> Bool {
+            let phrase = #"\baccessible "# + noun + #"\b"#
+            let modifier = #"(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|openly|remotely|privately)\s+)"#
+            let candidate = #"可(?:访问|訪問|存取|进入|進入)的?"# + translation
             let ambiguous = #"(?:不|未|无|無|非|无法|無法)\s*"# + candidate + "|" + candidate + #"(?s:.*?)"# + candidate
-            if text.range(of: ambiguous, options: .regularExpression) != nil { return text }
+            return matches(phrase) && !matches(modifier + phrase) &&
+                text.range(of: ambiguous, options: .regularExpression) == nil
         }
         var corrected = text
-        if matches(#"\baccessible route maps?\b"#) {
+        if eligible("route maps?", translation: "(?:路线图|路線圖)") {
             for phrase in ["可访问的路线图", "可訪問的路線圖", "可存取的路線圖"] {
                 corrected = corrected.replacingOccurrences(of: phrase, with: traditional ? "無障礙路線圖" : "无障碍路线图")
             }
         }
-        if matches(#"\baccessible exits?\b"#) {
+        if eligible("exits?", translation: "出口") {
             for phrase in ["可进入的出口", "可進入的出口", "可访问的出口", "可訪問的出口"] {
                 corrected = corrected.replacingOccurrences(of: phrase, with: traditional ? "無障礙出口" : "无障碍出口")
             }

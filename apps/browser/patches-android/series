@@ -528,3 +528,4 @@
 0528-restore-collapsed-translations-and-scope-venue-terms.patch
 0529-guard-reading-edits-and-preserve-access-meaning.patch
 0530-preserve-reading-drafts-on-capture-and-split.patch
+0531-scope-venue-modifiers-to-target-phrase.patch

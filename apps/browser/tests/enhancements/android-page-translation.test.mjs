@@ -149,6 +149,12 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
   assert.equal(translated('Ask at the entrance for an accessible route map.', '可訪問的路線圖', 'zh-TW'),
     '無障礙路線圖');
   assert.equal(translated('The museum map shows accessible exits and non-slip ramps.', '可进入的出口'), '无障碍出口');
+  assert.equal(translated('The museum shows accessible exits and wheelchair-accessible restrooms.',
+    '可进入的出口'), '无障碍出口');
+  assert.equal(translated('The museum app offers a freely accessible route map for non-members.',
+    '非会员也可访问的路线图'), '非会员也可访问的路线图');
+  assert.equal(translated('The museum map shows accessible exits. The lift is unavailable.',
+    '可进入的出口。电梯暂时不可用。'), '无障碍出口。电梯暂时不可用。');
   const mixed = '绿色标出可进入的出口，红色标出不可进入的出口';
   assert.equal(translated('The museum marks accessible exits in green and blocked exits in red.', mixed), mixed);
   assert.equal(translated('Accessible exits', '可进入的出口'), '可进入的出口');
