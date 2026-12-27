@@ -75,8 +75,9 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
 
     func testDeactivationKeepsOnlyPresentedReadersUntilNavigationProfileChangeOrClose() throws {
         let record = ReadingRecord(title: "文章", sourceURL: URL(string: "https://example.test"), text: "原文")
+        let draft = ReadingDraft(record: record, source: nil)
         let readers: [BrowserPresentationCoordinator.Route] = [
-            .readPage(record), .readingTranslation(record), .translationLimit(record)
+            .readPage(draft), .readingTranslation(draft), .translationLimit(draft)
         ]
         for reader in readers {
             let presentation = BrowserPresentationCoordinator()
@@ -117,29 +118,80 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
         tab.prepareForRestore(url: URL(string: "https://example.test/first"))
         let lifetime = AssistantOperationLifetime(applicationIsActive: { true })
         lifetime.attach(sceneID: "reader", isActive: true)
-        func scope() -> ReadingEditor.TranslationScope? {
-            ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: true)
+        let source = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        func scope(_ source: TranslationPageSource?) -> TranslationAuthorization? {
+            TranslationAuthorization(browser: browser, lifetime: lifetime, source: source)
         }
-        let before = try XCTUnwrap(scope())
+        let before = try XCTUnwrap(scope(source))
         lifetime.deactivateScene("reader")
-        XCTAssertNil(scope())
+        XCTAssertNil(scope(source))
         lifetime.activateScene("reader")
-        let resumed = try XCTUnwrap(scope())
+        let resumed = try XCTUnwrap(scope(source))
         XCTAssertNotEqual(resumed, before)
+        XCTAssertThrowsError(try before.check(browser: browser, lifetime: lifetime))
+        let saved = try XCTUnwrap(scope(nil))
         tab.prepareForRestore(url: URL(string: "https://example.test/next"))
-        let next = try XCTUnwrap(scope())
-        XCTAssertNotEqual(next, resumed)
+        XCTAssertNil(scope(source), "不能在新文档上重新授权旧草稿")
+        XCTAssertThrowsError(try resumed.check(browser: browser, lifetime: lifetime))
+        let next = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        let preview = try XCTUnwrap(scope(next))
         tab.stop()
-        let sameURL = try XCTUnwrap(scope())
-        XCTAssertNotEqual(sameURL, next)
+        XCTAssertNil(scope(next))
+        XCTAssertThrowsError(try preview.check(browser: browser, lifetime: lifetime))
+        let sameURL = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        let pending = try XCTUnwrap(scope(sameURL))
         browser.newTab()
         browser.activate(tab.id)
-        XCTAssertNotEqual(try XCTUnwrap(scope()), sameURL)
-        let saved = try XCTUnwrap(ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: false))
+        XCTAssertNil(scope(sameURL))
+        XCTAssertThrowsError(try pending.check(browser: browser, lifetime: lifetime))
+        XCTAssertEqual(scope(nil), saved)
+        XCTAssertNoThrow(try saved.check(browser: browser, lifetime: lifetime))
         browser.switchProfile(to: .privateMode)
-        XCTAssertNotEqual(ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: false), saved)
+        XCTAssertNotEqual(scope(nil), saved)
+        XCTAssertThrowsError(try saved.check(browser: browser, lifetime: lifetime))
         browser.closeWindow()
-        XCTAssertNil(ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: false))
+        XCTAssertNil(scope(nil))
+    }
+
+    func testNetworkTranslationRevokesBeforeFirstBatchBetweenBatchesAndBeforeWriteback() async throws {
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        defer { browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        tab.stop()
+        tab.prepareForRestore(url: URL(string: "https://example.test/translate"))
+        let source = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        let lifetime = AssistantOperationLifetime(applicationIsActive: { true })
+        lifetime.attach(sceneID: "translation", isActive: true)
+        let segments = (0...GooglePageTranslation.batchSize).map(String.init)
+        func reactivate() {
+            lifetime.deactivateScene("translation")
+            lifetime.activateScene("translation")
+        }
+        enum Revocation: CaseIterable { case beforeStart, duringFirstReply, duringPageCheck, duringLastReply, otherWindow }
+        for event in Revocation.allCases {
+            let authorization = try XCTUnwrap(TranslationAuthorization(browser: browser, lifetime: lifetime, source: source))
+            var batches = [[String]]()
+            var published: [String]?
+            if event == .beforeStart { reactivate() }
+            if event == .otherWindow { lifetime.deactivateScene("another") }
+            do {
+                published = try await PageTranslationView.googleBatches(segments, authorize: {
+                    try authorization.check(browser: browser, lifetime: lifetime)
+                }, recheckPage: {
+                    if event == .duringPageCheck { reactivate() }
+                }) { batch in
+                    batches.append(batch)
+                    if event == .duringFirstReply || (event == .duringLastReply && batches.count == 2) { reactivate() }
+                    return batch
+                }
+            } catch is CancellationError { }
+            switch event {
+            case .beforeStart: XCTAssertTrue(batches.isEmpty)
+            case .duringFirstReply, .duringPageCheck: XCTAssertEqual(batches.map(\.count), [128])
+            case .duringLastReply, .otherWindow: XCTAssertEqual(batches.map(\.count), [128, 1])
+            }
+            XCTAssertEqual(published, event == .otherWindow ? segments : nil)
+        }
     }
 
     func testUnshownInvalidationProgressesWithoutImpossibleUIKitDismissCallback() throws {

@@ -332,6 +332,17 @@ assert.equal(local('en-zh', 'The museum has publicly accessible route maps.', '�
 assert.equal(local('en-zh', 'The museum has accessible exits.', '不可进入的出口'), '不可进入的出口');
 assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口和可进入的出口'), '可进入的出口和可进入的出口');
 assert.equal(local('en-zh', 'Ask privately at the entrance for an accessible route map.', '可访问的路线图'), '无障碍路线图');
+for (const restricted of [
+  'The museum app shows accessible exits based on your badge permissions.',
+  'The museum lists accessible exits for members only.',
+  'The museum has accessible exits depending on your account.',
+  'The museum has accessible exits if you have a valid pass.',
+  'The museum has accessible exits for ticket holders.',
+]) {
+  const existing = '根据您的门禁卡权限显示可进入的出口。';
+  assert.equal(local('en-zh', restricted, existing), existing, restricted);
+}
+assert.equal(local('en-zh', 'The museum lists accessible route maps for staff only.', '可访问的路线图'), '可访问的路线图');
 const guidance = 'Ask at the entrance for an accessible route map.';
 assert.equal(local('en-zh', guidance, '可访问的路线图'), '无障碍路线图');
 assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口'), '无障碍出口');

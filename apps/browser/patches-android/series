@@ -530,3 +530,4 @@
 0530-preserve-reading-drafts-on-capture-and-split.patch
 0531-scope-venue-modifiers-to-target-phrase.patch
 0532-preserve-ambiguous-access-statements.patch
+0533-keep-numeric-reading-rows-and-preserve-access-conditions.patch

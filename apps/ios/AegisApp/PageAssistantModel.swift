@@ -17,11 +17,16 @@ struct AdmissionEvidence: Equatable {
         guard !question.contains(#/(?i)\b(?:total|altogether|combined|family|adults?)\b|合计|总价|总共|成人|大人/#),
               !source.contains(#/(?i)\b(?:except|unless|only|excluding|restrictions?|not valid|not applicable)\b|\d+\s*(?:[-–—]|through|to)\s*\d+/#)
         else { return nil }
-        let ages = question.matches(of: #/(?i)(?:\baged?\s+(\d{1,2})\b|(\d+)\s*(?:岁|歲|[- ]years?[- ]old\b))/#)
-        let numbers = Set(ages.compactMap { $0.1 ?? $0.2 })
+        // 只接受单个明确的周岁数。不能把月龄、范围或复合年龄的第一段当作整岁。
+        let numbers = question.matches(of: #/\d+/#)
+        let explicitYears = question.contains(#/(?i)\d+\s*(?:[周週]?[岁歲]|[- ]years?[- ]old\b)/#)
+        let bareAge = question.contains(#/(?i)\baged?\s+\d+\b(?=\s*(?:$|[?？,，.]|(?:years?|enter|get|receive|pay|need|qualify|eligible|free|be|is|can|have|visit|admitted)\b))/#)
+        guard numbers.count == 1, let number = numbers.first, let age = Int(number.output), age < 18,
+              explicitYears || bareAge, question.matches(of: #/(?i)[岁歲]|\byears?\b/#).count <= 1,
+              !question.contains(#/(?i)\b(?:months?|mos?|weeks?|wks?|days?|half|under|over|younger|older|almost|about|approximately|at least|up to)\b|未[满滿]|不[满滿]|以上|以下|以內|以内|不到|半|[个個]月|月[龄齡]|[岁歲]\s*(?:零|多|[至到])/#)
+        else { return nil }
         let prices = source.matches(of: #/[$€£¥]\s*\d+(?:[.,]\d+)?|(?i:\b(?:USD|EUR|GBP)\s*\d+|\d+\s*(?:USD|EUR|GBP)\b)/#)
-        guard numbers.count == 1, let number = numbers.first, let age = Int(number), age < 18,
-              prices.count == 1,
+        guard prices.count == 1,
               let adult = source.firstMatch(of: #/(?i)\btickets? costs? ([$€£¥]\s*\d+(?:[.,]\d+)?) per adult\b/#),
               let entry = source.firstMatch(of: #/(?i)(?:^|[.!?\n])\s*children (?:under (\d+)|(\d+) and under) enter free[.](?=\s|$)/#),
               let limit = Int(entry.1 ?? entry.2 ?? ""),
@@ -50,12 +55,21 @@ struct AdmissionEvidence: Equatable {
     func unverifiedPrice(in answer: String) -> Bool {
         let claim = answer.replacingOccurrences(of: adultPrice, with: "", options: .caseInsensitive)
         // “成人票价为 …”和家庭合计不是询问年龄的个人应付金额。
-        let statements = claim.components(separatedBy: CharacterSet(charactersIn: "。！；，\n;,"))
+        // 逗号后的支付谓语仍可能沿用前半句的成人主语。
+        let statements = claim.components(separatedBy: CharacterSet(charactersIn: "。！；\n;"))
         return statements.contains { text in
-            guard !text.contains(#/(?i)总价|合计|总计|\btotal\b/#) else { return false }
-            if text.contains(#/(?i)按成人(?:票)?价|(?:需|要|应)买成人票|(?:pays?|charged) (?:the )?adult (?:fare|price)/#) { return true }
-            let withoutAdult = text.replacingOccurrences(of: #"(?i)(?:每位)?成人(?:门票|票价|价格|票|价)|(?:per )?adult (?:ticket|price|fare)"#, with: "", options: .regularExpression)
-            return withoutAdult.contains(#/(?i)(?:票价|门票|支付|应付|需付|需花|pays?|charged|ticket costs?|fare is|price is)[为為是约需：:\s“”「」中的.$€£¥]{0,14}\d+(?:[.,]\d+)?/#)
+            guard !text.contains(#/(?i)总价|合计|总计|無需|无需|不必|不[用需应應须須]|\b(?:total|not|never|may|might|unknown|unspecified)\b|n['’]t\b/#)
+            else { return false }
+            // 仅明确将成人价套给孩子时，成人票一词才是付费结论的一部分。
+            if text.contains(#/(?:孩子|儿童|兒童|[岁歲])\s*(?:需要?|要)?(?:按成人(?:票)?[价價]|[买買]成人票)/#)
+                || text.contains(#/(?i)\b(?:child|year[- ]old)\s+(?:pays?|is charged) (?:the )?adult (?:fare|price)\b/#) {
+                return true
+            }
+            guard let price = text.firstMatch(of: #/(?i)(?:票价|门票|支付|应付|需付|需花|pays?|charged|ticket costs?|fare is|price is)[为為是约需：:\s“”「」中的.$€£¥]{0,14}\d+(?:[.,]\d+)?/#),
+                  !text[..<price.range.lowerBound].contains(#/(?i)成人|成年人|大人|家长|家長|父母|陪同|\b(?:adults?|parents?|guardians?|grown[- ]?ups?)\b/#),
+                  !text[price.range.upperBound...].contains(#/(?i)\b(?:adults?|parents?|guardians?)\b|(?:每[位名个個]?|[（(]|适用于|適用於)\s*(?:成人|成年人|大人)/#)
+            else { return false }
+            return true
         }
     }
 

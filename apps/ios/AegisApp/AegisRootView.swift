@@ -267,11 +267,13 @@ struct AegisRootView: View {
         case let .find(id, instance):
             if let tab = browser.activeTab, tab.id == id, tab.instanceID == instance { FindInPageView(tab: tab).id(tab.instanceID) }
         case .reading: ReadingLibraryView(window: readingWindow)
-        case let .readPage(record): ReadingEditor(record: record, window: readingWindow, pageBound: true)
+        case let .readPage(draft):
+            ReadingEditor(record: draft.record, window: readingWindow, pageSource: draft.source)
         case let .pageTranslation(preview):
             PageTranslationView(preview: preview, method: preview.method, open: presentation.request)
-        case let .translationLimit(record): PageTranslationLimitView(record: record)
-        case let .readingTranslation(record): ReadingEditor(record: record, translationFirst: true, pageBound: true)
+        case let .translationLimit(draft): PageTranslationLimitView(draft: draft)
+        case let .readingTranslation(draft):
+            ReadingEditor(record: draft.record, translationFirst: true, pageSource: draft.source)
         case .assistantTranslation: PageAssistantView(startWithTranslation: true).presentationDragIndicator(.visible)
         case let .filePreview(item): FilePreviewView(item: item)
         case let .markdown(document): MarkdownReaderView(initial: document)
@@ -545,15 +547,9 @@ private struct BrowserPane: View {
         captureTask = Task {
             defer { if !Task.isCancelled { captureTask = nil } }
             do {
-                let record: ReadingRecord
-                if tab.hasPageTranslation {
-                    record = try await tab.translatedReading(privateReadConfirmed: profile.isPrivate)
-                } else {
-                    let snapshot = try await tab.snapshot(privateReadConfirmed: profile.isPrivate)
-                    record = ReadingLibrary.fromSnapshot(snapshot)
-                }
-                guard !Task.isCancelled, scenePhase == .active, browser.profile == profile, browser.activeTab === tab else { return }
-                presentation.request(.readPage(record))
+                let draft = try await ReadingDraft.capture(tab: tab, browser: browser)
+                guard !Task.isCancelled, scenePhase == .active else { return }
+                presentation.request(.readPage(draft))
             } catch {
                 guard !Task.isCancelled, scenePhase == .active, browser.profile == profile, browser.activeTab === tab else { return }
                 presentation.request(.inputError(.error(error)))
@@ -590,15 +586,16 @@ private struct BrowserPane: View {
                     try await tab.restorePageTranslation()
                     guard !restore, !Task.isCancelled, browser.profile == profile, browser.activeTab === tab else { return }
                 }
+                guard let source = TranslationPageSource(browser: browser, tab: tab) else { throw PageSnapshotError.changed }
                 let route: BrowserPresentationCoordinator.Route
                 do {
                     let page = try await tab.pageTranslation(privateReadConfirmed: profile.isPrivate)
-                    route = .pageTranslation(PageTranslationPreview(page: page, settings: settings))
+                    route = .pageTranslation(PageTranslationPreview(page: page, source: source, settings: settings))
                 } catch PageSnapshotError.tooLarge {
                     let snapshot = try await tab.snapshot(privateReadConfirmed: profile.isPrivate)
-                    route = .translationLimit(ReadingLibrary.fromSnapshot(snapshot))
+                    route = .translationLimit(ReadingDraft(record: ReadingLibrary.fromSnapshot(snapshot), source: source))
                 }
-                guard !Task.isCancelled, scenePhase == .active, browser.profile == profile, browser.activeTab === tab else { return }
+                guard !Task.isCancelled, scenePhase == .active, source.matches(browser) else { return }
                 presentation.request(route)
             } catch {
                 guard !Task.isCancelled, scenePhase == .active, browser.profile == profile else { return }

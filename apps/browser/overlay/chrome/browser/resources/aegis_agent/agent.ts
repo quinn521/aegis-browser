@@ -576,7 +576,11 @@ function checkAdmission(question: string, source: string, answer: string): strin
   if (!age || !/admission|ticket|entr(?:y|ance)|enter|free|票|入[场場馆館園园]/i.test(question) ||
       /\badults?\b|成人|大人/i.test(question)) return '';
   const boundary = source.match(/(?:children|kids)\s+under\s+(\d{1,2})\s+enter\s+free\b|未[满滿]\s*(\d{1,2})\s*[岁歲](?:的)?(?:儿童|兒童)?(?:免票|免费入场|免費入場)/i);
-  if (question.match(/\baged?\s+\d{1,2}\b|\b\d{1,2}[ -]years?[ -]old\b|\d{1,2}\s*[岁歲]/gi)?.length !== 1 ||
+  // 裸数字可能指月龄、年龄范围或多人。只对单个明确的周岁提问给出纠正。
+  const numbers = question.match(/\d+/g);
+  if (numbers?.length !== 1 || numbers[0]!.length > 2 ||
+      /\b(?:months?|mos?|weeks?|wks?|days?|hours?|half|under|over|younger|older|almost|about|at least|up to)\b/i.test(question) ||
+      /[个個]月|[月周週][龄齡]|未[满滿]|[以之][上下]|以[内內]|不到|[岁歲]半/.test(question) ||
       /\b(?:unless|except|discounts?|teenagers?|youth|excluding)\b|(?<!\d)\d+\s*(?:[-–—]|through|to)\s*\d+/i.test(source)) return '';
   const years = Number(age[1] || age[2] || age[3]);
   if (!boundary || years < Number(boundary[1] || boundary[2]) || years >= 18) return '';
@@ -595,10 +599,16 @@ function checkAdmission(question: string, source: string, answer: string): strin
       /(?:same|adult|full|standard) (?:price|rate|fare)|pay (?:the )?adult|all visitors|except|同价|同價|全票|按成人/i.test(source) ||
       !answer.includes(price)) return '';
   const unquoted = answer.replace(/“[^”]*”|"[^"]*"|「[^」]*」/g, '');
-  const asserted = unquoted.split(/[。！；\n;!?]/).some(line => line.includes(price) &&
-      !/\d\s+per\s+adult\b/i.test(line) &&
+  const asserted = unquoted.split(/[。！；\n;!?]/).some(line => {
+    const index = line.indexOf(price);
+    if (index < 0 || /\d$/.test(line.slice(0, index)) || /^\d/.test(line.slice(index + price.length))) return false;
+    const before = line.slice(0, index);
+    // 模型可以同时回答儿童免费和家长付费。成人主语或价款归属不明确时保留原答。
+    return !/\b(?:adults?|parents?|guardians?)\b|成人|大人|家[长長]|父母/i.test(before) &&
+      !/\b(?:per|for|an?)\s+(?:an?\s+)?(?:adult|parent|guardian)s?\b/i.test(line) &&
       /票价|票價|费用|費用|需付|支付|应付|應付|花费|收[费費]|需购|须购|买票|購票|中的|costs?|pays?|charged|price|fare/i.test(line) &&
-      !/(?:仅|只|僅)?(?:说明|說明|列出|提到|明确|明確)?(?:了)?成人票(?:价|價)?(?:是|为|為|仅|僅|[，、（(]|[:：]|[ $¥￥\d])|per adult|adult (?:price|ticket|fare)|未说明|未說明|not (?:specified|stated)/i.test(line.split(price)[0] || ''));
+      !/未说明|未說明|无需|無需|不必|不[需用应應须須]|\b(?:not|never|may|might|unknown|unspecified)\b|n['’]t\b/i.test(before);
+  });
   if (!asserted) return '';
   // 分别核对免票与赠图的资格，不将模型的首句直接当作核实结果。
   const map = source.match(/\bvisitors aged (\d{1,2}) and under receive a free (?:pocket )?map\./i);

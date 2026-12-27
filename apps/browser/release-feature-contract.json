@@ -401,6 +401,8 @@
       "nativeTargets": ["browser_tests"],
       "testFilters": [
         "AegisReadingTranslationTest.ParsesOnlyCompleteBatches",
+        "AegisReadingTranslationTest.OnlyTheIntendedPanelMayConsumePageActions",
+        "ReadingPanelDisabledBrowserTest.KeepsNativeTranslation",
         "AegisAgentBrowserTest.ReadingPageTranslationRequiresConfiguredModel",
         "AegisAgentBrowserTest.ReadingPageTranslationStaysInDocument",
         "ActionsAndLegacy/WebpageCaptureCommandBrowserTest.ReadingTranslationOpensForSourceTab/0",

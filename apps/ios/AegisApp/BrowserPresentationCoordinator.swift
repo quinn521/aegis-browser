@@ -7,7 +7,7 @@ import SwiftUI
 final class BrowserPresentationCoordinator: ObservableObject {
     enum Route {
         case tabs, assistant, library, settings, reading, windows, webApplications
-        case readPage(ReadingRecord), translationLimit(ReadingRecord), pageTranslation(PageTranslationPreview), readingTranslation(ReadingRecord), assistantTranslation
+        case readPage(ReadingDraft), translationLimit(ReadingDraft), pageTranslation(PageTranslationPreview), readingTranslation(ReadingDraft), assistantTranslation
         case website(WebsiteDestination)
         case find(UUID, UUID)
         case downloads(URL?, BrowserAccessDownload?)

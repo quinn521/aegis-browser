@@ -95,6 +95,9 @@ function clarifyAccessibleRoute(source: string, translated: string): string {
       /\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|web|websites?|downloads?|files?|login|https?|www|pdf|links?|urls?)\b|n['’]t\b/i.test(source)) {
     return translated;
   }
+  // 场馆中的通行权限不代表无障碍设施。英文限定语也可能出现在设施名之后。
+  if (/\b(?:permissions?|badges?|accounts?|members?(?:hip)?|staff|authori[sz]\w*|credentials?|holders?|pass(?:es)?|restricted|only|eligible|depending|if|unless)\b/i.test(source) ||
+      /权限|權限|门禁|門禁|凭证|憑證|会员|會員|持卡|受限/u.test(translated)) return translated;
   // 修饰词只约束紧随其后的设施。多个原文或译文候选无法一一对应时保留原译。
   const eligible = (phrase: RegExp, candidate: RegExp) => {
     const matches = [...source.matchAll(phrase)];

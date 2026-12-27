@@ -1,0 +1,87 @@
+From 2f6dfeebfc71ef0b98ccf6aa74b7ab30b58f6720 Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Mon, 28 Dec 2026 05:40:54 +0800
+Subject: [PATCH] Keep numeric rows in Android reading and preserve access
+ conditions
+
+---
+ .../ui/webui/aegis_agent/reading_workspace.cc | 35 +++++++++++++------
+ 1 file changed, 25 insertions(+), 10 deletions(-)
+
+diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+index ef4c6d2b35b333b024c4f7f131a2572d63d64017..d25321928a5bb97068323943becd6fc017e7a0f3 100644
+--- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
++++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+@@ -90,19 +90,21 @@ constexpr char kPageText[] = R"js((id => {
+   };
+   const href = location.href;
+   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+-  const rows = [];
++  const readingRows = [];
+   const bytes = new TextEncoder();
+   let budget = 32768;
+-  for (let count = 0; count < 8000 && rows.length < 128; ++count) {
++  for (let count = 0; count < 8000 && readingRows.length < 128; ++count) {
+     const node = walker.nextNode();
+     if (!node) break;
+-    if (node.length > 32768 || !/\p{L}/u.test(node.data) || !canRead(node)) continue;
++    if (node.length > 32768 || !/[\p{L}\p{N}]/u.test(node.data) || !canRead(node)) continue;
+     const text = node.data.trim().replace(/\s+/g, ' ');
+     const cost = bytes.encode(text).length + 1;
+     if (cost > budget) break;
+     budget -= cost;
+-    rows.push({node, parent: node.parentNode, original: node.data, text});
++    readingRows.push({node, parent: node.parentNode, original: node.data, text});
+   }
++  // 独立金额、时间等只供本地阅读。预览、发送、回填和恢复共用含文字的节点。
++  const rows = readingRows.filter(r => /\p{L}/u.test(r.text));
+   if (!rows.length) return [];
+   // 只消除一个明确的儿童年龄上限歧义。排除否定、区间、多个年龄和不同数字。
+   const clarifyChildAge = (source, text, target) => {
+@@ -128,12 +130,24 @@ constexpr char kPageText[] = R"js((id => {
+         /\b(?:inaccessible|no|not|never|without|except|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
+       return text;
+     }
++    // 门禁、资格和账户条件可能出现在设施名之前或之后，译文也可能调整语序。
++    if (/\b(?:permissions?|badges?|credentials?|clearance|access (?:rights?|levels?)|authori[sz](?:ed|ation)|allowed|restricted|only)\b/i.test(source) ||
++        /\b(?:eligible|eligibility|members?|memberships?|accounts?|roles?|subscriptions?|registered|(?:log(?:ged)?|sign(?:ed)?)[- ]in)\b/i.test(source) ||
++        /\b(?:(?:pass|ticket)[- ]?holders?|(?:valid|your|their) (?:pass(?:es)?|tickets?)|based on|according to|depend(?:s|ing)? on|subject to)\b/i.test(source) ||
++        /门禁|門禁|权限|權限|授权|授權|资格|資格|会员|會員|账户|帳戶|账号|帳號/u.test(text)) {
++      return text;
++    }
+     // 分别核对路线图和出口。只有单个、非否定的候选译词可以被替换。
+     const eligible = (noun, translation) => {
+       const phrase = String.raw`\baccessible ${noun}\b`;
+       const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)(?:(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:freely|publicly|digitally|anonymously|openly|remotely|privately|directly|easily|readily|securely|universally|electronically|independently|legally|globally))*\s+)`;
+-      return new RegExp(phrase, 'i').test(source) &&
+-          !new RegExp(modifier + phrase, 'i').test(source) &&
++      const matches = [...source.matchAll(new RegExp(phrase, 'gi'))];
++      if (matches.length !== 1) return false;
++      // 仅接受短语结束、并列、位置或明确的无障碍说明，未知的后置条件保留原译。
++      const tail = source.slice(matches[0].index + matches[0][0].length);
++      if (!/^(?:$|[.,;:!?]|\s+(?:and|or|at|by|in|near|on)\b)/i.test(tail) &&
++          !/^\s+(?:for|with)\b[^.!?;]*\b(?:wheelchairs?|ramps?|mobility|disabilit(?:y|ies))\b/i.test(tail)) return false;
++      return !new RegExp(modifier + phrase, 'i').test(source) &&
+           text.match(translation)?.length === 1 &&
+           !new RegExp(String.raw`(?:不|未|无|無|非|无法|無法)\s*` + translation.source, 'u').test(text);
+     };
+@@ -206,11 +220,12 @@ constexpr char kPageText[] = R"js((id => {
+       return true;
+     },
+     reading() {
+-      // 只交付当次翻译成功且仍在原处的正文。控件、隐藏节点和后来新增的内容不参与对照。
+-      if (!active || href !== location.href || !rows.every(r =>
++      // 数字也必须仍在原处且未经改动。仅使用捕获时的顺序，不重新扫描网页。
++      if (!active || href !== location.href || !readingRows.every(r =>
+           canRead(r.node) && r.node.parentNode === r.parent &&
+-          r.node.data === r.translated)) return null;
+-      return {original: rows.map(r => r.text), translated: rows.map(r => r.translated.trim())};
++          r.node.data === (r.translated ?? r.original))) return null;
++      return {original: readingRows.map(r => r.text),
++              translated: readingRows.map(r => r.translated?.trim() ?? r.text)};
+     },
+     restore() {
+       if (!active) return;
+-- 
+2.54.0 (Apple Git-157)
+

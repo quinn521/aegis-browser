@@ -95,16 +95,21 @@ test('Android 默认云服务缺密钥时引导配置，自定义免密地址可
   assert.equal(sent.length, 0);
 });
 
-test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金额、区间和排除语义', t => {
-  const dom = new JSDOM('<p></p>', {url: 'https://example.invalid/', runScripts: 'outside-only'});
+function openPage(t, html) {
+  const dom = new JSDOM(html, {url: 'https://example.invalid/', runScripts: 'outside-only'});
   t.after(() => dom.window.close());
   const w = dom.window;
   w.TextEncoder = TextEncoder;
   w.Element.prototype.checkVisibility = () => true;
   const code = files.get(core).split('kPageText[] = R"js(')[1].split(')js";')[0];
   const capture = runInContext(code, dom.getInternalVMContext(), {filename: core});
+  return {w, capture};
+}
+
+function passageTranslator(t) {
+  const {w, capture} = openPage(t, '<p></p>');
   const p = w.document.querySelector('p');
-  function translated(source, output, language = 'zh-CN') {
+  return (source, output, language = 'zh-CN') => {
     p.textContent = source;
     assert.equal(capture('qa')[0], source);
     assert.equal(w.aegisPageTranslation.apply('qa', [output], language), true);
@@ -112,8 +117,11 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
     w.aegisPageTranslation.restore();
     assert.equal(p.textContent, source);
     return result;
-  }
+  };
+}
 
+test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金额、区间和排除语义', t => {
+  const translated = passageTranslator(t);
   const article = 'Tickets cost $18.50 per adult. Children under 12 enter free.';
   const output = '成人票价为每张18.50美元，12岁以下儿童免费入场。';
   const expected = '成人票价为每张18.50美元，未满12岁的儿童免费入场。';
@@ -172,14 +180,85 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
   assert.equal(translated(article, long) === long, true);
 });
 
+test('Android 场馆出口和路线图受门禁、资格或账户限制时保留原译', t => {
+  const translated = passageTranslator(t);
+  for (const [source, text, language] of [
+    ['The museum app shows accessible exits based on your badge permissions.',
+      '博物馆应用根据您的门禁卡权限显示可进入的出口。'],
+    ['The museum lists accessible route maps for eligible visitors only.',
+      '博物馆列出仅符合资格的游客可访问的路线图。'],
+    ['The museum shows accessible exits according to your account level.',
+      '博物館依您的帳戶等級顯示可進入的出口。', 'zh-TW'],
+    ['Your membership determines which accessible route maps the museum displays.',
+      '會員資格決定博物館顯示哪些可存取的路線圖。', 'zh-TW'],
+    ['Accessible route maps and accessible exits depend on your access rights.',
+      '可访问的路线图和可进入的出口取决于您的访问权限。'],
+    ['The museum lists accessible exits you are allowed to use.',
+      '博物馆列出您获准使用的可进入的出口。'],
+    ['The museum lists accessible exits for staff only.', '博物馆列出仅员工可进入的出口。'],
+    ['The museum map highlights accessible exits with a valid pass.', '凭有效通行证可进入的出口。'],
+    ['The museum lists accessible exits your ticket permits.', '凭票可进入的出口。'],
+    ['The museum lists accessible exits for registered users.', '注册用户可进入的出口。'],
+    ['The museum shows accessible exits for your group.', '您的团队可进入的出口。'],
+    ['The museum offers accessible route maps if you qualify.', '符合条件后可访问的路线图。'],
+    ['Your museum account lists accessible exits.', '可进入的出口。'],
+    ['The museum provides an accessible route map.', '依權限可存取的路線圖。', 'zh-TW'],
+  ]) assert.equal(translated(source, text, language), text, source);
+  assert.equal(translated('The museum map shows accessible exits for wheelchair users.',
+      '博物馆地图标出供轮椅使用者通行的可进入的出口。'),
+      '博物馆地图标出供轮椅使用者通行的无障碍出口。');
+});
+
+test('Android 翻译只取文字，阅读在原位保留独立金额和时间，恢复不改数字', t => {
+  const {w, capture} = openPage(t, '<h2>Admission price</h2><p> $23.75 </p><h2>Opening hours</h2>' +
+    '<p>09:00–17:00</p><p hidden>3399</p><form><span>456</span></form><button>7</button>' +
+    '<p contenteditable>88</p><p translate="no">99</p><p>...</p>');
+  const [price, hours] = w.document.querySelectorAll('p');
+  const observer = new w.MutationObserver(() => {});
+  for (const el of [price, hours]) observer.observe(el.firstChild, {characterData: true});
+  assert.deepEqual([...capture('qa')], ['Admission price', 'Opening hours']);
+  const page = w.aegisPageTranslation;
+  assert.equal(page.reading(), null);
+  assert.equal(page.apply('qa', ['票价', '错误金额', '开放时间', '错误时间'], 'zh-CN'), false);
+  assert.equal(page.apply('qa', ['票价', '开放时间'], 'zh-CN'), true);
+  w.document.body.append('12345');
+  const pair = page.reading();
+  assert.deepEqual([...pair.original], ['Admission price', '$23.75', 'Opening hours', '09:00–17:00']);
+  assert.deepEqual([...pair.translated], ['票价', '$23.75', '开放时间', '09:00–17:00']);
+  hours.hidden = true;
+  assert.equal(page.reading(), null);
+  hours.hidden = false;
+  assert.equal(observer.takeRecords().length, 0);
+  price.firstChild.data = '$99';
+  assert.equal(page.reading(), null);
+  assert.equal(observer.takeRecords().length, 1);
+  page.restore();
+  assert.equal(observer.takeRecords().length, 0);
+  observer.disconnect();
+  assert.equal(price.textContent, '$99');
+  assert.equal(w.document.querySelector('h2').textContent, 'Admission price');
+});
+
+test('Android 独立数字计入阅读的 128 段与 32 KiB 限额，纯数字页不启动翻译', t => {
+  for (const [numbers, count] of [
+    ['<p>１２</p>'.repeat(127), 128],
+    ['<p>' + '8'.repeat(32761) + '</p>', 2],
+  ]) {
+    const {w, capture} = openPage(t, '<h2>Title</h2>' + numbers + '<p>Outside</p>');
+    assert.deepEqual([...capture('qa')], ['Title']);
+    const page = w.aegisPageTranslation;
+    assert.equal(page.apply('qa', ['标题'], 'zh-CN'), true);
+    const pair = page.reading();
+    assert.equal(pair.original.length, count);
+    assert.deepEqual([...pair.translated.slice(1)], [...pair.original.slice(1)]);
+  }
+  const {w, capture} = openPage(t, '<p>$23.75</p><p>09:00–17:00</p>');
+  assert.deepEqual([...capture('qa')], []);
+  assert.equal(w.aegisPageTranslation, undefined);
+});
+
 test('Android 恢复折叠的段落，保留后来编辑的内容和可编辑区域', t => {
-  const dom = new JSDOM('<section><p>One</p><p>Two</p><p>Three</p></section>', {runScripts: 'outside-only'});
-  t.after(() => dom.window.close());
-  const w = dom.window;
-  w.TextEncoder = TextEncoder;
-  w.Element.prototype.checkVisibility = () => true;
-  const code = files.get(core).split('kPageText[] = R"js(')[1].split(')js";')[0];
-  const capture = runInContext(code, dom.getInternalVMContext(), {filename: core});
+  const {w, capture} = openPage(t, '<section><p>One</p><p>Two</p><p>Three</p></section>');
   const section = w.document.querySelector('section');
   const [first, second, third] = section.children;
   for (const attr of ['hidden', 'inert', 'aria-hidden']) {
@@ -202,14 +281,7 @@ test('Android 恢复折叠的段落，保留后来编辑的内容和可编辑区
 });
 
 test('Android 阅读使用当前译文对应的原段落，控件和后来变动的正文不可混入', t => {
-  const dom = new JSDOM('<h1>Title</h1><p>Open</p><button>Saved</button><input value="secret">',
-    {url: 'https://example.invalid/', runScripts: 'outside-only'});
-  t.after(() => dom.window.close());
-  const w = dom.window;
-  w.TextEncoder = TextEncoder;
-  w.Element.prototype.checkVisibility = () => true;
-  const code = files.get(core).split('kPageText[] = R"js(')[1].split(')js";')[0];
-  const capture = runInContext(code, dom.getInternalVMContext(), {filename: core});
+  const {w, capture} = openPage(t, '<h1>Title</h1><p>Open</p><button>Saved</button><input value="secret">');
   assert.deepEqual([...capture('qa')], ['Title', 'Open']);
   const page = w.aegisPageTranslation;
   assert.equal(page.reading(), null);

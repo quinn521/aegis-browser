@@ -77,28 +77,38 @@ inline auto& PageTranslationRequests() {
   return *requests;
 }
 
-inline void OpenPageAction(content::WebContents* contents, PageAction action) {
-  if (!CanTranslateInReading(contents)) return;
-  auto* tab = tabs::TabInterface::MaybeGetFromContents(contents);
-  if (!tab || !tab->IsActivated()) return;
-  auto* browser = tab->GetBrowserWindowInterface();
-  if (!browser) return;
-  // 已译页面先提供还原。未翻译时再由侧栏选中默认方式。
-  if (auto* panel = SidePanelUI::From(browser)) {
+// 菜单构造、启用和执行检查同一接收方。网页本身可读不代表窗口有阅读侧栏。
+inline SidePanelEntryId PageActionEntry(PageAction action) {
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
-    const auto entry = PageActionTarget(action, UsePageQuestionPanel());
-    auto* registry = SidePanelRegistry::From(browser);
-    if (!registry || !registry->GetEntryForKey(SidePanelEntryKey(entry))) {
-      return;
-    }
+  return PageActionTarget(action, UsePageQuestionPanel());
 #else
-    constexpr auto entry = SidePanelEntryId::kAegisAgent;
+  return SidePanelEntryId::kAegisAgent;
 #endif
-    contents->SetUserData(&PageTranslationRequests(),
-                          std::make_unique<ReadingTranslationRequest>(contents, action));
-    panel->Show(entry);
-    PageTranslationRequests().Notify(browser);
+}
+
+inline BrowserWindowInterface* PageActionWindow(content::WebContents* contents,
+                                               PageAction action) {
+  if (!CanTranslateInReading(contents)) return nullptr;
+  auto* tab = tabs::TabInterface::MaybeGetFromContents(contents);
+  if (!tab || !tab->IsActivated()) return nullptr;
+  auto* browser = tab->GetBrowserWindowInterface();
+  if (!browser || !SidePanelUI::From(browser)) return nullptr;
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+  auto* registry = SidePanelRegistry::From(browser);
+  if (!registry || !registry->GetEntryForKey(SidePanelEntryKey(PageActionEntry(action)))) {
+    return nullptr;
   }
+#endif
+  return browser;
+}
+
+inline void OpenPageAction(content::WebContents* contents, PageAction action) {
+  auto* browser = PageActionWindow(contents, action);
+  if (!browser) return;
+  contents->SetUserData(&PageTranslationRequests(),
+                        std::make_unique<ReadingTranslationRequest>(contents, action));
+  SidePanelUI::From(browser)->Show(PageActionEntry(action));
+  PageTranslationRequests().Notify(browser);
 }
 
 inline void TranslateInReading(content::WebContents* contents) {

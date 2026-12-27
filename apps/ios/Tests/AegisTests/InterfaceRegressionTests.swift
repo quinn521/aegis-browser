@@ -333,6 +333,59 @@ final class InterfaceRegressionTests: XCTestCase {
         XCTAssertEqual(AdmissionEvidence.read(source: alternate, question: question)?.canCollectMap, false)
     }
 
+    func testAdmissionRequiresOneUnambiguousAgeInYearsAndAChildPriceClaim() throws {
+        let source = "Tickets cost $23.75 per adult. Children under 12 enter free."
+        for question in [
+            "Can a child aged 12 months enter free?", "What does a child age 12 mo. pay?",
+            "Can a child aged 12 weeks enter free?", "Is a visitor aged 12-months-old admitted free?",
+            "What does a child aged 12.5 pay?", "Can children aged 11 and 12 enter free?",
+            "Can a child aged 12 years and six months enter free?", "Is a child aged 12 or under free?",
+            "Are children aged 12–14 free?", "Can a 12-year-old and a 12-month-old enter free?",
+            "刚满12个月的婴儿免票吗？", "11 和 12 岁的孩子都免费吗？", "未满12岁免票吗？",
+            "十岁和12岁的孩子怎么买票？", "A 12-year-old and a five-year-old enter free?",
+            "12 岁半要支付多少？", "12岁零三个月需要买票吗？", "12岁及以下可以免费入场吗？"
+        ] {
+            XCTAssertNil(AdmissionEvidence.read(source: source, question: question), question)
+        }
+        for question in ["Can a child aged 12 enter free?", "What does a 12-year-old pay?", "12 岁需要买票吗？"] {
+            let review = try XCTUnwrap(AdmissionEvidence.read(source: source, question: question))
+            for answer in [
+                "The infant enters free. An adult pays $23.75.", "Adults pay $23.75 per ticket.",
+                "Admission for the child is unspecified. Each adult is charged $23.75.",
+                "For adults, the price is $23.75.", "成人入场，需付 $23.75。",
+                "The ticket costs $23.75 for an adult.", "The child does not pay $23.75.",
+                "The child’s price is unknown. A parent pays $23.75.", "儿童票价未说明，成人支付 23.75 美元。",
+                "每名大人需付 $23.75。", "成人應付 23.75 美元。", "孩子无需支付 23.75 美元。"
+            ] {
+                XCTAssertFalse(review.unverifiedPrice(in: answer), answer)
+            }
+            XCTAssertTrue(review.unverifiedPrice(in: "A 12-year-old pays $23.75."))
+            XCTAssertTrue(review.unverifiedPrice(in: "这个孩子需付 23.75 美元。"))
+            XCTAssertTrue(review.unverifiedPrice(in: "12 岁需要买成人票。"))
+            XCTAssertTrue(review.unverifiedPrice(in: "A 12-year-old pays the adult fare."))
+        }
+    }
+
+    func testVenueTranslationPreservesPermissionAndEligibilityQualifiers() {
+        for (source, text) in [
+            ("The museum app shows accessible exits based on your badge permissions.", "根据您的门禁卡权限显示可进入的出口。"),
+            ("The museum lists accessible exits for eligible visitors only.", "符合资格的游客可进入的出口。"),
+            ("Your role determines accessible exits at the museum.", "可进入的出口取决于您的身份。"),
+            ("The museum indicates accessible exits depending on membership.", "可進入的出口視會員資格而定。"),
+            ("The museum shows accessible route maps when signed in.", "登入後顯示可存取的路線圖。"),
+            ("The museum provides accessible route maps to premium accounts.", "高级账户可访问的路线图。"),
+            ("The museum lists accessible exits for staff.", "可进入的出口"),
+            ("The museum shows accessible exits with a pass.", "可进入的出口"),
+            ("The museum shows accessible exits after you sign in.", "可进入的出口"),
+            ("The museum lists accessible route maps by access level.", "可存取的路線圖"),
+            ("The museum marks accessible exits.", "仅凭通行证可进入的出口。"),
+            ("The museum app shows accessible exits.", "应用显示可进入的出口。")
+        ] {
+            XCTAssertEqual(PageTranslationView.venueTranslation(text, source: source, traditional: false), text, source)
+            XCTAssertEqual(PageTranslationView.venueTranslation(text, source: source, traditional: true), text, source)
+        }
+    }
+
     func testAccessibleVenueTermsStayScoped() {
         XCTAssertEqual(PageTranslationView.venueTranslation("请在入口索取可访问的路线图。",
             source: "Ask at the entrance for an audio guide or an accessible route map.", traditional: false),

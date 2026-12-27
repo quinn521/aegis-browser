@@ -1210,11 +1210,15 @@ with candidate['candidate_checkout'](site / '.aegis-ci-lock', True) as fd:
         self.assertIn('scripts/reading-workspace_test.mjs', by_id['desktop-page-translation']['regressionScripts'])
         self.assertNotIn('browser_tests', ci.build_targets('android', features))
         browser = ['AegisReadingTranslationTest.ParsesOnlyCompleteBatches',
+                   'AegisReadingTranslationTest.OnlyTheIntendedPanelMayConsumePageActions',
+                   'ReadingPanelDisabledBrowserTest.KeepsNativeTranslation',
                    'AegisAgentBrowserTest.ReadingPageTranslationRequiresConfiguredModel',
                    'AegisAgentBrowserTest.ReadingPageTranslationStaysInDocument']
         for test in ('ReadingTranslationOpensForSourceTab', 'PageContextMenuOffersOneTranslationEntry',
                      'InternalPageHasNoPageTranslationCommand'):
             browser.extend(f'ActionsAndLegacy/WebpageCaptureCommandBrowserTest.{test}/{i}' for i in (0, 1))
+        for test in browser:
+            self.assertIn(test, by_id['desktop-page-translation']['testFilters'])
         setup = ['AegisInstallUiTest.Show', 'AegisOverallProgressTest.Step', 'AegisInstallProgressTest.Step',
                  'AegisLaunchPolicyTest.Start', 'MiniInstallerConfigurationTest.HasInvalidSwitch',
                  'MiniInstallerTest.WorkDirTemp', 'SetupUnpackArchiveTest.Unpack',
