@@ -147,10 +147,7 @@ struct AegisRootView: View {
         }
         .onChange(of: browser.activeTabID) { _, _ in
             updateAddress()
-            presentation.invalidate { route in
-                if case .find = route { return true }
-                return route.isPageCaptureOrShare
-            }
+            presentation.activeTabDidChange()
         }
         .onChange(of: browser.isWindowClosed) { _, closed in
             if closed { inputs.close(); presentation.closeWindow() }
@@ -481,7 +478,7 @@ private struct BrowserPane: View {
         }
         .onChange(of: tab.navigationEpoch) { _, _ in
             toolbarCollapsed = false
-            clearWebpageCapture(onNavigation: true)
+            clearWebpageCapture()
         }
         .onDisappear { clearWebpageCapture() }
     }
@@ -525,11 +522,10 @@ private struct BrowserPane: View {
         }
     }
 
-    private func clearWebpageCapture(onNavigation: Bool = false) {
+    private func clearWebpageCapture() {
         captureTask?.cancel()
         captureTask = nil
-        if onNavigation { presentation.pageDidNavigate() }
-        else { presentation.invalidate(where: \.isPageCaptureOrShare) }
+        presentation.pageDidNavigate()
     }
 
     @ViewBuilder private var translationAction: some View {

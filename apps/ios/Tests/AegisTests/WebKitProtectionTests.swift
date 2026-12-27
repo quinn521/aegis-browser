@@ -2,6 +2,7 @@ import AegisPolicyKit
 import CryptoKit
 import WebKit
 import XCTest
+@testable import Aegis
 @testable import BrowserKit
 
 @MainActor
@@ -378,9 +379,20 @@ final class WebKitProtectionTests: XCTestCase {
         defer { browser.closeWindow() }
         let parent = try XCTUnwrap(browser.activeTab)
         try await load(parent, "/article")
+        let source = try XCTUnwrap(TranslationPageSource(browser: browser, tab: parent))
+        let presentation = BrowserPresentationCoordinator()
+        let record = ReadingRecord(title: "文章", sourceURL: parent.url, text: "原文")
+        presentation.request(.readPage(ReadingDraft(record: record, source: source)))
+        let editor = try XCTUnwrap(presentation.current?.id)
+        presentation.didPresent(editor)
+        XCTAssertTrue(source.matches(browser))
         _ = try await js(parent, "window.open('/security/safe','_blank'); return true;")
         try await wait { browser.standardTabs.count == 2 }
         let child = try XCTUnwrap(browser.activeTab)
+        presentation.activeTabDidChange()
+        XCTAssertEqual(presentation.current?.id, editor)
+        XCTAssertFalse(presentation.isDismissing)
+        XCTAssertFalse(source.matches(browser))
         tabs.append(child)
         XCTAssertNotEqual(parent.id, child.id); XCTAssertTrue(child.inheritedHardenedSecurity)
         try await wait { !child.isLoading }

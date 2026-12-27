@@ -128,6 +128,14 @@ final class BrowserPresentationCoordinator: ObservableObject {
         queue.removeAll(); current = nil; shownID = nil; shownReaderID = nil; isDismissing = false
     }
 
+    func activeTabDidChange() {
+        // 脚本也能激活新标签。标签切换撤销旧页操作，但不能绕过已显示草稿的放弃确认。
+        invalidate(except: shownReaderID) { route in
+            if case .find = route { return true }
+            return route.isPageCaptureOrShare
+        }
+    }
+
     func pageDidNavigate() {
         // 保留表单身份，网页授权仍由编辑器按原文档撤销。排队和未展示的内容一律撤销。
         invalidate(except: shownReaderID, where: \.isPageCaptureOrShare)
