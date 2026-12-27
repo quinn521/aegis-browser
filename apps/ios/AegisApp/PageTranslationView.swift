@@ -301,7 +301,7 @@ struct PageTranslationView: View {
         else { return text }
         func eligible(_ noun: String, translation: String) -> Bool {
             let phrase = #"\baccessible "# + noun + #"\b"#
-            let modifier = #"(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)\b(?:[,\s]+[a-z]+)*\s+)"#
+            let modifier = #"(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)(?:,\s*(?:(?:and|or)\s+)?[a-z]+ly|\s+(?:and|or)\s+[a-z]+ly)*\s+)"#
             let candidate = #"可(?:访问|訪問|存取|进入|進入)的?"# + translation
             let ambiguous = #"(?:不|未|无|無|非|无法|無法)\s*"# + candidate + "|" + candidate + #"(?s:.*?)"# + candidate
             return matches(phrase) && !matches(modifier + phrase) &&

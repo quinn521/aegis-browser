@@ -1,4 +1,4 @@
-From 7d77427073f4c2bb98c3cb88c3f1205bbd3aea59 Mon Sep 17 00:00:00 2001
+From 6daf247b0af0970d35e78f6e47928a358dc90f30 Mon Sep 17 00:00:00 2001
 From: Quinn <coderquinn@gmail.com>
 Date: Sun, 27 Dec 2026 16:57:13 +0800
 Subject: [PATCH] Preserve ambiguous access statements and count traditional
@@ -9,7 +9,7 @@ Subject: [PATCH] Preserve ambiguous access statements and count traditional
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
-index 571ca74e8cf50b9635d062394ac3d3cb7033e98e..c437e1f2c77d878e8e845a487885582675e0e615 100644
+index 571ca74e8cf50b9635d062394ac3d3cb7033e98e..f257efe82aca50fd24f51b8dcfcb8b166da36437 100644
 --- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 +++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
 @@ -131,7 +131,7 @@ constexpr char kPageText[] = R"js((id => {
@@ -17,7 +17,7 @@ index 571ca74e8cf50b9635d062394ac3d3cb7033e98e..c437e1f2c77d878e8e845a4878855826
      const eligible = (noun, translation) => {
        const phrase = String.raw`\baccessible ${noun}\b`;
 -      const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|openly|remotely|privately)\s+)`;
-+      const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)\b(?:[,\s]+[a-z]+)*\s+)`;
++      const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)(?:,\s*(?:(?:and|or)\s+)?[a-z]+ly|\s+(?:and|or)\s+[a-z]+ly)*\s+)`;
        return new RegExp(phrase, 'i').test(source) &&
            !new RegExp(modifier + phrase, 'i').test(source) &&
            text.match(translation)?.length === 1 &&

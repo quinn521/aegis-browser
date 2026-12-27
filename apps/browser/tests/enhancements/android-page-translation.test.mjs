@@ -157,6 +157,7 @@ test('Android 在原页消除单一儿童年龄歧义，兼顾简繁，保留金
     '可进入的出口。电梯暂时不可用。'), '无障碍出口。电梯暂时不可用。');
   assert.equal(translated('The museum app offers a publicly and anonymously accessible route map.',
     '任何人无需登录即可访问的路线图'), '任何人无需登录即可访问的路线图');
+  assert.equal(translated('The museum publicly announced accessible exits.', '可进入的出口'), '无障碍出口');
   const staff = '綠色標出可存取的出口，紅色標出僅員工可進入的出口';
   assert.equal(translated('The museum marks accessible exits in green and staff-only exits in red.',
     staff, 'zh-TW'), staff);
