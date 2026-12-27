@@ -14,6 +14,7 @@ interface ReadingRecord {
 interface ReadingState {
   method?: string; translated?: boolean; limited?: boolean;
   reading?: Array<[string, string]>;
+  readingParagraphs?: string[];
   aiBlocked?: 'forms'|'protected'|'length'|'settings';
   records?: ReadingRecord[]; revision?: string;
   tabsTruncated?: boolean;
@@ -91,15 +92,22 @@ function clarifyChildAge(source: string, text: string): string {
 // 仅处理线下导览中的明确设施名。文件、网络和否定语境沿用原译。
 function clarifyAccessibleRoute(source: string, translated: string): string {
   if (!/\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i.test(source) ||
-      /\b(?:no|not|never|without|except|server|network|online|website|download|file|login)\b|n['’]t\b/i.test(source)) {
+      /\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|web|websites?|downloads?|files?|login|https?|www|pdf|links?|urls?)\b|n['’]t\b/i.test(source)) {
     return translated;
   }
-  if (/\baccessible route maps?\b/i.test(source)) {
-    translated = translated.replace(/可(?:访问|进入)的?路线图/g, '无障碍路线图');
-  }
-  if (/\baccessible exits?\b/i.test(source)) {
-    translated = translated.replace(/可(?:访问|进入)的?出口/g, '无障碍出口');
-  }
+  // 修饰词只约束紧随其后的设施。多个原文或译文候选无法一一对应时保留原译。
+  const eligible = (phrase: RegExp, candidate: RegExp) => {
+    const matches = [...source.matchAll(phrase)];
+    if (matches.length !== 1 || /(?:[-‐‑–—]|\b(?:non|[a-z]+ly)\s+)$/i.test(
+        source.slice(0, matches[0]!.index))) return false;
+    const targets = [...translated.matchAll(candidate)];
+    return targets.length === 1 && !/(?:[不未无無非]|无法|無法)$/u.test(
+        translated.slice(0, targets[0]!.index).trimEnd().slice(-2));
+  };
+  const maps = /可(?:访问|进入)的?路线图/g;
+  const exits = /可(?:访问|进入)的?出口/g;
+  if (eligible(/\baccessible route maps?\b/gi, maps)) translated = translated.replace(maps, '无障碍路线图');
+  if (eligible(/\baccessible exits?\b/gi, exits)) translated = translated.replace(exits, '无障碍出口');
   return translated;
 }
 
@@ -543,9 +551,10 @@ export class ReadingWorkspace {
         const article = node('article');
         article.dir = 'auto';
         article.tabIndex = 0;
-        article.append(...record.paragraphs.map(line => node('p', line)));
+        article.append(...(state.readingParagraphs ?? record.paragraphs).map(line => node('p', line)));
         const translate = node('button', translatedTitle || '');
         translate.onclick = () => { void showOptions(); };
+        translate.disabled = !record.paragraphs.length;
         choices.replaceChildren(translate, article);
         status.textContent = packText('临时阅读 · 未保存', 'Temporary reading · not saved', '暫時閱讀 · 未儲存');
         article.focus();

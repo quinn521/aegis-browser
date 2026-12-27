@@ -43,7 +43,7 @@ std::unique_ptr<views::View> CreateWorkspaceView(BrowserWindowInterface* browser
       scope, base::RepeatingClosure(), base::RepeatingClosure(),
       std::make_unique<WebUIContentsWrapperT<AegisAgentUI>>(
           url, browser->GetProfile(), IDS_PRODUCT_NAME, /*esc_closes_ui=*/false));
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   // 阅读页有独立的加载提示，先显示容器，避免隐藏窗口等待页面就绪。
   if (url.query() == "view=reading" || url.query() == "view=questions") {
     auto* wrapper = view->contents_wrapper();
@@ -79,16 +79,17 @@ void RegisterAegisAgentSidePanel(BrowserWindowInterface* browser,
   if (!browser || !registry) {
     return;
   }
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   // 翻译始终交给阅读工作区，不能依赖助手组件是否安装或占用其入口。
-  if (browser->GetProfile()->IsRegularProfile() &&
+  if ((BUILDFLAG(IS_WIN) || aegis::UsePageQuestionPanel()) &&
+      browser->GetProfile()->IsRegularProfile() &&
       aegis::IsAegisProfileSupported(browser->GetProfile()) &&
       base::FeatureList::IsEnabled(aegis::features::kAegisAgent)) {
     auto reading = std::make_unique<SidePanelEntry>(
         SidePanelEntry::Key(SidePanelEntry::Id::kAegisReading),
         base::BindRepeating(&CreateWorkspaceView, base::Unretained(browser),
                             GURL(chrome::kChromeUIUntrustedAegisAgentURL)
-                                .Resolve(aegis::UseQuestionPanel() ? "?view=questions"
+                                .Resolve(aegis::UsePageQuestionPanel() ? "?view=questions"
                                                                    : "?view=reading")),
         base::NullCallback());
     // 标题由内容区显示，翻译、阅读时不再叠加固定的助手标题。

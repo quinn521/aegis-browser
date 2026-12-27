@@ -184,6 +184,13 @@ answer = '不能免费入场，但可以拿到免费地图。\n所以要买票�
 assert.equal(verify(question, sourceText, 'Tickets cost $23.75 per adult. No other price is stated.'), '');
 assert.equal(verify(question, sourceText, '只有成人票价是23.75美元，未说明儿童票价。'), '');
 assert.equal(verify(question, sourceText + ' Children aged 12 pay $10.', answer), '');
+for (const extra of ['Children aged 12 and over enter free on Tuesdays.',
+                     'Admission is free on Tuesdays.', 'Visitors with a pass enter at no charge.',
+                     'Children under 15 enter free.', '周二全场免票。']) {
+  assert.equal(verify('Can a 12-year-old enter free on Tuesday?', sourceText + ' ' + extra,
+      'Adults pay $23.75; a 12-year-old enters free on Tuesday.'), '', extra);
+}
+assert.equal(verify(question, '成人票价为 ￥ 23.75 元，未满12岁免票。每周二免费入场。', '需付23.75元。'), '');
 assert.equal(verify(question, sourceText + ' Visitors aged 12 pay the adult rate.', answer), '');
 assert.equal(verify('Total admission for one adult and an 11 year old?', sourceText, answer), '');
 assert.match(verify(question, '成人票价为 ￥ 23.75 元，未满12岁免票。', '需要支付23.75元。'), /该年龄票价未说明/);

@@ -1,5 +1,6 @@
 // Copyright 2026 GCSA
 
+#include "chrome/browser/aegis/reading_translation.h"
 #include "chrome/browser/ui/webui/aegis_agent/reading_workspace.h"
 
 #include <algorithm>
@@ -6377,6 +6378,30 @@ IN_PROC_BROWSER_TEST_F(AegisAgentBrowserTest, ReadingWorkspaceStorageAndConflict
   run(base::DictValue().Set("op", "list"), "stored_library_unreadable");
   EXPECT_EQ(profile->GetPrefs()->GetString(AegisReadingWorkspace::kStoragePref), "broken");
 }
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+TEST(AegisReadingTranslationTest, OnlyTheIntendedPanelMayConsumePageActions) {
+  const GURL root(chrome::kChromeUIUntrustedAegisAgentURL);
+  for (auto action : {PageAction::kAsk, PageAction::kTranslate, PageAction::kRead}) {
+    const auto external = PageActionTarget(action, true);
+    EXPECT_EQ(external, SidePanelEntryId::kAegisReading);
+    EXPECT_TRUE(PageActionMatchesPanel(action, true, root.Resolve("?view=questions")));
+    EXPECT_FALSE(PageActionMatchesPanel(action, true, root));
+    EXPECT_FALSE(PageActionMatchesPanel(action, true, root.Resolve("?settings=reading")));
+    EXPECT_FALSE(PageActionMatchesPanel(action, true, root.Resolve("?view=questions#other")));
+    EXPECT_FALSE(PageActionMatchesPanel(action, false, root.Resolve("?view=questions")));
+#if BUILDFLAG(IS_WIN)
+    const bool legacy = action == PageAction::kAsk;
+#else
+    const bool legacy = true;
+#endif
+    EXPECT_EQ(PageActionTarget(action, false),
+              legacy ? SidePanelEntryId::kAegisAgent : SidePanelEntryId::kAegisReading);
+    EXPECT_EQ(PageActionMatchesPanel(action, false, root), legacy);
+    EXPECT_EQ(PageActionMatchesPanel(action, false, root.Resolve("?view=reading")), !legacy);
+  }
+}
+#endif
 
 TEST(AegisReadingTranslationTest, ParsesOnlyCompleteBatches) {
   const auto parse = AegisReadingWorkspace::ParseTranslation;

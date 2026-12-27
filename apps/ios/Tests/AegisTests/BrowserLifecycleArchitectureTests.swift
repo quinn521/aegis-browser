@@ -73,6 +73,75 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
         guard case .external = route.current?.route else { return XCTFail("External event order changed") }
     }
 
+    func testDeactivationKeepsOnlyPresentedReadersUntilNavigationProfileChangeOrClose() throws {
+        let record = ReadingRecord(title: "文章", sourceURL: URL(string: "https://example.test"), text: "原文")
+        let readers: [BrowserPresentationCoordinator.Route] = [
+            .readPage(record), .readingTranslation(record), .translationLimit(record)
+        ]
+        for reader in readers {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(reader)
+            let id = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(id)
+            presentation.request(reader)
+            presentation.request(.assistantTranslation)
+            presentation.scenePhaseChanged(.inactive)
+            presentation.scenePhaseChanged(.background)
+            presentation.scenePhaseChanged(.active)
+            XCTAssertEqual(presentation.current?.id, id)
+            XCTAssertFalse(presentation.isDismissing)
+            XCTAssertTrue(presentation.pending.isEmpty)
+            presentation.invalidate(where: \.isPageCaptureOrShare)
+            XCTAssertTrue(presentation.isDismissing)
+            presentation.didDismiss(id)
+            XCTAssertNil(presentation.current)
+
+            presentation.request(reader)
+            presentation.scenePhaseChanged(.inactive)
+            XCTAssertNil(presentation.current)
+            presentation.request(reader)
+            presentation.didPresent(try XCTUnwrap(presentation.current?.id))
+            presentation.invalidate(where: \.isProfileBound)
+            XCTAssertTrue(presentation.isDismissing)
+            presentation.closeWindow()
+            XCTAssertNil(presentation.current)
+            XCTAssertFalse(presentation.blocksBrowserCommands)
+        }
+    }
+
+    func testReaderTranslationConsentDoesNotSurviveReactivationNavigationOrClosure() throws {
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        defer { browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        tab.stop()
+        tab.prepareForRestore(url: URL(string: "https://example.test/first"))
+        let lifetime = AssistantOperationLifetime(applicationIsActive: { true })
+        lifetime.attach(sceneID: "reader", isActive: true)
+        func scope() -> ReadingEditor.TranslationScope? {
+            ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: true)
+        }
+        let before = try XCTUnwrap(scope())
+        lifetime.deactivateScene("reader")
+        XCTAssertNil(scope())
+        lifetime.activateScene("reader")
+        let resumed = try XCTUnwrap(scope())
+        XCTAssertNotEqual(resumed, before)
+        tab.prepareForRestore(url: URL(string: "https://example.test/next"))
+        let next = try XCTUnwrap(scope())
+        XCTAssertNotEqual(next, resumed)
+        tab.stop()
+        let sameURL = try XCTUnwrap(scope())
+        XCTAssertNotEqual(sameURL, next)
+        browser.newTab()
+        browser.activate(tab.id)
+        XCTAssertNotEqual(try XCTUnwrap(scope()), sameURL)
+        let saved = try XCTUnwrap(ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: false))
+        browser.switchProfile(to: .privateMode)
+        XCTAssertNotEqual(ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: false), saved)
+        browser.closeWindow()
+        XCTAssertNil(ReadingEditor.TranslationScope(browser: browser, lifetime: lifetime, pageBound: false))
+    }
+
     func testUnshownInvalidationProgressesWithoutImpossibleUIKitDismissCallback() throws {
         let route = BrowserPresentationCoordinator()
         route.request(.assistant)

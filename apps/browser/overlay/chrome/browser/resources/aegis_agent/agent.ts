@@ -583,6 +583,12 @@ function checkAdmission(question: string, source: string, answer: string): strin
   const rate = source.match(/[$£€¥]\s*(\d+[.,]\d+|\d+)\s*(?:per|an?)\s+adult\b|成人票[价價]?[为為]?(?:\s*[¥￥]\s*|\s*)(\d+[.,]\d+|\d+)/i);
   if (!rate) return '';
   const price = rate[1] || rate[2] || '';
+  // 仅解释能够逐项识别的完整条款。其余文字可能是会员、日期或另一年龄段的例外。
+  const remaining = source.replace(boundary[0], ' ').replace(rate[0], ' ')
+      .replace(/\btickets? costs?\b/i, ' ').replace(/元/, ' ')
+      .replace(/\bvisitors aged \d{1,2} and under receive a free (?:pocket )?map\./i, ' ')
+      .replace(/\bID \d+$/i, ' ');
+  if (/[^\s.,;，。；]/u.test(remaining)) return '';
   // 有独立票价、明确同价规则或其他例外时不代替原文作判断。
   // 优先匹配完整小数，避免将「￥23.75 元」的小数部分当成第二个票价。
   if (source.match(/[$£€¥￥]\s*(?:\d+[.,]\d+|\d+)|(?<!\d)(?:\d+[.,]\d+|\d+)\s*(?:元|美元)/g)?.length !== 1 ||

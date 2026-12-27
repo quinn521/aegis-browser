@@ -195,11 +195,7 @@ struct AegisRootView: View {
             guard phase == .active else {
                 regionNotice = nil
                 browser.persistSession()
-                presentation.invalidate { route in
-                    // 系统语言包确认可能暂时让窗口失去焦点，由翻译面板区分下载和外发。
-                    if phase == .inactive, case .pageTranslation = route { return false }
-                    return route.isDocumentBound
-                }
+                presentation.scenePhaseChanged(phase)
                 return
             }
             consumeSharedURLIfPresent()
@@ -271,11 +267,11 @@ struct AegisRootView: View {
         case let .find(id, instance):
             if let tab = browser.activeTab, tab.id == id, tab.instanceID == instance { FindInPageView(tab: tab).id(tab.instanceID) }
         case .reading: ReadingLibraryView(window: readingWindow)
-        case let .readPage(record): ReadingEditor(record: record, window: readingWindow)
+        case let .readPage(record): ReadingEditor(record: record, window: readingWindow, pageBound: true)
         case let .pageTranslation(preview):
             PageTranslationView(preview: preview, method: preview.method, open: presentation.request)
         case let .translationLimit(record): PageTranslationLimitView(record: record)
-        case let .readingTranslation(record): ReadingEditor(record: record, translationFirst: true)
+        case let .readingTranslation(record): ReadingEditor(record: record, translationFirst: true, pageBound: true)
         case .assistantTranslation: PageAssistantView(startWithTranslation: true).presentationDragIndicator(.visible)
         case let .filePreview(item): FilePreviewView(item: item)
         case let .markdown(document): MarkdownReaderView(initial: document)

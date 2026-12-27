@@ -29,17 +29,22 @@ struct AdmissionEvidence: Equatable {
         let map = source.firstMatch(of: #/(?i)(?:^|[.!?\n])\s*visitors aged (?:under (\d+)|(\d+) and under) receive a free (?:pocket )?map[.](?=\s|$)/#)
         // 只在来源能完整解释这项请求时给出结论，其他条件保留原答与原文对照。
         if question.contains(#/(?i)\bmap\b|地图|地圖/#) && map == nil { return nil }
-        var other = source.replacingCharacters(in: entry.range, with: " ")
-        if let map { other = other.replacingOccurrences(of: String(map.0).trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)), with: "") }
-        guard !other.contains(#/(?i)\b(?:under|over|aged?|children|youth|students?|teenagers?|minors?|discounts?)\b|\d+[- ]years?/#) else { return nil }
+        let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let entrySentence = String(entry.0).trimmingCharacters(in: trim)
+        let mapSentence = map.map { String($0.0).trimmingCharacters(in: trim) }
+        // 日期、会员或通票等免票条件不一定出现年龄或价格。只在已识别条款覆盖全文时改写回答。
+        var remainder = source
+        for clause in [String(adult.0), entrySentence, mapSentence].compactMap({ $0 }) {
+            guard let range = remainder.range(of: clause) else { return nil }
+            remainder.replaceSubrange(range, with: " ")
+        }
+        guard remainder.allSatisfy({ $0.isWhitespace || $0 == "." }) else { return nil }
         let eligible = map.flatMap { rule -> Bool? in
             guard let threshold = Int(rule.1 ?? rule.2 ?? "") else { return nil }
             return rule.1 == nil ? age <= threshold : age < threshold
         }
-        let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         return Self(age: age, adultPrice: String(adult.0),
-                    entrySentence: String(entry.0).trimmingCharacters(in: trim),
-                    mapSentence: map.map { String($0.0).trimmingCharacters(in: trim) }, canCollectMap: eligible)
+                    entrySentence: entrySentence, mapSentence: mapSentence, canCollectMap: eligible)
     }
 
     func unverifiedPrice(in answer: String) -> Bool {

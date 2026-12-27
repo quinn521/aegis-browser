@@ -40,7 +40,7 @@
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.h"
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/webui/aegis_agent/aegis_agent.mojom-shared-message-ids.h"
 #include "chrome/browser/aegis/question_panel.h"
 #include "chrome/browser/ui/side_panel/side_panel_ui.h"
@@ -65,7 +65,7 @@
 
 namespace {
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 // 阅读页面只需初始化、显示与阅读命令，不能通过共用接口启动旧任务。
 class ReadingMessageFilter final : public mojo::MessageFilter {
  public:
@@ -608,7 +608,7 @@ AegisAgentPageHandler::AegisAgentPageHandler(
       ui_(ui),
       page_(std::move(page)),
       receiver_(this, std::move(receiver)) {
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   if (aegis::assistant::IsAssistantMode()) {
     receiver_.SetFilter(std::make_unique<ReadingMessageFilter>());
   }
@@ -654,10 +654,10 @@ void AegisAgentPageHandler::ReadingCommand(
       return;
     }
 #endif
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
     if (aegis::assistant::IsAssistantMode()) {
       const auto& url = ui_->web_ui()->GetWebContents()->GetLastCommittedURL();
-      if (!browser_ || !aegis::UseQuestionPanel() ||
+      if (!browser_ || !aegis::UsePageQuestionPanel() ||
           url != GURL(chrome::kChromeUIUntrustedAegisAgentURL).Resolve("?view=questions")) {
         std::move(callback).Run("{}", "question_unavailable");
         return;
@@ -723,6 +723,16 @@ void AegisAgentPageHandler::StartPageTranslation(BrowserWindowInterface* window)
   auto* tab = TabListInterface::From(window)->GetActiveTab();
   auto* contents = tab ? tab->GetContents() : nullptr;
   if (!aegis::CanTranslateInReading(contents)) return;
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+  // 两个侧栏都可能已订阅。核对入口后才转移一次性请求的所有权。
+  const auto* pending = static_cast<const aegis::ReadingTranslationRequest*>(
+      contents->GetUserData(&aegis::PageTranslationRequests()));
+  if (!pending || !aegis::PageActionMatchesPanel(
+                      pending->action, aegis::UsePageQuestionPanel(),
+                      ui_->web_ui()->GetWebContents()->GetLastCommittedURL())) {
+    return;
+  }
+#endif
   auto data = contents->TakeUserData(&aegis::PageTranslationRequests());
   auto* request = static_cast<aegis::ReadingTranslationRequest*>(data.get());
   if (!request || request->expires < base::TimeTicks::Now() ||
@@ -750,13 +760,6 @@ void AegisAgentPageHandler::ShowUI() {
           << " window=" << bool(browser_);
   if (ui_ && ui_->embedder()) {
     ui_->embedder()->ShowUI();
-#if BUILDFLAG(IS_WIN)
-    // 测试时可同时启用旧任务侧栏，只有阅读侧栏应消费当前文档的请求。
-    const auto query = ui_->web_ui()->GetWebContents()->GetLastCommittedURL().query();
-    if (query != "view=reading" && query != "view=questions") {
-      return;
-    }
-#endif
     translation_subscription_ = aegis::PageTranslationRequests().Add(
         base::BindRepeating(&AegisAgentPageHandler::StartPageTranslation,
                             weak_ptr_factory_.GetWeakPtr()));

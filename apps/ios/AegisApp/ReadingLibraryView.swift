@@ -290,6 +290,7 @@ struct ReadingEditor: View {
     @State var record: ReadingRecord
     var translationFirst = false
     var window: ReadingWindowState?
+    var pageBound = false
     private enum Mode { case translated, original, comparison }
     @State private var mode = Mode.original
     @State private var initial: ReadingRecord?
@@ -298,11 +299,7 @@ struct ReadingEditor: View {
     @State private var destinationURL: URL?
     @State private var paragraph: Int?
     @State private var restoredPosition = false
-    private var dirty: Bool {
-        guard let initial else { return false }
-        return record.quote != initial.quote || record.note != initial.note || record.archived != initial.archived ||
-               record.translation != initial.translation || record.translationLanguage != initial.translationLanguage
-    }
+    private var dirty: Bool { initial.map { record != $0 } ?? false }
     private enum Field { case quote, note }
     @FocusState private var editing: Field?
     @State private var expectedDate: Date?
@@ -313,8 +310,30 @@ struct ReadingEditor: View {
     @State private var confirmsExport = false
     @State private var exporting = false
     @State private var language = "English"
+    // 草稿可以继续编辑，发送授权只在原窗口、身份和页面仍有效时使用。资料库记录不依赖当前标签。
+    struct TranslationScope: Equatable {
+        let generation: UUID
+        let profile: BrowserProfile
+        let session: UUID
+        let tabRevision: UInt64?
+        let page: PageAssistantModel.SourceIdentity?
+
+        @MainActor init?(browser: BrowserSession, lifetime: AssistantOperationLifetime, pageBound: Bool) {
+            guard !browser.isWindowClosed, lifetime.isCurrent(lifetime.generation) else { return nil }
+            generation = lifetime.generation
+            profile = browser.profile
+            session = browser.privateSessionID
+            tabRevision = pageBound ? browser.tabSelectionRevision : nil
+            if pageBound {
+                guard let tab = browser.activeTab, !tab.isLoading, tab.protectionIncident == nil,
+                      let identity = PageAssistantModel.SourceIdentity(tab) else { return nil }
+                page = identity
+            } else { page = nil }
+        }
+    }
     private struct TranslationPreview: Identifiable {
         let id = UUID()
+        let scope: TranslationScope
         let destination: ModelSendDestination
         var configuration: ModelConfiguration { destination.configuration }
         let text: String
@@ -322,8 +341,26 @@ struct ReadingEditor: View {
     }
     @State private var translationPreview: TranslationPreview?
     @State private var busy = false
-    @State private var operation: Task<Void, Never>?
-    @State private var generation = UUID()
+    @StateObject private var lifetime = AssistantOperationLifetime()
+    private var translationScope: TranslationScope? {
+        guard scenePhase == .active else { return nil }
+        return TranslationScope(browser: browser, lifetime: lifetime, pageBound: pageBound)
+    }
+
+    // 同一普通网页再次进入时沿用已存批注。新捕获的译文只更新草稿，保存成功前不能改变基线。
+    static func opening(_ record: ReadingRecord, records: [ReadingRecord], isPrivate: Bool)
+        -> (draft: ReadingRecord, baseline: ReadingRecord) {
+        guard !isPrivate, let url = record.sourceURL, record.pdfPage == nil,
+              !records.contains(where: { $0.id == record.id }),
+              let saved = records.first(where: { $0.sourceURL == url && $0.text == record.text })
+        else { return (record, record) }
+        var draft = saved
+        if !record.translation.isEmpty {
+            draft.translation = record.translation
+            draft.translationLanguage = record.translationLanguage
+        }
+        return (draft, saved)
+    }
 
     @Environment(\.locale) private var localizationLocale
     var body: some View {
@@ -368,18 +405,10 @@ struct ReadingEditor: View {
         }
         .onAppear {
             if !initialized {
-                // 同一普通网页再次进入时沿用已存记录和批注，私密阅读不关联普通资料。
-                if !browser.profile.isPrivate, record.sourceURL != nil, record.pdfPage == nil,
-                   !library.records.contains(where: { $0.id == record.id }),
-                   var saved = library.records.first(where: { $0.sourceURL == record.sourceURL && $0.text == record.text }) {
-                    if !record.translation.isEmpty {
-                        saved.translation = record.translation
-                        saved.translationLanguage = record.translationLanguage
-                    }
-                    record = saved
-                }
+                let opened = Self.opening(record, records: library.records, isPrivate: browser.profile.isPrivate)
+                record = opened.draft
+                initial = opened.baseline
                 expectedDate = library.records.first { $0.id == record.id }?.updatedAt
-                initial = record
                 mode = record.translation.isEmpty ? .original : .translated
                 if ["English", "简体中文", "繁體中文"].contains(record.translationLanguage) {
                     language = record.translationLanguage
@@ -398,7 +427,11 @@ struct ReadingEditor: View {
             Button(interfaceText("继续编辑"), role: .cancel) { destinationURL = nil }
             Button(interfaceText("放弃更改"), role: .destructive) { finishClose() }
         }
+        .background(AssistantSceneAttachment(lifetime: lifetime))
+        .onReceive(lifetime.sceneDeactivated) { _ in cancel() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in cancel() }
         .onChange(of: scenePhase) { _, phase in if phase != .active { cancel() } }
+        .onChange(of: browser.isWindowClosed) { _, closed in if closed { cancel() } }
         .onChange(of: browser.profile) { _, _ in cancel(); dismiss() }
         .alert("永久删除此阅读资料？", isPresented: $confirmsRemoval) {
             Button("删除资料与批注", role: .destructive) {
@@ -429,7 +462,7 @@ struct ReadingEditor: View {
                     }.padding()
                 }
                 .safeAreaInset(edge: .bottom) {
-                    Button("确认发送并翻译") { translationPreview = nil; translate(preview) }
+                    Button("确认发送并翻译") { translate(preview) }
                         .buttonStyle(.borderedProminent).controlSize(.large).accessibilityIdentifier("reading-confirm-translation")
                         .padding(8).frame(maxWidth: .infinity).background(.bar)
                 }
@@ -551,13 +584,23 @@ struct ReadingEditor: View {
         }.padding(.horizontal, 20).padding(.vertical, 8).background(.bar)
     }
 
-    private var readingText: some View {
-        let originals = record.text.components(separatedBy: "\n")
+    static func paragraphs(for record: ReadingRecord) -> (source: [AttributedSubstring], target: [String]) {
+        var original = AttributedString(record.text)
+        if !record.quote.isEmpty, let range = original.range(of: record.quote) {
+            original[range].backgroundColor = .yellow.opacity(0.3)
+        }
+        // 在完整原文中定位一次，再切分带高亮的段落，保留空行与跨段引文。
+        let lines = original.characters.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
         let translations = record.translation.components(separatedBy: "\n")
         // 未对齐的整篇翻译不能按序号强行配对。
-        let paired = !record.translation.isEmpty && originals.count == translations.count
-        let source = paired ? originals : [record.text]
-        let target = paired ? translations : [record.translation]
+        guard !record.translation.isEmpty, lines.count == translations.count else {
+            return ([original[original.startIndex...]], [record.translation])
+        }
+        return (lines.map { original[$0.startIndex..<$0.endIndex] }, translations)
+    }
+
+    private var readingText: some View {
+        let (source, target) = Self.paragraphs(for: record)
         return VStack(alignment: .leading, spacing: 12) {
             if !record.truncated && mode != .translated {
                 SourceAgeNote(source: record.text, answer: record.translation)
@@ -574,7 +617,7 @@ struct ReadingEditor: View {
                                 .accessibilityIdentifier(index == 0 ? "reading-translation" : "reading-translation-\(index)")
                         }
                         if mode != .translated || record.translation.isEmpty {
-                            Text(highlighted(source[index])).textSelection(.enabled)
+                            Text(AttributedString(source[index])).textSelection(.enabled)
                                 .foregroundStyle(mode == .comparison ? .secondary : .primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .accessibilityIdentifier(index == 0 ? "reading-original" : "reading-original-\(index)")
@@ -583,12 +626,6 @@ struct ReadingEditor: View {
                 }
             }.scrollTargetLayout()
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func highlighted(_ text: String) -> AttributedString {
-        var value = AttributedString(text)
-        if !record.quote.isEmpty, let range = value.range(of: record.quote) { value[range].backgroundColor = .yellow.opacity(0.3) }
-        return value
     }
 
     private func save() {
@@ -601,19 +638,26 @@ struct ReadingEditor: View {
     }
     private func prepareTranslation() {
         do {
+            guard let scope = translationScope else { throw PageSnapshotError.changed }
             _ = try settings.model.validatedURL()
             guard !settings.model.model.isEmpty else { throw ModelClientError.missingModel }
             // 确认页与实际请求使用同一份数据，首次展示也必须能看到完整发送范围。
-            translationPreview = TranslationPreview(destination: ModelSendDestination(settings.model),
+            translationPreview = TranslationPreview(scope: scope, destination: ModelSendDestination(settings.model),
                 text: try ReadingTranslation.preparedText(record.text), language: language)
             message = nil
         } catch { message = .error(error) }
     }
     private func translate(_ preview: TranslationPreview) {
-        busy = true; message = nil; generation = UUID()
-        let token = generation, config = preview.configuration, text = preview.text, target = preview.language
-        operation = Task { @MainActor in
-            defer { if token == generation { busy = false } }
+        guard translationPreview?.id == preview.id else { return }
+        translationPreview = nil
+        guard preview.scope == translationScope else { return }
+        busy = true; message = nil
+        let config = preview.configuration, text = preview.text, target = preview.language
+        lifetime.operation = Task { @MainActor in
+            defer {
+                if preview.scope.generation == lifetime.generation { busy = false; lifetime.operation = nil }
+            }
+            guard !Task.isCancelled, preview.scope == translationScope else { return }
             do {
                 let client = ModelClient(configuration: config, key: try preview.destination.approvedKey(for: settings.model))
                 let output = try await client.completeStructured(
@@ -621,14 +665,14 @@ struct ReadingEditor: View {
                     sources: [text], language: target)
                 let translation = try ReadingTranslation.decode(output)
                 try Task.checkCancellation()
-                guard generation == token else { return }
+                guard preview.scope == translationScope else { return }
                 _ = try preview.destination.approvedKey(for: settings.model)
                 record.translation = translation
                 record.translationLanguage = target
                 mode = .translated
                 message = .resource("翻译完成，点击保存后保留。")
-            } catch is CancellationError { } catch { if token == generation { message = .error(error) } }
+            } catch is CancellationError { } catch { if preview.scope == translationScope { message = .error(error) } }
         }
     }
-    private func cancel() { generation = UUID(); operation?.cancel(); busy = false; translationPreview = nil }
+    private func cancel() { lifetime.invalidate(); busy = false; translationPreview = nil }
 }

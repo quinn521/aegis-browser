@@ -38,7 +38,7 @@ class AegisAgentUIConfig : public AegisAgentUIConfigBase {
   ~AegisAgentUIConfig() override;
 
   bool IsWebUIEnabled(content::BrowserContext* browser_context) override;
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   bool ShouldHandleURL(const GURL& url) override;
 #endif
 };
@@ -49,7 +49,7 @@ class AegisAgentUI : public AegisAgentUIControllerBase,
   explicit AegisAgentUI(content::WebUI* web_ui);
   ~AegisAgentUI() override;
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   static void SetReadingHost(content::WebContents* contents,
                              base::WeakPtr<Embedder> host);
 #endif

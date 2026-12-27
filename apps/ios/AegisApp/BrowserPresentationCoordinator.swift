@@ -119,13 +119,27 @@ final class BrowserPresentationCoordinator: ObservableObject {
         queue.removeAll(); current = nil; shownID = nil; isDismissing = false
     }
 
-    func invalidate(where predicate: (Route) -> Bool) {
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        guard phase != .active else { return }
+        // 仅已显示的编辑器可能有草稿。排队中的页面内容仍须撤销。
+        let readerID: UUID? = switch current?.route {
+        case .readPage, .readingTranslation, .translationLimit: shownID
+        default: nil
+        }
+        invalidate(except: readerID) { route in
+            // 系统语言包确认可能暂时让窗口失去焦点，由翻译面板区分下载和外发。
+            if phase == .inactive, case .pageTranslation = route { return false }
+            return route.isDocumentBound
+        }
+    }
+
+    func invalidate(except retainedID: UUID? = nil, where predicate: (Route) -> Bool) {
         objectWillChange.send()
         queue.removeAll { slot in
             guard case let .resolved(route?) = slot.result else { return false }
             return predicate(route)
         }
-        if let current, predicate(current.route) { dismiss(current.id) }
+        if let current, current.id != retainedID, predicate(current.route) { dismiss(current.id) }
         advance()
     }
 }

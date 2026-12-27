@@ -10,9 +10,10 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 #include "chrome/browser/aegis/question_panel.h"
 #include "chrome/browser/ui/side_panel/side_panel_registry.h"
+#include "chrome/common/webui_url_constants.h"
 #endif
 #include "chrome/browser/ui/side_panel/side_panel_ui.h"
 #include "components/tabs/public/tab_interface.h"
@@ -40,6 +41,24 @@ inline bool CanTranslateInReading(content::WebContents* contents) {
 // 菜单只授权当前文档一次。侧栏已经打开时立即通知，冷启动时由 ShowUI 消费。
 enum class PageAction { kAsk, kTranslate, kRead };
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+inline SidePanelEntryId PageActionTarget(PageAction action, bool external) {
+  if (external || (BUILDFLAG(IS_WIN) && action != PageAction::kAsk)) {
+    return SidePanelEntryId::kAegisReading;
+  }
+  return SidePanelEntryId::kAegisAgent;
+}
+
+inline bool PageActionMatchesPanel(PageAction action, bool external,
+                                   const GURL& url) {
+  const GURL root(chrome::kChromeUIUntrustedAegisAgentURL);
+  if (PageActionTarget(action, external) == SidePanelEntryId::kAegisAgent) {
+    return url == root;
+  }
+  return url == root.Resolve(external ? "?view=questions" : "?view=reading");
+}
+#endif
+
 struct ReadingTranslationRequest final : base::SupportsUserData::Data {
   explicit ReadingTranslationRequest(content::WebContents* contents, PageAction action)
       : action(action),
@@ -66,9 +85,8 @@ inline void OpenPageAction(content::WebContents* contents, PageAction action) {
   if (!browser) return;
   // 已译页面先提供还原。未翻译时再由侧栏选中默认方式。
   if (auto* panel = SidePanelUI::From(browser)) {
-#if BUILDFLAG(IS_WIN)
-    const auto entry = action == PageAction::kAsk ? AssistantEntry()
-                                                 : SidePanelEntryId::kAegisReading;
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+    const auto entry = PageActionTarget(action, UsePageQuestionPanel());
     auto* registry = SidePanelRegistry::From(browser);
     if (!registry || !registry->GetEntryForKey(SidePanelEntryKey(entry))) {
       return;

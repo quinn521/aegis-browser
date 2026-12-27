@@ -83,10 +83,11 @@ struct PageTranslationLimitView: View {
     let record: ReadingRecord
     @State private var reading = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         if reading {
-            ReadingEditor(record: record, translationFirst: true)
+            ReadingEditor(record: record, translationFirst: true, pageBound: true)
         } else {
             ContentUnavailableView {
                 Label(interfaceText("翻译网页"), systemImage: "translate")
@@ -97,6 +98,7 @@ struct PageTranslationLimitView: View {
                     .buttonStyle(.borderedProminent).accessibilityIdentifier("overflow-open-reader")
                 Button("取消", role: .cancel) { dismiss() }
             }.presentationDetents([.medium, .large])
+                .onChange(of: scenePhase) { _, phase in if phase != .active { dismiss() } }
         }
     }
 }

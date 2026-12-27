@@ -14,6 +14,29 @@ const {document} = dom.window;
 const code = ts.transpileModule(readFileSync(base + 'reading_workspace.ts', 'utf8'), {
   compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS},
 }).outputText;
+// 重放原生隔离世界中的正文脚本。数字留在本地阅读视图，不增加待翻译段落。
+{
+  const cpp = readFileSync(base + '../../ui/webui/aegis_agent/reading_workspace.cc', 'utf8');
+  const start = cpp.indexOf('if (op == "capture" && !page_captured_)');
+  const [capture, read, apply] = Array.from(cpp.slice(start).matchAll(/script = R"JS\(([\s\S]*?)\)JS"/g), m => m[1]);
+  const article = new JSDOM('<h2>Admission price</h2><p>$23.75</p><h2>Opening hours</h2>' +
+      '<p>09:00–17:00</p><p hidden>3399</p><form><span>456</span></form><p>...</p>');
+  const {document: bodyDocument, NodeFilter, HTMLElement} = article.window;
+  HTMLElement.prototype.checkVisibility = () => true;
+  Object.defineProperty(HTMLElement.prototype, 'translate', {get: () => true});
+  const context = vm.createContext({document: bodyDocument, NodeFilter, TextEncoder});
+  const result = vm.runInContext(capture + "abc')", context);
+  assert.deepEqual(Array.from(result.paragraphs), ['Admission price', 'Opening hours']);
+  assert.deepEqual(Array.from(result.readingParagraphs), ['Admission price', '$23.75', 'Opening hours', '09:00–17:00']);
+  assert.equal(vm.runInContext(apply + "abc' , [\"票价\", \"开放时间\"])", context), true);
+  const pairs = () => JSON.parse(JSON.stringify(vm.runInContext(read + "abc')", context).reading));
+  assert.deepEqual(pairs(), [['Admission price', '票价'], ['$23.75', '$23.75'],
+    ['Opening hours', '开放时间'], ['09:00–17:00', '09:00–17:00']]);
+  bodyDocument.querySelector('p').firstChild.data = '$99';
+  assert.equal(pairs().length, 3);
+  assert.equal(vm.runInContext(apply + "abc' , null)", context), true);
+  assert.equal(bodyDocument.querySelector('p').textContent, '$99');
+}
 const exports = {};
 const localCalls = [];
 let localReply = {ready: false};
@@ -267,6 +290,7 @@ let googleError = '';
 let modelError = '';
 let translated = false;
 let pageChanged = false;
+let readingParagraphs;
 let aiBlocked;
 const page = new exports.ReadingWorkspace({handler: {readingCommand: async wire => {
   const request = JSON.parse(wire.replace(/^page:/, ''));
@@ -282,7 +306,7 @@ const page = new exports.ReadingWorkspace({handler: {readingCommand: async wire 
     assert.ok(translated);
     return {result: JSON.stringify({reading: [[fixture.title, fixture.translation[0]]]})};
   }
-  return {result: JSON.stringify({method: preference, translated, draft: fixture,
+  return {result: JSON.stringify({method: preference, translated, draft: fixture, readingParagraphs,
     destination: 'http://127.0.0.1', model: 'fixture', aiBlocked, canTranslate: !aiBlocked})};
 }}});
 await page.initializePageMethod();
@@ -300,6 +324,14 @@ const panel = selector => document.querySelector('#page-translation ' + selector
 const action = text => [...document.querySelectorAll('#page-translation button')].find(b => b.textContent === text);
 // 新用户只预选本机，缺包时保留管理入口，不下载也不转交在线服务。
 const local = vm.runInNewContext(code + '\nlocalTranslation', {exports: {}, require: () => ({})});
+for (const modifier of ['publicly', 'publicly and easily', 'digitally', 'privately', 'remotely', 'freely']) {
+  const source = 'The museum has ' + modifier + ' accessible exits.';
+  assert.equal(local('en-zh', source, '博物馆有可进入的出口。'), '博物馆有可进入的出口。');
+}
+assert.equal(local('en-zh', 'The museum has publicly accessible route maps.', '可访问的路线图'), '可访问的路线图');
+assert.equal(local('en-zh', 'The museum has accessible exits.', '不可进入的出口'), '不可进入的出口');
+assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口和可进入的出口'), '可进入的出口和可进入的出口');
+assert.equal(local('en-zh', 'Ask privately at the entrance for an accessible route map.', '可访问的路线图'), '无障碍路线图');
 const guidance = 'Ask at the entrance for an accessible route map.';
 assert.equal(local('en-zh', guidance, '可访问的路线图'), '无障碍路线图');
 assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口'), '无障碍出口');
@@ -497,10 +529,11 @@ assert.equal(document.getElementById('page-translation'), null);
 translated = false;
 document.body.className = 'central-settings';
 fixture.readPage = true;
+readingParagraphs = [...fixture.paragraphs, '$23.75'];
 const beforeRead = pageCalls.length;
 await page.showPageTranslation(true);
 assert.equal(panel('h2').textContent, '阅读此页');
-assert.equal(panel('article').textContent, fixture.paragraphs.join(''));
+assert.equal(panel('article').textContent, readingParagraphs.join(''));
 action('翻译网页').click();
 await flush();
 assert.equal(panel('h2').textContent, '翻译网页');

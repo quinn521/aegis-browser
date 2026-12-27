@@ -230,6 +230,73 @@ final class InterfaceRegressionTests: XCTestCase {
         XCTAssertTrue(connection.dirty)
     }
 
+    func testReaderKeepsSavedTranslationAsBaselineForANewCapture() {
+        let url = URL(string: "https://example.test/article")
+        var saved = ReadingRecord(title: "文章", sourceURL: url, text: "上段\n下段")
+        saved.translation = "First\nSecond"
+        saved.translationLanguage = "English"
+        saved.note = "本机批注"
+        saved.quote = "段\n下"
+        saved.archived = true
+        var capture = ReadingRecord(title: "重读", sourceURL: url, text: saved.text)
+        let plain = ReadingEditor.opening(capture, records: [saved], isPrivate: false)
+        XCTAssertEqual(plain.draft, saved)
+        XCTAssertEqual(plain.baseline, saved)
+
+        capture.translation = "甲\n乙"
+        capture.translationLanguage = "繁體中文"
+        let opened = ReadingEditor.opening(capture, records: [saved], isPrivate: false)
+        var expected = saved
+        expected.translation = capture.translation
+        expected.translationLanguage = capture.translationLanguage
+        XCTAssertEqual(opened.draft, expected)
+        XCTAssertEqual(opened.baseline, saved)
+        XCTAssertNotEqual(opened.draft, opened.baseline)
+        let reopened = ReadingEditor.opening(capture, records: [expected], isPrivate: false)
+        XCTAssertEqual(reopened.draft, reopened.baseline)
+        let isolated = ReadingEditor.opening(capture, records: [saved], isPrivate: true)
+        XCTAssertEqual(isolated.draft, capture)
+        XCTAssertEqual(isolated.baseline, capture)
+    }
+
+    func testAlignedReadingHighlightsOnlyTheOriginalQuoteAcrossParagraphs() {
+        var record = ReadingRecord(title: "文章", sourceURL: nil, text: "前🌙\n中\n\n尾后\n尾后")
+        record.translation = "one\ntwo\n\nthree\nfour"
+        record.quote = "🌙\n中\n\n尾"
+        let aligned = ReadingEditor.paragraphs(for: record)
+        XCTAssertEqual(aligned.source.map { String($0.characters) }, ["前🌙", "中", "", "尾后", "尾后"])
+        XCTAssertEqual(aligned.target, ["one", "two", "", "three", "four"])
+        func highlighted(_ paragraph: AttributedSubstring) -> String {
+            paragraph.runs.compactMap { run in
+                run.backgroundColor == nil ? nil : String(paragraph[run.range].characters)
+            }.joined()
+        }
+        XCTAssertEqual(aligned.source.map(highlighted), ["🌙", "中", "", "尾", ""])
+        record.quote = "尾后"
+        XCTAssertEqual(ReadingEditor.paragraphs(for: record).source.map(highlighted), ["", "", "", "尾后", ""])
+        record.quote = "🌙\n中"
+        record.translation = "unaligned"
+        let whole = ReadingEditor.paragraphs(for: record)
+        XCTAssertEqual(whole.source.map(highlighted), [record.quote])
+        XCTAssertEqual(whole.target, ["unaligned"])
+    }
+
+    func testAdditionalAdmissionConditionsPreserveTheModelAnswer() throws {
+        let source = "Tickets cost $23.75 per adult. Children under 12 enter free."
+        let question = "What does a 12-year-old pay on Tuesday?"
+        let plain = try XCTUnwrap(AdmissionEvidence.read(source: source, question: question))
+        XCTAssertTrue(plain.unverifiedPrice(in: "A 12-year-old pays $23.75."))
+        for condition in ["Admission is free on Tuesdays.", "Members enter at no charge.",
+                          "Residents pay nothing.", "Ticket fees are waived for pass holders.",
+                          "周二免票。", "The city pass covers admission."] {
+            let evidence = AdmissionEvidence.read(source: source + " " + condition, question: question)
+            XCTAssertNil(evidence, condition)
+        }
+        let map = "Visitors aged 12 and under receive a free pocket map."
+        XCTAssertNil(AdmissionEvidence.read(source: "Free on Tuesdays.\n\(source) \(map)", question: question))
+        XCTAssertNotNil(AdmissionEvidence.read(source: "\(source) \(map)", question: question))
+    }
+
     func testAdmissionChecksAgeAndMapWithoutApplyingAdultPriceToAChild() throws {
         let source = """
         Tickets cost $23.75 per adult. Children under 12 enter free.

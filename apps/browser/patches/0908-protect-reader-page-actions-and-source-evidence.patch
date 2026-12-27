@@ -1,0 +1,470 @@
+From 21ef37ee28da7db79dfe1e12618fad1f292b1a82 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 05:23:48 +0800
+Subject: [PATCH] Protect reader page actions and source evidence
+
+---
+ .../aegis/agent/aegis_agent_browsertest.cc    | 25 +++++++++++++++++
+ chrome/browser/aegis/question_panel.h         |  8 ++++++
+ chrome/browser/aegis/reading_translation.h    | 26 ++++++++++++++---
+ chrome/browser/resources/aegis_agent/agent.ts |  6 ++++
+ .../aegis_agent/reading_workspace.ts          | 25 +++++++++++------
+ .../aegis_agent/aegis_agent_side_panel.cc     |  9 +++---
+ .../aegis_agent/aegis_agent_page_handler.cc   | 27 ++++++++++--------
+ .../ui/webui/aegis_agent/aegis_agent_ui.cc    | 12 ++++----
+ .../ui/webui/aegis_agent/aegis_agent_ui.h     |  4 +--
+ .../ui/webui/aegis_agent/reading_workspace.cc | 28 +++++++++++++------
+ 10 files changed, 125 insertions(+), 45 deletions(-)
+
+diff --git a/chrome/browser/aegis/agent/aegis_agent_browsertest.cc b/chrome/browser/aegis/agent/aegis_agent_browsertest.cc
+index e0899b5615e35d4f434243dc5471310978d4f26b..fb99ede123be6b3d4724a698689d9f548b48db8d 100644
+--- a/chrome/browser/aegis/agent/aegis_agent_browsertest.cc
++++ b/chrome/browser/aegis/agent/aegis_agent_browsertest.cc
+@@ -1,5 +1,6 @@
+ // Copyright 2026 GCSA
+ 
++#include "chrome/browser/aegis/reading_translation.h"
+ #include "chrome/browser/ui/webui/aegis_agent/reading_workspace.h"
+ 
+ #include <algorithm>
+@@ -6378,6 +6379,30 @@ IN_PROC_BROWSER_TEST_F(AegisAgentBrowserTest, ReadingWorkspaceStorageAndConflict
+   EXPECT_EQ(profile->GetPrefs()->GetString(AegisReadingWorkspace::kStoragePref), "broken");
+ }
+ 
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++TEST(AegisReadingTranslationTest, OnlyTheIntendedPanelMayConsumePageActions) {
++  const GURL root(chrome::kChromeUIUntrustedAegisAgentURL);
++  for (auto action : {PageAction::kAsk, PageAction::kTranslate, PageAction::kRead}) {
++    const auto external = PageActionTarget(action, true);
++    EXPECT_EQ(external, SidePanelEntryId::kAegisReading);
++    EXPECT_TRUE(PageActionMatchesPanel(action, true, root.Resolve("?view=questions")));
++    EXPECT_FALSE(PageActionMatchesPanel(action, true, root));
++    EXPECT_FALSE(PageActionMatchesPanel(action, true, root.Resolve("?settings=reading")));
++    EXPECT_FALSE(PageActionMatchesPanel(action, true, root.Resolve("?view=questions#other")));
++    EXPECT_FALSE(PageActionMatchesPanel(action, false, root.Resolve("?view=questions")));
++#if BUILDFLAG(IS_WIN)
++    const bool legacy = action == PageAction::kAsk;
++#else
++    const bool legacy = true;
++#endif
++    EXPECT_EQ(PageActionTarget(action, false),
++              legacy ? SidePanelEntryId::kAegisAgent : SidePanelEntryId::kAegisReading);
++    EXPECT_EQ(PageActionMatchesPanel(action, false, root), legacy);
++    EXPECT_EQ(PageActionMatchesPanel(action, false, root.Resolve("?view=reading")), !legacy);
++  }
++}
++#endif
++
+ TEST(AegisReadingTranslationTest, ParsesOnlyCompleteBatches) {
+   const auto parse = AegisReadingWorkspace::ParseTranslation;
+   for (const char* input : {"[\"译文\"]", "[[\"译文\"]]",
+diff --git a/chrome/browser/aegis/question_panel.h b/chrome/browser/aegis/question_panel.h
+index 97dc3031502480733dd88bf355d512d66b5f944a..ba7c92bccc984926f8c930b96e6a6caa18c5abb2 100644
+--- a/chrome/browser/aegis/question_panel.h
++++ b/chrome/browser/aegis/question_panel.h
+@@ -2,6 +2,7 @@
+ #ifndef CHROME_BROWSER_AEGIS_QUESTION_PANEL_H_
+ #define CHROME_BROWSER_AEGIS_QUESTION_PANEL_H_
+ 
++#include "base/command_line.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/ui/side_panel/side_panel_entry_id.h"
+ #include "chrome/common/aegis/features.h"
+@@ -18,6 +19,13 @@ inline bool UseQuestionPanel() {
+ #endif
+ }
+ 
++// 显式启动独立助手时，原生助手无法接收阅读 WebUI 的文档请求。
++// 只改变网页操作的接收方，工具栏与高级助手仍沿用原本的入口。
++inline bool UsePageQuestionPanel() {
++  return UseQuestionPanel() || base::CommandLine::ForCurrentProcess()->HasSwitch(
++                                   features::kAssistantRuntimeSwitch);
++}
++
+ inline SidePanelEntryId AssistantEntry() {
+   return UseQuestionPanel() ? SidePanelEntryId::kAegisReading
+                             : SidePanelEntryId::kAegisAgent;
+diff --git a/chrome/browser/aegis/reading_translation.h b/chrome/browser/aegis/reading_translation.h
+index 33745d9f42bf00d052af395cec21d3079cc2b366..74602073948a4d6421f138b7fb8b96245fb06641 100644
+--- a/chrome/browser/aegis/reading_translation.h
++++ b/chrome/browser/aegis/reading_translation.h
+@@ -10,9 +10,10 @@
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+ #include "chrome/browser/aegis/question_panel.h"
+ #include "chrome/browser/ui/side_panel/side_panel_registry.h"
++#include "chrome/common/webui_url_constants.h"
+ #endif
+ #include "chrome/browser/ui/side_panel/side_panel_ui.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -40,6 +41,24 @@ inline bool CanTranslateInReading(content::WebContents* contents) {
+ // 菜单只授权当前文档一次。侧栏已经打开时立即通知，冷启动时由 ShowUI 消费。
+ enum class PageAction { kAsk, kTranslate, kRead };
+ 
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++inline SidePanelEntryId PageActionTarget(PageAction action, bool external) {
++  if (external || (BUILDFLAG(IS_WIN) && action != PageAction::kAsk)) {
++    return SidePanelEntryId::kAegisReading;
++  }
++  return SidePanelEntryId::kAegisAgent;
++}
++
++inline bool PageActionMatchesPanel(PageAction action, bool external,
++                                   const GURL& url) {
++  const GURL root(chrome::kChromeUIUntrustedAegisAgentURL);
++  if (PageActionTarget(action, external) == SidePanelEntryId::kAegisAgent) {
++    return url == root;
++  }
++  return url == root.Resolve(external ? "?view=questions" : "?view=reading");
++}
++#endif
++
+ struct ReadingTranslationRequest final : base::SupportsUserData::Data {
+   explicit ReadingTranslationRequest(content::WebContents* contents, PageAction action)
+       : action(action),
+@@ -66,9 +85,8 @@ inline void OpenPageAction(content::WebContents* contents, PageAction action) {
+   if (!browser) return;
+   // 已译页面先提供还原。未翻译时再由侧栏选中默认方式。
+   if (auto* panel = SidePanelUI::From(browser)) {
+-#if BUILDFLAG(IS_WIN)
+-    const auto entry = action == PageAction::kAsk ? AssistantEntry()
+-                                                 : SidePanelEntryId::kAegisReading;
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++    const auto entry = PageActionTarget(action, UsePageQuestionPanel());
+     auto* registry = SidePanelRegistry::From(browser);
+     if (!registry || !registry->GetEntryForKey(SidePanelEntryKey(entry))) {
+       return;
+diff --git a/chrome/browser/resources/aegis_agent/agent.ts b/chrome/browser/resources/aegis_agent/agent.ts
+index 85fc66bdc2499114b1084bcdfacccc18caf6f4ba..a0f9613cf46d614fae88b82a94a2914b2580f34e 100644
+--- a/chrome/browser/resources/aegis_agent/agent.ts
++++ b/chrome/browser/resources/aegis_agent/agent.ts
+@@ -583,6 +583,12 @@ function checkAdmission(question: string, source: string, answer: string): strin
+   const rate = source.match(/[$£€¥]\s*(\d+[.,]\d+|\d+)\s*(?:per|an?)\s+adult\b|成人票[价價]?[为為]?(?:\s*[¥￥]\s*|\s*)(\d+[.,]\d+|\d+)/i);
+   if (!rate) return '';
+   const price = rate[1] || rate[2] || '';
++  // 仅解释能够逐项识别的完整条款。其余文字可能是会员、日期或另一年龄段的例外。
++  const remaining = source.replace(boundary[0], ' ').replace(rate[0], ' ')
++      .replace(/\btickets? costs?\b/i, ' ').replace(/元/, ' ')
++      .replace(/\bvisitors aged \d{1,2} and under receive a free (?:pocket )?map\./i, ' ')
++      .replace(/\bID \d+$/i, ' ');
++  if (/[^\s.,;，。；]/u.test(remaining)) return '';
+   // 有独立票价、明确同价规则或其他例外时不代替原文作判断。
+   // 优先匹配完整小数，避免将「￥23.75 元」的小数部分当成第二个票价。
+   if (source.match(/[$£€¥￥]\s*(?:\d+[.,]\d+|\d+)|(?<!\d)(?:\d+[.,]\d+|\d+)\s*(?:元|美元)/g)?.length !== 1 ||
+diff --git a/chrome/browser/resources/aegis_agent/reading_workspace.ts b/chrome/browser/resources/aegis_agent/reading_workspace.ts
+index b84dded631b365255b263f3559da409806e4659e..c03ebd2dfd5856c500fd37e502d9eb4f79d644cf 100644
+--- a/chrome/browser/resources/aegis_agent/reading_workspace.ts
++++ b/chrome/browser/resources/aegis_agent/reading_workspace.ts
+@@ -14,6 +14,7 @@ interface ReadingRecord {
+ interface ReadingState {
+   method?: string; translated?: boolean; limited?: boolean;
+   reading?: Array<[string, string]>;
++  readingParagraphs?: string[];
+   aiBlocked?: 'forms'|'protected'|'length'|'settings';
+   records?: ReadingRecord[]; revision?: string;
+   tabsTruncated?: boolean;
+@@ -91,15 +92,22 @@ function clarifyChildAge(source: string, text: string): string {
+ // 仅处理线下导览中的明确设施名。文件、网络和否定语境沿用原译。
+ function clarifyAccessibleRoute(source: string, translated: string): string {
+   if (!/\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i.test(source) ||
+-      /\b(?:no|not|never|without|except|server|network|online|website|download|file|login)\b|n['’]t\b/i.test(source)) {
++      /\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|web|websites?|downloads?|files?|login|https?|www|pdf|links?|urls?)\b|n['’]t\b/i.test(source)) {
+     return translated;
+   }
+-  if (/\baccessible route maps?\b/i.test(source)) {
+-    translated = translated.replace(/可(?:访问|进入)的?路线图/g, '无障碍路线图');
+-  }
+-  if (/\baccessible exits?\b/i.test(source)) {
+-    translated = translated.replace(/可(?:访问|进入)的?出口/g, '无障碍出口');
+-  }
++  // 修饰词只约束紧随其后的设施。多个原文或译文候选无法一一对应时保留原译。
++  const eligible = (phrase: RegExp, candidate: RegExp) => {
++    const matches = [...source.matchAll(phrase)];
++    if (matches.length !== 1 || /(?:[-‐‑–—]|\b(?:non|[a-z]+ly)\s+)$/i.test(
++        source.slice(0, matches[0]!.index))) return false;
++    const targets = [...translated.matchAll(candidate)];
++    return targets.length === 1 && !/(?:[不未无無非]|无法|無法)$/u.test(
++        translated.slice(0, targets[0]!.index).trimEnd().slice(-2));
++  };
++  const maps = /可(?:访问|进入)的?路线图/g;
++  const exits = /可(?:访问|进入)的?出口/g;
++  if (eligible(/\baccessible route maps?\b/gi, maps)) translated = translated.replace(maps, '无障碍路线图');
++  if (eligible(/\baccessible exits?\b/gi, exits)) translated = translated.replace(exits, '无障碍出口');
+   return translated;
+ }
+ 
+@@ -543,9 +551,10 @@ export class ReadingWorkspace {
+         const article = node('article');
+         article.dir = 'auto';
+         article.tabIndex = 0;
+-        article.append(...record.paragraphs.map(line => node('p', line)));
++        article.append(...(state.readingParagraphs ?? record.paragraphs).map(line => node('p', line)));
+         const translate = node('button', translatedTitle || '');
+         translate.onclick = () => { void showOptions(); };
++        translate.disabled = !record.paragraphs.length;
+         choices.replaceChildren(translate, article);
+         status.textContent = packText('临时阅读 · 未保存', 'Temporary reading · not saved', '暫時閱讀 · 未儲存');
+         article.focus();
+diff --git a/chrome/browser/ui/views/side_panel/aegis_agent/aegis_agent_side_panel.cc b/chrome/browser/ui/views/side_panel/aegis_agent/aegis_agent_side_panel.cc
+index 0fc03240b7aa7f7112cc305eeeb2e720276cd85f..f0c2613c59084d4752099432e728b441f04d889b 100644
+--- a/chrome/browser/ui/views/side_panel/aegis_agent/aegis_agent_side_panel.cc
++++ b/chrome/browser/ui/views/side_panel/aegis_agent/aegis_agent_side_panel.cc
+@@ -43,7 +43,7 @@ std::unique_ptr<views::View> CreateWorkspaceView(BrowserWindowInterface* browser
+       scope, base::RepeatingClosure(), base::RepeatingClosure(),
+       std::make_unique<WebUIContentsWrapperT<AegisAgentUI>>(
+           url, browser->GetProfile(), IDS_PRODUCT_NAME, /*esc_closes_ui=*/false));
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+   // 阅读页有独立的加载提示，先显示容器，避免隐藏窗口等待页面就绪。
+   if (url.query() == "view=reading" || url.query() == "view=questions") {
+     auto* wrapper = view->contents_wrapper();
+@@ -79,16 +79,17 @@ void RegisterAegisAgentSidePanel(BrowserWindowInterface* browser,
+   if (!browser || !registry) {
+     return;
+   }
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+   // 翻译始终交给阅读工作区，不能依赖助手组件是否安装或占用其入口。
+-  if (browser->GetProfile()->IsRegularProfile() &&
++  if ((BUILDFLAG(IS_WIN) || aegis::UsePageQuestionPanel()) &&
++      browser->GetProfile()->IsRegularProfile() &&
+       aegis::IsAegisProfileSupported(browser->GetProfile()) &&
+       base::FeatureList::IsEnabled(aegis::features::kAegisAgent)) {
+     auto reading = std::make_unique<SidePanelEntry>(
+         SidePanelEntry::Key(SidePanelEntry::Id::kAegisReading),
+         base::BindRepeating(&CreateWorkspaceView, base::Unretained(browser),
+                             GURL(chrome::kChromeUIUntrustedAegisAgentURL)
+-                                .Resolve(aegis::UseQuestionPanel() ? "?view=questions"
++                                .Resolve(aegis::UsePageQuestionPanel() ? "?view=questions"
+                                                                    : "?view=reading")),
+         base::NullCallback());
+     // 标题由内容区显示，翻译、阅读时不再叠加固定的助手标题。
+diff --git a/chrome/browser/ui/webui/aegis_agent/aegis_agent_page_handler.cc b/chrome/browser/ui/webui/aegis_agent/aegis_agent_page_handler.cc
+index 2ef607d992b8053a35c2459c38de9912cbf862af..28de7a64acb1b6c6defd7153de3017f19cd55229 100644
+--- a/chrome/browser/ui/webui/aegis_agent/aegis_agent_page_handler.cc
++++ b/chrome/browser/ui/webui/aegis_agent/aegis_agent_page_handler.cc
+@@ -40,7 +40,7 @@
+ #include "chrome/browser/tab_list/tab_list_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.h"
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/webui/aegis_agent/aegis_agent.mojom-shared-message-ids.h"
+ #include "chrome/browser/aegis/question_panel.h"
+ #include "chrome/browser/ui/side_panel/side_panel_ui.h"
+@@ -65,7 +65,7 @@
+ 
+ namespace {
+ 
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+ // 阅读页面只需初始化、显示与阅读命令，不能通过共用接口启动旧任务。
+ class ReadingMessageFilter final : public mojo::MessageFilter {
+  public:
+@@ -608,7 +608,7 @@ AegisAgentPageHandler::AegisAgentPageHandler(
+       ui_(ui),
+       page_(std::move(page)),
+       receiver_(this, std::move(receiver)) {
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+   if (aegis::assistant::IsAssistantMode()) {
+     receiver_.SetFilter(std::make_unique<ReadingMessageFilter>());
+   }
+@@ -654,10 +654,10 @@ void AegisAgentPageHandler::ReadingCommand(
+       return;
+     }
+ #endif
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+     if (aegis::assistant::IsAssistantMode()) {
+       const auto& url = ui_->web_ui()->GetWebContents()->GetLastCommittedURL();
+-      if (!browser_ || !aegis::UseQuestionPanel() ||
++      if (!browser_ || !aegis::UsePageQuestionPanel() ||
+           url != GURL(chrome::kChromeUIUntrustedAegisAgentURL).Resolve("?view=questions")) {
+         std::move(callback).Run("{}", "question_unavailable");
+         return;
+@@ -723,6 +723,16 @@ void AegisAgentPageHandler::StartPageTranslation(BrowserWindowInterface* window)
+   auto* tab = TabListInterface::From(window)->GetActiveTab();
+   auto* contents = tab ? tab->GetContents() : nullptr;
+   if (!aegis::CanTranslateInReading(contents)) return;
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++  // 两个侧栏都可能已订阅。核对入口后才转移一次性请求的所有权。
++  const auto* pending = static_cast<const aegis::ReadingTranslationRequest*>(
++      contents->GetUserData(&aegis::PageTranslationRequests()));
++  if (!pending || !aegis::PageActionMatchesPanel(
++                      pending->action, aegis::UsePageQuestionPanel(),
++                      ui_->web_ui()->GetWebContents()->GetLastCommittedURL())) {
++    return;
++  }
++#endif
+   auto data = contents->TakeUserData(&aegis::PageTranslationRequests());
+   auto* request = static_cast<aegis::ReadingTranslationRequest*>(data.get());
+   if (!request || request->expires < base::TimeTicks::Now() ||
+@@ -750,13 +760,6 @@ void AegisAgentPageHandler::ShowUI() {
+           << " window=" << bool(browser_);
+   if (ui_ && ui_->embedder()) {
+     ui_->embedder()->ShowUI();
+-#if BUILDFLAG(IS_WIN)
+-    // 测试时可同时启用旧任务侧栏，只有阅读侧栏应消费当前文档的请求。
+-    const auto query = ui_->web_ui()->GetWebContents()->GetLastCommittedURL().query();
+-    if (query != "view=reading" && query != "view=questions") {
+-      return;
+-    }
+-#endif
+     translation_subscription_ = aegis::PageTranslationRequests().Add(
+         base::BindRepeating(&AegisAgentPageHandler::StartPageTranslation,
+                             weak_ptr_factory_.GetWeakPtr()));
+diff --git a/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc b/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc
+index a7e3162222d4bfb2c0f79cadf5c6057697c31710..87b05a9c28dd59d0f18b8528abf3613ce61dcb75 100644
+--- a/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc
++++ b/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc
+@@ -28,7 +28,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/json/json_reader.h"
+ #include "ui/base/resource/resource_bundle.h"
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+ #include "chrome/browser/aegis/question_panel.h"
+ #endif
+ #include "chrome/browser/aegis/aegis_profile_support.h"
+@@ -1224,7 +1224,7 @@ AegisAgentUIConfig::AegisAgentUIConfig()
+ 
+ AegisAgentUIConfig::~AegisAgentUIConfig() = default;
+ 
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+ namespace {
+ constexpr char kReadingHostKey[] = "aegis.reading.host";
+ 
+@@ -1244,7 +1244,7 @@ bool AegisAgentUIConfig::ShouldHandleURL(const GURL& url) {
+   if (!aegis::assistant::IsAssistantMode()) return true;
+   // 独立助手仍接管高级功能。普通问答限定在独立路径，不开放任务页面。
+   const GURL root(chrome::kChromeUIUntrustedAegisAgentURL);
+-  return (aegis::UseQuestionPanel() && url == root.Resolve("?view=questions")) ||
++  return (aegis::UsePageQuestionPanel() && url == root.Resolve("?view=questions")) ||
+          url == root.Resolve("?view=reading") ||
+          url == root.Resolve("?settings=reading");
+ }
+@@ -1255,7 +1255,7 @@ bool AegisAgentUIConfig::IsWebUIEnabled(
+   Profile *profile =
+       browser_context ? Profile::FromBrowserContext(browser_context) : nullptr;
+   if (aegis::assistant::IsAssistantMode()) {
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+     if (!aegis::assistant::IsAssistantProfileSupported(profile)) return false;
+ #else
+     return false;
+@@ -1328,7 +1328,7 @@ void AegisAgentUI::BindInterface(
+ void AegisAgentUI::CreatePageHandler(
+     mojo::PendingRemote<aegis_agent::mojom::Page> page,
+     mojo::PendingReceiver<aegis_agent::mojom::PageHandler> receiver) {
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+   // 导航提交时 Chromium 可能已替换初始控制器。只给原生阅读侧栏的
+   // 当前顶层文档恢复宿主，普通标签页和设置中的嵌入页面没有这份引用。
+   auto* contents = web_ui()->GetWebContents();
+@@ -1337,7 +1337,7 @@ void AegisAgentUI::CreatePageHandler(
+   if (!embedder() &&
+       web_ui()->GetRenderFrameHost() == contents->GetPrimaryMainFrame() &&
+       (url == root.Resolve("?view=reading") ||
+-       (aegis::UseQuestionPanel() && url == root.Resolve("?view=questions")))) {
++       (aegis::UsePageQuestionPanel() && url == root.Resolve("?view=questions")))) {
+     auto* data = static_cast<ReadingHost*>(contents->GetUserData(kReadingHostKey));
+     if (data && data->host) {
+       set_embedder(data->host);
+diff --git a/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.h b/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.h
+index 5605175b1b68ae8efa4c2ace9dd34f1002b21299..d0ba3f9f1a8066b55ae83851f0c30ecd4a835dcc 100644
+--- a/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.h
++++ b/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.h
+@@ -38,7 +38,7 @@ class AegisAgentUIConfig : public AegisAgentUIConfigBase {
+   ~AegisAgentUIConfig() override;
+ 
+   bool IsWebUIEnabled(content::BrowserContext* browser_context) override;
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+   bool ShouldHandleURL(const GURL& url) override;
+ #endif
+ };
+@@ -49,7 +49,7 @@ class AegisAgentUI : public AegisAgentUIControllerBase,
+   explicit AegisAgentUI(content::WebUI* web_ui);
+   ~AegisAgentUI() override;
+ 
+-#if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+   static void SetReadingHost(content::WebContents* contents,
+                              base::WeakPtr<Embedder> host);
+ #endif
+diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+index 09c3b241f7de5cb225ad44a0d15dfe1e3e4a8ca0..25c08b919b1929c6fecb196da22eed08cfd20fcf 100644
+--- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
++++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+@@ -347,31 +347,35 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
+       const allowed = el => el && !el.isContentEditable && el.translate &&
+         !el.closest('script,style,noscript,textarea,select,option,button,pre,code,svg,math,template,form,[contenteditable],[role=textbox],[aria-hidden=true],[hidden],[inert],.notranslate') &&
+         el.checkVisibility({opacityProperty: true, visibilityProperty: true});
+-      const items = [], paragraphs = [];
++      const items = [], paragraphs = [], readingItems = [];
+       let bytes = 0, scanned = 0, limited = false;
+       const encoder = new TextEncoder();
+       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+       while (walker.nextNode()) {
+         const node = walker.currentNode;
+-        if (++scanned > 30000 || items.length >= 1024) { limited = true; break; }
++        if (++scanned > 30000 || readingItems.length >= 1024) { limited = true; break; }
+         const text = node.data.trim();
+-        if (!text || !/\p{L}/u.test(text) || !allowed(node.parentElement)) continue;
++        if (!text || !/[\p{L}\p{N}]/u.test(text) || !allowed(node.parentElement)) continue;
+         bytes += encoder.encode(text).length + 1;
+         if (bytes > 131072 || text.length > 8192) { limited = true; break; }
+-        items.push({node, before: node.data, parent: node.parentElement});
++        // 价格、日期等独立数字只供本地阅读，保持翻译预览、授权和回填的索引不变。
++        const item = {node, before: node.data, parent: node.parentElement, after: node.data};
++        readingItems.push(item);
++        if (!/\p{L}/u.test(text)) continue;
++        items.push(item);
+         paragraphs.push(text);
+       }
+-      globalThis.__aegisTranslation = {id, items, allowed, applied: false};
++      globalThis.__aegisTranslation = {id, items, readingItems, allowed, applied: false};
+       const sensitive = Boolean(document.querySelector(
+         'form,input,textarea,[contenteditable],[role=textbox],iframe,frame'));
+-      return {paragraphs, sensitive, limited};
++      return {paragraphs, sensitive, limited, readingParagraphs: readingItems.map(i => i.before.trim())};
+     })(')JS" + id + "')";
+   } else if (op == "read") {
+     // 只读仍属于该文档且未被网页改写的片段，不重新抓取或发送页面。
+     script = R"JS((id => {
+       const state = globalThis.__aegisTranslation;
+       if (!state?.applied || state.id !== id) return null;
+-      const reading = state.items.filter(i => i.node.isConnected && i.node.ownerDocument === document &&
++      const reading = state.readingItems.filter(i => i.node.isConnected && i.node.ownerDocument === document &&
+           i.node.parentElement === i.parent && i.node.data === i.after && state.allowed(i.parent))
+           .map(i => [i.before.trim(), i.after.trim()]);
+       return reading.length ? {reading} : null;
+@@ -447,7 +451,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+   }
+   auto* paragraphs = result.FindList("paragraphs");
+   const bool translated = result.FindBool("translated").value_or(false);
+-  if (!translated && (!paragraphs || paragraphs->empty() || paragraphs->size() > 1024)) {
++  auto* reading = result.FindList("readingParagraphs");
++  const bool read_page = draft_.FindBool("readPage").value_or(false);
++  if (!translated && (!paragraphs || paragraphs->size() > 1024 ||
++                      (paragraphs->empty() && (!read_page || !reading || reading->empty())))) {
+     Reply(std::move(callback), {}, "page_text_unavailable");
+     return;
+   }
+@@ -461,7 +468,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
+   if (!translated) {
+     std::string text;
+     const bool has_forms = result.FindBool("sensitive").value_or(true);
+-    bool safe = !has_forms;
++    bool safe = !has_forms && !paragraphs->empty();
++    if (read_page && reading) {
++      state.Set("readingParagraphs", std::move(*reading));
++    }
+     for (const auto& line : *paragraphs) {
+       if (!line.is_string() || line.GetString().empty() ||
+           line.GetString().size() > kMaxText ||

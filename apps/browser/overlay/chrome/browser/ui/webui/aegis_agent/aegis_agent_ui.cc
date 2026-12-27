@@ -28,7 +28,7 @@
 #include "base/strings/string_util.h"
 #include "base/json/json_reader.h"
 #include "ui/base/resource/resource_bundle.h"
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 #include "chrome/browser/aegis/question_panel.h"
 #endif
 #include "chrome/browser/aegis/aegis_profile_support.h"
@@ -1224,7 +1224,7 @@ AegisAgentUIConfig::AegisAgentUIConfig()
 
 AegisAgentUIConfig::~AegisAgentUIConfig() = default;
 
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 namespace {
 constexpr char kReadingHostKey[] = "aegis.reading.host";
 
@@ -1244,7 +1244,7 @@ bool AegisAgentUIConfig::ShouldHandleURL(const GURL& url) {
   if (!aegis::assistant::IsAssistantMode()) return true;
   // 独立助手仍接管高级功能。普通问答限定在独立路径，不开放任务页面。
   const GURL root(chrome::kChromeUIUntrustedAegisAgentURL);
-  return (aegis::UseQuestionPanel() && url == root.Resolve("?view=questions")) ||
+  return (aegis::UsePageQuestionPanel() && url == root.Resolve("?view=questions")) ||
          url == root.Resolve("?view=reading") ||
          url == root.Resolve("?settings=reading");
 }
@@ -1255,7 +1255,7 @@ bool AegisAgentUIConfig::IsWebUIEnabled(
   Profile *profile =
       browser_context ? Profile::FromBrowserContext(browser_context) : nullptr;
   if (aegis::assistant::IsAssistantMode()) {
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
     if (!aegis::assistant::IsAssistantProfileSupported(profile)) return false;
 #else
     return false;
@@ -1328,7 +1328,7 @@ void AegisAgentUI::BindInterface(
 void AegisAgentUI::CreatePageHandler(
     mojo::PendingRemote<aegis_agent::mojom::Page> page,
     mojo::PendingReceiver<aegis_agent::mojom::PageHandler> receiver) {
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
   // 导航提交时 Chromium 可能已替换初始控制器。只给原生阅读侧栏的
   // 当前顶层文档恢复宿主，普通标签页和设置中的嵌入页面没有这份引用。
   auto* contents = web_ui()->GetWebContents();
@@ -1337,7 +1337,7 @@ void AegisAgentUI::CreatePageHandler(
   if (!embedder() &&
       web_ui()->GetRenderFrameHost() == contents->GetPrimaryMainFrame() &&
       (url == root.Resolve("?view=reading") ||
-       (aegis::UseQuestionPanel() && url == root.Resolve("?view=questions")))) {
+       (aegis::UsePageQuestionPanel() && url == root.Resolve("?view=questions")))) {
     auto* data = static_cast<ReadingHost*>(contents->GetUserData(kReadingHostKey));
     if (data && data->host) {
       set_embedder(data->host);
