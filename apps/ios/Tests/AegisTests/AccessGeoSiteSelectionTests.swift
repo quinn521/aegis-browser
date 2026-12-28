@@ -13,9 +13,9 @@ final class AccessGeoSiteSelectionTests: XCTestCase {
 
     func testBundledCatalogueContainsTheCompleteOfficialGroups() throws {
         let catalogue = AccessGeoSiteCatalogue.bundled
-        XCTAssertEqual(catalogue.tag, "20261203192555")
-        XCTAssertEqual(catalogue.publishedAt, "2026-12-03T19:27:16Z")
-        XCTAssertEqual(catalogue.rawSHA256, "b4e9c9c0d30a1cf63c837235d8fd573ea8e16f68af4fc4ac70a4664546f8231d")
+        XCTAssertEqual(catalogue.tag, "20261227220010")
+        XCTAssertEqual(catalogue.publishedAt, "2026-12-27T22:01:25Z")
+        XCTAssertEqual(catalogue.rawSHA256, "ebfd350875ce5bcccfa8fa3ef3128ea2a6b9ef156ae59b0466e6047a3868148f")
         XCTAssertEqual(Set(catalogue.groups.keys), Set(AccessGeoSiteCategory.allCases))
         let expected: [(AccessGeoSiteCategory, Int, String)] = [
             (.debian, 3, "06c514bb68567fdf422969927719a7e6c19442509cb2c69eb43cb02efbc83aeb"),

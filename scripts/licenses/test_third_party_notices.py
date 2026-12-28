@@ -179,12 +179,12 @@ precondition(presented.contains {
 precondition(presented.contains {
     $0.title == "GeoSite standard data — sources and licenses"
         && $0.body.contains("The unmodified standard geosite.dat is shipped in the iOS app.")
-        && $0.body.contains("https://github.com/XTLS/Xray-rules-dat/releases/tag/20261203192555")
+        && $0.body.contains("https://github.com/XTLS/Xray-rules-dat/releases/tag/20261227220010")
         && $0.body.contains("GFWList data — LGPL-2.1")
 })
 precondition(presented.contains {
     $0.title == "V2Fly Domain List Community and inherited GeoSite tools — MIT"
-        && $0.body.contains("71449413dd268821143695c5bf3720545f392e63/LICENSE-inherited")
+        && $0.body.contains("7d6e612ffb3dd9b7c0eafb3c42fb0203e4644b9f/LICENSE-inherited")
         && $0.body.contains("Copyright (c) 2018-2019 V2Ray")
 })
 precondition(presented.contains {
