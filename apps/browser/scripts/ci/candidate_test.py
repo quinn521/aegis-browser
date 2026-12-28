@@ -27,7 +27,10 @@ import threading
 import zipfile
 from unittest.mock import ANY, DEFAULT, Mock, call, patch
 
-from test_android_git import install_test_git
+if __package__:
+    from .test_android_git import install_test_git
+else:
+    from test_android_git import install_test_git
 
 spec = importlib.util.spec_from_file_location('candidate', Path(__file__).with_name('candidate.py'))
 ci = importlib.util.module_from_spec(spec)

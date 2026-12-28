@@ -5,7 +5,10 @@ import sys
 import tempfile
 import unittest
 
-from android_build_snapshot import trusted_program
+if __package__:
+    from .android_build_snapshot import trusted_program
+else:
+    from android_build_snapshot import trusted_program
 
 
 def darwin_git():
