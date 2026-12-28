@@ -611,6 +611,7 @@ test('paths select platforms and commit types select stage depth', () => {
     const productVersion = 'apps/browser/overlay/chrome/browser/ui/webui/help/aegis_github_update.h';
     for (const file of [desktopVersion, 'apps/browser/scripts/ci/candidate.py',
       'apps/browser/scripts/ci/candidate_test.py', 'apps/browser/scripts/ci/android_build_snapshot.py',
+      'apps/browser/scripts/ci/test_android_git.py',
       'apps/browser/scripts/ci/android_build_snapshot_test.py', 'apps/browser/scripts/release-contract.py',
       'apps/browser/scripts/release-contract_test.py', 'apps/browser/release-feature-contract.json']) {
       assert.deepEqual(route(pr(() => save(file, 'update'), 'fix: update shared candidate input')),

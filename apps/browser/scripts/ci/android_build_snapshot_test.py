@@ -17,7 +17,7 @@ import time
 from unittest.mock import call, patch, Mock
 from types import SimpleNamespace
 import android_build_snapshot as snapshots
-from android_test_git import install_test_git
+from test_android_git import install_test_git
 
 from android_build_snapshot import copy_source, copy_regular, create_snapshot, run_build
 from android_build_snapshot import snapshot_git, record_snapshot, retained_snapshot, verify_private_inputs
@@ -66,17 +66,17 @@ def setUpModule():
 
 class DarwinTestGitTests(unittest.TestCase):
     def test_falls_back_to_validated_system_git(self):
-        from android_test_git import darwin_git
-        with (patch('android_test_git.trusted_program', side_effect=[ValueError('untrusted'), '/usr/bin/git']) as check,
-              patch('android_test_git.os.access', return_value=True)):
+        from test_android_git import darwin_git
+        with (patch('test_android_git.trusted_program', side_effect=[ValueError('untrusted'), '/usr/bin/git']) as check,
+              patch('test_android_git.os.access', return_value=True)):
             self.assertEqual(darwin_git(), '/usr/bin/git')
             self.assertEqual(check.call_args_list, [
                 call('/Library/Developer/CommandLineTools/usr/bin/git'), call('/usr/bin/git')])
 
     def test_no_implicit_path_fallback(self):
-        from android_test_git import darwin_git
-        with (patch('android_test_git.trusted_program', side_effect=[FileNotFoundError(), '/usr/bin/git']),
-              patch('android_test_git.os.access', return_value=False),
+        from test_android_git import darwin_git
+        with (patch('test_android_git.trusted_program', side_effect=[FileNotFoundError(), '/usr/bin/git']),
+              patch('test_android_git.os.access', return_value=False),
               self.assertRaisesRegex(RuntimeError, 'No trusted')):
             darwin_git()
 

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import zipfile
 
 import android_build_snapshot as snapshots
-from android_test_git import install_test_git
+from test_android_git import install_test_git
 import android_cipd as cipd
 
 
