@@ -147,6 +147,9 @@ fi
   # Exercise real loopback listeners while keeping the fixture offline.
   export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_VPYTHON_WHEEL_ARCH=x86_64
   unset AEGIS_PYPI_PROXY_PORT AEGIS_RESTART_PYPI_PROXY AEGIS_PYPI_PROXY_LOG
+  # Local probes must not inherit redirects or connection overrides from a
+  # runner's curlrc. Keep the real curl client and the proxy exclusion test.
+  curl() { command curl -q "$@"; }
   export http_proxy=http://127.0.0.1:1
   export no_proxy=lower.example NO_PROXY=upper.example
   first="$fixture_root/first-wheel-cache"
@@ -182,7 +185,19 @@ fi
   first_setup=$!
   run_proxy_fixture "$first" > "$fixture_root/parallel-url" &
   parallel_setup=$!
-  wait "$first_setup" && wait "$parallel_setup" || fail 'Concurrent automatic proxy setup failed'
+  first_status=0
+  parallel_status=0
+  wait "$first_setup" || first_status=$?
+  wait "$parallel_setup" || parallel_status=$?
+  if (( first_status || parallel_status )); then
+    printf 'Proxy setup exits: %s, %s\n' "$first_status" "$parallel_status" >&2
+    # The fixture directory disappears on exit. Keep bounded diagnostics from
+    # this offline listener only, without dumping the runner environment.
+    if [[ -f "$first/.pypi-proxy.log" && ! -L "$first/.pypi-proxy.log" ]]; then
+      tail -n 12 "$first/.pypi-proxy.log" | cut -c1-240 | sed 's/^/fixture proxy: /' >&2
+    fi
+    fail 'Concurrent automatic proxy setup failed'
+  fi
   cmp -s "$fixture_root/first-url" "$fixture_root/parallel-url" || fail 'Same wheel cache started two listeners'
   first_url="$(cat "$fixture_root/first-url")"
   [[ -f "$first/.pypi-proxy.log" ]] || fail 'Default proxy log was not created inside the wheel cache'
