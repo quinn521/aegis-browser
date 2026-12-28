@@ -1,7 +1,7 @@
 {
   "iosInputs": {
-    "go.mod": "04a18df6a019dbfe51ebb2760d066bc77479ed617fe26a034960ab004f66a476",
-    "go.sum": "9c554e65de6af9ae01d00ba9148aa8bb2ffc54791e0cbab3f7071385fe655e99"
+    "go.mod": "6e04cf52319b62e7a2dc9e4ab93883c51f10f4544e343dfe2aee1d0f5a8a0ae2",
+    "go.sum": "1e0d5d125485403a1cfbc1c8d2acfcdc524ab1360138171b0af93483a4c478b7"
   },
   "macosLockSha256": "bc924056953d2cbbcfa70e01e7aa3037bdddec9ea3d22b758d1e565fc8272ada",
   "macosSourceSnapshot": "https://github.com/gcsagroup/aegis-browser/tree/24803e103817388b30670cd15c045ea5432e88b8/apps/browser/access-owned-core",
@@ -158,6 +158,19 @@
   ],
   "modules": [
     {
+      "module": "github.com/amnezia-vpn/amneziawg-go/v3",
+      "version": "v3.1.20261116",
+      "source": "https://proxy.golang.org/github.com/amnezia-vpn/amneziawg-go/v3/@v/v3.1.20261116.zip",
+      "macos": false,
+      "notices": [
+        {
+          "upstreamFile": "LICENSE",
+          "file": "amneziawg-go-LICENSE.txt",
+          "sha256": "9ec168d1f4af53f293be8bd2e882588f0e35af0334292d4ca4e5ede84408420e"
+        }
+      ]
+    },
+    {
       "module": "github.com/apernet/quic-go",
       "version": "v0.61.1-0.20260806010916-184d081eef3e",
       "source": "https://proxy.golang.org/github.com/apernet/quic-go/@v/v0.61.1-0.20260806010916-184d081eef3e.zip",
@@ -189,6 +202,19 @@
           "upstreamFile": "LICENSE",
           "file": "github.com-ghodss-yaml-LICENSE.txt",
           "sha256": "24653fd8a39354396da1a265d68316399edc39b1df48c5866d55f9f06484fa9a"
+        }
+      ]
+    },
+    {
+      "module": "github.com/google/btree",
+      "version": "v1.1.3",
+      "source": "https://proxy.golang.org/github.com/google/btree/@v/v1.1.3.zip",
+      "macos": false,
+      "notices": [
+        {
+          "upstreamFile": "LICENSE",
+          "file": "btree-LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
         }
       ]
     },
@@ -825,6 +851,19 @@
       ]
     },
     {
+      "module": "golang.org/x/time",
+      "version": "v0.14.0",
+      "source": "https://proxy.golang.org/golang.org/x/time/@v/v0.14.0.zip",
+      "macos": false,
+      "notices": [
+        {
+          "upstreamFile": "LICENSE",
+          "file": "golang-time-LICENSE.txt",
+          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+        }
+      ]
+    },
+    {
       "module": "golang.zx2c4.com/wireguard",
       "version": "v0.0.0-20250521234502-f333402bd9cb",
       "source": "https://proxy.golang.org/golang.zx2c4.com/wireguard/@v/v0.0.0-20250521234502-f333402bd9cb.zip",
@@ -947,6 +986,19 @@
           "upstreamFile": "NOTICE",
           "file": "gopkg.in-yaml.v2-NOTICE.txt",
           "sha256": "f6c2dd3a67b576eafb89b80200b8b1627230bf3821a0c14cb99a22ac19107d00"
+        }
+      ]
+    },
+    {
+      "module": "gvisor.dev/gvisor",
+      "version": "v0.0.0-20260122175437-89a5d21be8f0",
+      "source": "https://proxy.golang.org/gvisor.dev/gvisor/@v/v0.0.0-20260122175437-89a5d21be8f0.zip",
+      "macos": false,
+      "notices": [
+        {
+          "upstreamFile": "LICENSE",
+          "file": "gvisor-LICENSE.txt",
+          "sha256": "0fbab5c58efbdf6d31e8085214f2dd821659c03d73cff3ed2b08e98826ea1cd9"
         }
       ]
     },

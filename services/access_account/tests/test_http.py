@@ -134,6 +134,29 @@ class EntitlementHTTPTest(unittest.TestCase):
         self.db.commit()
         self.assertEqual(self.query(client, token, route)[0], 401)
 
+    def test_awg_profile_follows_session_period_and_entitlement(self):
+        route = "/v1/me/awg-routes"
+        self.db.executescript(SCHEMA.with_name("awg_routes.sql").read_text())
+        token = self.tokens["A"]
+        digest = hashlib.sha256(token.encode()).digest()
+        other = self.session("A")
+        self.db.execute("INSERT INTO awg_nodes VALUES (?,?,?,?)", (digest, "A", "period-A", "test-profile"))
+        self.db.commit()
+        client = self.client()
+        self.assertEqual(self.query(client, path=route)[0], 401)
+        self.assertEqual(self.query(client, token, route)[1]["nodes"], ["test-profile"])
+        for credential in [other, self.tokens["B"]]:
+            self.assertEqual(self.query(client, credential, route)[1]["nodes"], [])
+        self.db.execute("UPDATE snapshots SET measured_at=NULL WHERE account_id='A'")
+        self.db.commit()
+        self.assertEqual(self.query(client, token, route)[1]["nodes"], [])
+        self.db.execute("DELETE FROM plans WHERE account_id='A'")
+        self.db.execute("INSERT INTO plans VALUES (?,?,?,?,?,?)", ("A", "p", "next", NOW-1, NOW+60000, "next-client"))
+        self.db.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?,?,?)", ("A", "next", 100, 0, 0, NOW+60000, NOW, NOW))
+        self.db.commit()
+        status, rotated = self.query(client, token, route)
+        self.assertEqual((status, rotated["periodId"], rotated["nodes"]), (200, "next", []))
+
     def test_exact_exhaustion_without_overage(self):
         self.db.execute("UPDATE snapshots SET downloaded_bytes=1 WHERE account_id='B'")
         self.db.commit()
