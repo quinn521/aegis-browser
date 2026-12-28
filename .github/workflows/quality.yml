@@ -226,6 +226,14 @@ jobs:
             "$bash_bin/bash" -c '(( BASH_VERSINFO[0] >= 5 ))'
             echo "$bash_bin" >> "$GITHUB_PATH"
           fi
+          mkdir -p "$RUNNER_TEMP/proxy-trace"
+          cat > "$RUNNER_TEMP/proxy-trace/sitecustomize.py" <<'PY'
+          import os,sys,faulthandler
+          if os.path.basename(sys.argv[0]) == "local-pypi-proxy.py":
+              print("fixture proxy Python started", file=sys.stderr)
+              faulthandler.dump_traceback_later(4)
+          PY
+          PYTHONPATH="$RUNNER_TEMP/proxy-trace" bash apps/browser/scripts/fetch-toolchain_test.sh
       - name: Install fixed ripgrep
         if: ${{ needs.impact.outputs.docs != 'true' }}
         timeout-minutes: 5

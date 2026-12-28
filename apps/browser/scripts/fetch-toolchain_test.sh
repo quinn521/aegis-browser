@@ -174,7 +174,17 @@ fi
     # shellcheck disable=SC1091
     source "$SCRIPT_DIR/fix-vpython-network.sh"
     prepare_wheels() { return 0; }
-    main >&2 || return
+    local result=0 listener
+    main >&2 || result=$?
+    if (( result )); then
+      listener=${!:-}
+      if [[ -n "$listener" ]]; then
+        if ! ps -p "$listener" -o pid=,stat=,comm= >&2; then
+          wait "$listener" || printf 'Listener exit: %s\n' "$?" >&2
+        fi
+      fi
+      return "$result"
+    fi
     [[ "$no_proxy" == "$NO_PROXY" && ",$no_proxy," == *,127.0.0.1,* &&
        ",$no_proxy," == *,lower.example,* && ",$no_proxy," == *,upper.example,* ]] ||
       fail 'The wheel client did not inherit matching loopback exclusions'
@@ -191,6 +201,13 @@ fi
   wait "$parallel_setup" || parallel_status=$?
   if (( first_status || parallel_status )); then
     printf 'Proxy setup exits: %s, %s\n' "$first_status" "$parallel_status" >&2
+    for record in "$first/.pypi-proxy-x86_64.endpoint" "$first/.pypi-proxy.log"; do
+      if [[ -f "$record" && ! -L "$record" ]]; then
+        wc -c "$record" >&2
+      else
+        printf 'Missing %s\n' "${record##*/}" >&2
+      fi
+    done
     # The fixture directory disappears on exit. Keep bounded diagnostics from
     # this offline listener only, without dumping the runner environment.
     if [[ -f "$first/.pypi-proxy.log" && ! -L "$first/.pypi-proxy.log" ]]; then
