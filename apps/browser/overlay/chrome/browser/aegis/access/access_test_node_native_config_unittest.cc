@@ -1,6 +1,8 @@
 // Copyright 2026 GCSA
 #include "chrome/browser/aegis/access/access_test_node_native_config.h"
 
+#include <array>
+
 #include "base/json/json_reader.h"
 #include "components/aegis_access/access_test_node_test_fixture.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -16,6 +18,37 @@ aegis_access::AccessTestNode Node() {
   return *aegis_access::ParseAccessTestNodeShare(
               aegis_access::test::kSyntheticPinnedRealityVisionShare)
               .node;
+}
+
+TEST(AccessTestNodeNativeConfigTest, PreservesSingleRealityLaneConfigBytes) {
+  constexpr char kOutbound[] =
+      R"("outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":)"
+      R"("192.0.2.10","port":443,"users":[{"encryption":"none","flow":)"
+      R"("xtls-rprx-vision","id":"00000000-0000-4000-8000-000000000001"}]}]},)"
+      R"("streamSettings":{"network":"tcp","realitySettings":{"fingerprint":)"
+      R"("chrome","publicKey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",)"
+      R"("serverName":"cert.example.com","shortId":"01020304","spiderX":"/test"},)"
+      R"("security":"reality"}}]})";
+  const auto http = BuildAccessTestNodeCoreConfiguration(Node(), {}, Transport::kHttp);
+  const auto socks = BuildAccessTestNodeCoreConfiguration(Node(), {}, Transport::kSocks5);
+  ASSERT_TRUE(http);
+  ASSERT_TRUE(socks);
+  EXPECT_EQ(*http,
+            std::string(R"({"inbounds":[{"listen":"127.0.0.1","port":"0",)"
+                        R"("protocol":"http","settings":{}}],"log":{"loglevel":"none"},)") +
+                kOutbound);
+  EXPECT_EQ(*socks,
+            std::string(R"({"inbounds":[{"listen":"127.0.0.1","port":"0",)"
+                        R"("protocol":"socks","settings":{"auth":"noauth","udp":false}}],)"
+                        R"("log":{"loglevel":"none"},)") +
+                kOutbound);
+}
+
+TEST(AccessTestNodeNativeConfigTest, RejectsMissingOrMultipleLanes) {
+  const AccessInboundPlan plan{{}, Transport::kHttp};
+  const std::array lanes{Node(), Node()};
+  EXPECT_FALSE(BuildAccessCoreConfig({}, plan));
+  EXPECT_FALSE(BuildAccessCoreConfig({lanes}, plan));
 }
 
 TEST(AccessTestNodeNativeConfigTest, SocksUsesSameSocketPortZeroNoAuthAndKeepsUpstreamIndependent) {
@@ -159,6 +192,9 @@ TEST(AccessTestNodeNativeConfigTest, WebSocketKeepsExplicitAlpnAndWireQuery) {
       outbound.FindStringByDottedPath("streamSettings.wsSettings.path");
   ASSERT_TRUE(path);
   EXPECT_EQ(*path, "/ws?token=%74est-value&opaque=%E9");
+  const auto* log = root->FindStringByDottedPath("log.loglevel");
+  ASSERT_TRUE(log);
+  EXPECT_EQ(*log, "none");
   EXPECT_EQ(encoded->find("vless://"), std::string::npos);
 }
 

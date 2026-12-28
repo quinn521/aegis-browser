@@ -1359,7 +1359,8 @@ void AppMenuModel::ExecuteCommand(int command_id, int event_flags) {
   switch (command_id) {
     case IDC_SHOW_AEGIS_AGENT: {
       auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
-      if (IsCommandIdEnabled(command_id) && aegis::CanTranslateInReading(contents)) {
+      if (IsCommandIdEnabled(command_id) &&
+          aegis::PageActionWindow(contents, aegis::PageAction::kAsk)) {
         aegis::OpenPageAction(contents, aegis::PageAction::kAsk);
       } else {
         chrome::ExecuteCommand(browser_, command_id);
@@ -2155,8 +2156,10 @@ bool AppMenuModel::IsCommandIdEnabled(int command_id) const {
     case aegis::kReadCurrentPage:
     case aegis::kTranslateInReading:
       return chrome::IsCommandEnabled(browser_, IDC_AEGIS_MARKDOWN) &&
-             aegis::CanTranslateInReading(
-                 browser_->GetTabStripModel()->GetActiveWebContents());
+             aegis::PageActionWindow(
+                 browser_->GetTabStripModel()->GetActiveWebContents(),
+                 command_id == aegis::kReadCurrentPage ? aegis::PageAction::kRead
+                                                       : aegis::PageAction::kTranslate);
     case IDC_NEW_INCOGNITO_WINDOW:
       return IncognitoModePrefs::IsIncognitoTypeAllowed(
           browser_->GetProfile(),
@@ -2293,8 +2296,9 @@ void AppMenuModel::Build() {
 
   if (aegis::features::IsAgentPanelEnabled() &&
       IsAegisProfileSupported(browser_->GetProfile())) {
-    if (aegis::CanTranslateInReading(
-            browser_->GetTabStripModel()->GetActiveWebContents())) {
+    if (aegis::PageActionWindow(
+            browser_->GetTabStripModel()->GetActiveWebContents(),
+            aegis::PageAction::kAsk)) {
       AddItemWithIcon(
           IDC_SHOW_AEGIS_AGENT,
           menu_locale == "zh-TW" ? u"詢問此頁"
@@ -2307,8 +2311,8 @@ void AppMenuModel::Build() {
     }
   }
 
-  if (aegis::CanTranslateInReading(
-          browser_->GetTabStripModel()->GetActiveWebContents())) {
+  auto* page_contents = browser_->GetTabStripModel()->GetActiveWebContents();
+  if (aegis::PageActionWindow(page_contents, aegis::PageAction::kTranslate)) {
     AddItemWithIcon(
         aegis::kTranslateInReading,
         menu_locale == "zh-TW" ? u"翻譯網頁"
@@ -2324,6 +2328,13 @@ void AppMenuModel::Build() {
             features::IsRoundedIconsEnabled() ? kMenuBookIcon
                                                : kMenuBookChromeRefreshOldIcon,
             ui::kColorMenuIcon, ui::SimpleMenuModel::kDefaultIconSize));
+  } else if (aegis::CanTranslateInReading(page_contents)) {
+    // 无阅读侧栏时保留 Chromium 的原生入口及其命令启用状态。
+    AddItemWithIcon(IDC_SHOW_TRANSLATE,
+                    l10n_util::GetStringUTF16(IDS_SHOW_TRANSLATE) + u" (Google)",
+                    ui::ImageModel::FromVectorIcon(
+                        omnibox::kTranslateIcon, ui::kColorMenuIcon,
+                        ui::SimpleMenuModel::kDefaultIconSize));
   }
 
   AddItemWithStringIdAndVectorIcon(

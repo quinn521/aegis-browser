@@ -7,22 +7,16 @@ import subprocess
 import time
 from pathlib import Path
 
-# AEGIS_FORK_INTERNAL_ADMISSION
+# AEGIS_FORK_TEST_ADMISSION
 REPOSITORY = "quinn521/aegis-browser"
 REPOSITORY_ID = 1363949860
 WORKFLOW_JOBS = {
     "quality.yml": {"quality", "quality-summary"},
     "cpp-unit-tests.yml": {"cpp-unit-tests"},
-    "ios-release-validation.yml": {"ios-archive", "cloud-poc"},
-    "ios-delivery.yml": {"ios-package", "store", "upload-new", "ios-draft"},
-    # This caller delegates to ios-delivery; workers execute the called job IDs.
-    "ios-delivery-full.yml": {"ios-package", "store", "upload-new", "ios-draft"},
-    "ios-fork-access.yml": {"simulator", "internal"},
-    "macos-delivery.yml": {"access-tests", "package", "internal-dmg"},
+    "ios-fork-access.yml": {"simulator"},
+    "macos-delivery.yml": {"access-tests"},
 }
-INTERNAL_WORKFLOW_FILES = {"ios-fork-access.yml", "macos-delivery.yml"}
 ALLOWED_BRANCH_REFS = {"refs/heads/main", "refs/heads/develop"}
-DEVELOPMENT_REFS = ALLOWED_BRANCH_REFS | {"refs/heads/promote/ios-access-closed-loop-2cd7"}
 
 
 def workflow_file_name(workflow_ref):
@@ -65,12 +59,6 @@ def check():
         base = (payload.get("pull_request") or {}).get("base") or {}
         if base.get("ref") not in {"main", "develop"}:
             raise ValueError("unsupported pull_request base")
-    elif event == "push" and isinstance(ref, str) and ref.startswith("refs/tags/candidate/ios/"):
-        if file_name not in {"ios-delivery.yml", "ios-delivery-full.yml"}:
-            raise ValueError("unsupported candidate tag workflow")
-    elif file_name in INTERNAL_WORKFLOW_FILES or file_name in {"quality.yml", "cpp-unit-tests.yml"}:
-        if ref not in DEVELOPMENT_REFS:
-            raise ValueError("unsupported test branch")
     elif ref not in ALLOWED_BRANCH_REFS:
         raise ValueError("unsupported test branch")
 

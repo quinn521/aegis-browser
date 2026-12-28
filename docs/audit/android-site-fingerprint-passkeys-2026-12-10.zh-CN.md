@@ -2,7 +2,7 @@
 
 ## 本站指纹防护
 
-普通网页打开「网站控制 → 本站设置与权限 → 本站指纹防护」。跟随全局采用原有的站点防护周期。本站固定跨浏览器重启保持相同结果。每次启动随机在同一次浏览器进程中保持稳定，下次冷启动重新生成。本站关闭仅对选定主机关闭防护。全局关闭和整站暂停仍有优先权。[Android 四档实现](../../apps/browser/patches-android/0395-integrate-validated-site-settings.patch)
+普通网页打开「网站控制 → 本站设置与权限 → 本站指纹防护」。跟随全局采用原有的站点防护周期。本站固定跨浏览器重启保持相同结果。每次启动随机在同一次浏览器进程中保持稳定，下次冷启动重新生成。本站关闭仅对选定主机关闭防护。全局关闭和整站暂停仍有优先权。[Android 四档实现](../../apps/browser/patches-android/0399-integrate-validated-site-settings.patch)
 
 386 已在 Pixel 和专用模拟器从正常菜单逐档保存。两台设备分别用同一张 64 × 64 像素测试图，对比网页和专用 Worker 的真实读取结果，最后恢复测试站跟随全局。模拟器初始全局开关关闭时还测得原图，临时开启后完成四档测试，并将全局开关恢复为关闭。Pixel 全程保留用户原有的全局设置。
 
@@ -24,7 +24,7 @@
 
 385 已有 Android 的浏览器来源权限。两项网页能力查询都返回 false，点击创建后网页收到 `NotAllowedError`，同一请求时段内 Google Play 服务报告 `FIDO2_PRIVILEGED_API / RESTRICTED_PROFILE`。同机 Chrome 两项查询均返回 true，并进入由 Android 显示的系统验证框。验证框标出本次测试账号、网站和 Google 密码管理工具，要求机主触摸指纹传感器。
 
-387 将支持的可发现网页凭据请求交给 Android Credential Manager，保留浏览器校验的网站来源和系统提供方的身份检查。测试手机已经授予指定网页来源和查询候选凭据的系统权限。默认 Google 提供方的可用性仍通过实际接口查询。[Android 系统凭据改动](../../apps/browser/patches-android/0395-integrate-validated-site-settings.patch)
+387 将支持的可发现网页凭据请求交给 Android Credential Manager，保留浏览器校验的网站来源和系统提供方的身份检查。测试手机已经授予指定网页来源和查询候选凭据的系统权限。默认 Google 提供方的可用性仍通过实际接口查询。[Android 系统凭据改动](../../apps/browser/patches-android/0399-integrate-validated-site-settings.patch)
 
 | 同机同站实测 | Aegis 387 | Chrome 158.0.8127.107 |
 | --- | --- | --- |

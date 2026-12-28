@@ -82,7 +82,7 @@ jobs:
     needs: monitor
     if: >-
       !cancelled() && github.repository == 'gcsagroup/aegis-browser' &&
-      github.ref == 'refs/heads/main' && needs.monitor.outputs.mac_update == 'true'
+      github.ref == 'refs/heads/main'
     environment: aegis-macos-upstream
     permissions:
       contents: read
@@ -97,18 +97,52 @@ jobs:
       number: ${{ steps.plan.outputs.number }}
       verified: ${{ steps.plan.outputs.verified }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: credentials
+        name: 核对 Mac 自动更新凭据
+        env:
+          APP_ID: ${{ vars.AEGIS_MACOS_UPSTREAM_APP_ID }}
+          HAS_PRIVATE_KEY: ${{ secrets.AEGIS_MACOS_UPSTREAM_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [[ -z "$APP_ID" && "$HAS_PRIVATE_KEY" == "false" ]]; then
+            message='Mac 自动更新尚未配置 GitHub App。本次只保留版本核查结果，未创建或验收升级 PR。'
+            echo "::warning::$message"
+            printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+          elif [[ ! "$APP_ID" =~ ^[1-9][0-9]*$ || "$HAS_PRIVATE_KEY" != "true" ]]; then
+            echo '::error::请在 aegis-macos-upstream 同时配置有效的 App ID 与私钥。'
+            exit 1
+          else
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.monitor.outputs.report_artifact }}
+          merge-multiple: true
+          path: ci-evidence
+      - name: 缺少授权时检出源码以生成预览补丁
+        if: always() && !cancelled() && (steps.credentials.outcome == 'failure' || steps.credentials.outputs.ready == 'false') && needs.monitor.outputs.mac_update == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 缺少授权时下载核查报告
+        if: always() && !cancelled() && (steps.credentials.outcome == 'failure' || steps.credentials.outputs.ready == 'false') && needs.monitor.outputs.mac_update == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.monitor.outputs.report_artifact }}
           merge-multiple: true
           path: ci-evidence
       - name: 检查上游授权，缺少配置时仅生成候选补丁
         id: access
+        if: always() && !cancelled() && (steps.credentials.outcome == 'failure' || steps.credentials.outputs.ready == 'false') && needs.monitor.outputs.mac_update == 'true'
         env:
+          APP_ID: ${{ vars.AEGIS_MACOS_UPSTREAM_APP_ID }}
           HAS_APP: ${{ vars.AEGIS_MACOS_UPSTREAM_APP_ID != '' }}
           HAS_KEY: ${{ secrets.AEGIS_MACOS_UPSTREAM_APP_PRIVATE_KEY != '' }}
         run: |
@@ -118,12 +152,15 @@ jobs:
           if (( ${#missing[@]} )); then
             echo "::error::aegis-macos-upstream 缺少 ${missing[*]}，无法创建或合并升级 PR。"
             echo "缺少 ${missing[*]}。[配置说明](https://github.com/gcsagroup/aegis-browser/blob/main/docs/github-upstream-ci.zh-CN.md#mac-上游自动更新)" >> "$GITHUB_STEP_SUMMARY"
-            python3 -B apps/browser/scripts/ci/mac_upstream_pr.py --preview ci-evidence/mac/latest.json
-            echo "仅生成候选补丁，未推送分支、构建或发布。" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+          elif [[ ! "$APP_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::aegis-macos-upstream 的 AEGIS_MACOS_UPSTREAM_APP_ID 无效，无法创建或合并升级 PR。"
+            echo "AEGIS_MACOS_UPSTREAM_APP_ID 格式无效。[配置说明](https://github.com/gcsagroup/aegis-browser/blob/main/docs/github-upstream-ci.zh-CN.md#mac-上游自动更新)" >> "$GITHUB_STEP_SUMMARY"
           fi
+          python3 -B apps/browser/scripts/ci/mac_upstream_pr.py --preview ci-evidence/mac/latest.json
+          echo "仅生成候选补丁，未推送分支、构建或发布。" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
       - name: 保存只供检查的补丁和版本摘要
-        if: failure() && steps.access.outcome == 'failure' && hashFiles('ci-evidence/mac-preview/preview.json') != ''
+        if: always() && !cancelled() && steps.access.outcome == 'failure' && hashFiles('ci-evidence/mac-preview/preview.json') != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: mac-preview-${{ github.run_id }}-${{ github.run_attempt }}
@@ -133,6 +170,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: 创建限本仓库的上游更新令牌
+        if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
         id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
@@ -141,6 +179,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
       - id: plan
+        if: steps.credentials.outputs.ready == 'true' && needs.monitor.outputs.mac_update == 'true'
         name: 生成或复用已核对的升级 PR
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

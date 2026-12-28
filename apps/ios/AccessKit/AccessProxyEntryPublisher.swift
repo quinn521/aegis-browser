@@ -204,6 +204,17 @@ public final class AccessProxyEntryPublisher: AccessProxyEntryPublishing {
         emit(instance.provision.endpoint)
     }
 
+    /// When the owning app replaces the route source, no waiter may publish its old selection.
+    public func invalidateRouteSelection() {
+        if let flight = inflight {
+            flight.generation.isClosed = true
+            inflight = nil
+            waiters = waiters.filter { $0.value !== flight.generation }
+            flight.task.cancel()
+        }
+        closeCurrentGeneration()
+    }
+
     private func startHealthWatch(generation: Generation) {
         guard let healthCheck else { return }
         healthTask?.cancel()

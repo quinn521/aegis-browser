@@ -84,9 +84,10 @@ IN_PROC_BROWSER_TEST_P(WebpageCaptureCommandBrowserTest,
   const int count = browser()->GetTabStripModel()->count();
   menu.ExecuteCommand(kTranslateInReading, 0);
   ASSERT_TRUE(base::test::RunUntil([&] {
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
     auto* panel = SidePanelUI::From(tab->GetBrowserWindowInterface());
-    if (!panel || panel->GetCurrentEntryId() != SidePanelEntryId::kAegisReading) {
+    const auto expected = PageActionTarget(PageAction::kTranslate, UsePageQuestionPanel());
+    if (!panel || panel->GetCurrentEntryId() != expected) {
       return false;
     }
 #endif
@@ -118,6 +119,50 @@ IN_PROC_BROWSER_TEST_P(WebpageCaptureCommandBrowserTest,
   EXPECT_EQ(1, std::ranges::count(commands, kTranslateInReading));
   EXPECT_EQ(0, std::ranges::count(commands, IDC_CONTENT_CONTEXT_TRANSLATE));
 }
+
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+class ReadingPanelDisabledBrowserTest : public InProcessBrowserTest {
+ public:
+  ReadingPanelDisabledBrowserTest() {
+    EnablePixelOutput();
+    features_.InitAndDisableFeature(aegis::features::kAegisAgent);
+  }
+
+ private:
+  base::test::ScopedFeatureList features_;
+};
+
+IN_PROC_BROWSER_TEST_F(ReadingPanelDisabledBrowserTest, KeepsNativeTranslation) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL("/title1.html")));
+  auto* source = browser()->GetTabStripModel()->GetActiveWebContents();
+  translate::TranslateManager::SetIgnoreMissingKeyForTesting(true);
+  base::ScopedClosureRunner reset(base::BindOnce(
+      &translate::TranslateManager::SetIgnoreMissingKeyForTesting, false));
+  auto* manager =
+      ChromeTranslateClient::FromWebContents(source)->GetTranslateManager();
+  manager->GetLanguageState()->LanguageDetermined("fr", true);
+  ASSERT_TRUE(manager->CanManuallyTranslate());
+  ASSERT_TRUE(content::WaitForRenderFrameReady(source->GetPrimaryMainFrame()));
+
+  AppMenuModel menu(nullptr, browser());
+  menu.Init();
+  EXPECT_FALSE(menu.GetIndexOfCommandId(kTranslateInReading).has_value());
+  EXPECT_FALSE(menu.GetIndexOfCommandId(kReadCurrentPage).has_value());
+  EXPECT_FALSE(menu.IsCommandIdEnabled(kTranslateInReading));
+  EXPECT_TRUE(menu.GetIndexOfCommandId(IDC_SHOW_TRANSLATE).has_value());
+  ContextMenuWaiter context;
+  content::SimulateMouseClickAt(source, 0, blink::WebMouseEvent::Button::kRight,
+                                gfx::Point(40, 40));
+  context.WaitForMenuOpenAndClose();
+  const auto& commands = context.GetCapturedCommandIds();
+  EXPECT_EQ(0, std::ranges::count(commands, kTranslateInReading));
+  EXPECT_EQ(1, std::ranges::count(commands, IDC_CONTENT_CONTEXT_TRANSLATE));
+  TranslateInReading(source);
+  EXPECT_FALSE(source->GetUserData(&PageTranslationRequests()));
+}
+#endif
 
 IN_PROC_BROWSER_TEST_P(WebpageCaptureCommandBrowserTest,
                        InternalPageHasNoPageTranslationCommand) {

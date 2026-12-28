@@ -3,6 +3,7 @@
 
 #include <utility>
 
+#include "base/containers/span.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/values.h"
@@ -89,12 +90,17 @@ std::optional<aegis_access::AccessTestNode> ValidateAccessTestNodeNative(
   return parsed.node == node ? std::move(parsed.node) : std::nullopt;
 }
 
-std::optional<std::string> BuildAccessTestNodeCoreConfiguration(
-    const aegis_access::AccessTestNode& node,
-    const aegis_access::AccessInboundPreferences& preferences,
-    aegis_access::RegisteredProxyTransport selected_transport) {
+std::optional<base::DictValue> BuildAccessCoreConfig(
+    const AccessNodeGroup& group,
+    const AccessInboundPlan& plan) {
   using Protocol = aegis_access::AccessInboundProtocolPreference;
   using Transport = aegis_access::RegisteredProxyTransport;
+  const auto& preferences = plan.preferences;
+  const auto selected_transport = plan.transport;
+  if (group.lanes.size() != 1) {
+    return std::nullopt;
+  }
+  const auto& node = group.lanes.front();
   if (aegis_access::ValidateAccessInboundPreferences(preferences) !=
           aegis_access::AccessInboundPreferenceError::kNone ||
       (selected_transport != Transport::kHttp && selected_transport != Transport::kSocks5) ||
@@ -162,11 +168,21 @@ std::optional<std::string> BuildAccessTestNodeCoreConfiguration(
   auto settings = base::DictValue().Set("vnext", base::ListValue().Append(std::move(server)));
   auto outbound = base::DictValue().Set("protocol", "vless").Set("settings", std::move(settings))
       .Set("streamSettings", std::move(stream));
-  auto configuration = base::DictValue().Set("log", base::DictValue().Set("loglevel", "none"))
+  return base::DictValue().Set("log", base::DictValue().Set("loglevel", "none"))
       .Set("inbounds", base::ListValue().Append(std::move(inbound)))
       .Set("outbounds", base::ListValue().Append(std::move(outbound)));
+}
+
+std::optional<std::string> BuildAccessTestNodeCoreConfiguration(
+    const aegis_access::AccessTestNode& node,
+    const aegis_access::AccessInboundPreferences& preferences,
+    aegis_access::RegisteredProxyTransport selected_transport) {
+  auto configuration =
+      BuildAccessCoreConfig({base::span_from_ref(node)},
+                            {preferences, selected_transport});
   std::string serialized;
-  if (!base::JSONWriter::Write(configuration, &serialized) || serialized.size() > 8192)
+  if (!configuration || !base::JSONWriter::Write(*configuration, &serialized) ||
+      serialized.size() > 8192)
     return std::nullopt;
   return serialized;
 }

@@ -26,6 +26,29 @@
         <div><h1>$i18n{title}</h1>
           <p class="subtitle">$i18n{subtitle}</p></div>
       </header>
+      <section id="account-quota-settings" class="account-quota" hidden>
+        <div id="signedOut" aria-labelledby="directTitle" hidden>
+          <h2 id="directTitle"></h2>
+          <p class="meta" id="directHint"></p>
+          <div class="actions">
+            <button class="primary" id="login" type="button"></button>
+          </div>
+        </div>
+        <div id="summary">
+          <div class="account-row">
+            <h2 id="identity"></h2>
+            <span id="planStatus" role="status"></span>
+          </div>
+          <p class="meta" id="plan" role="status"></p>
+          <dl class="quota-grid" id="quotaRows" hidden>
+            <div class="quota-item"><dt id="usedLabel"></dt><dd id="usedValue">—</dd></div>
+            <div class="quota-item"><dt id="remainingLabel"></dt><dd id="remainingValue">—</dd></div>
+          </dl>
+          <div class="actions account-actions" id="accountActions" hidden>
+            <button id="signOut" type="button"></button>
+          </div>
+        </div>
+      </section>
       <section class="overview" aria-labelledby="overview-title">
         <div class="health">
           <span class="health-dot" id="health-dot" aria-hidden="true"></span>

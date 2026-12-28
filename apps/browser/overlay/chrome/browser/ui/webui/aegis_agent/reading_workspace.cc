@@ -347,31 +347,52 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
       const allowed = el => el && !el.isContentEditable && el.translate &&
         !el.closest('script,style,noscript,textarea,select,option,button,pre,code,svg,math,template,form,[contenteditable],[role=textbox],[aria-hidden=true],[hidden],[inert],.notranslate') &&
         el.checkVisibility({opacityProperty: true, visibilityProperty: true});
-      const items = [], paragraphs = [];
+      // 在原 DOM 上判断是否独占一个块。只传布尔值，不读取被过滤或截断的相邻正文。
+      const standalone = node => {
+        let child = node;
+        for (let depth = 0; depth < 16; ++depth) {
+          const parent = child.parentElement;
+          if (!parent || child.previousSibling || child.nextSibling) return false;
+          // 只认段落、标题和列表项等语义边界。Flex 子项或样式指定的块仍可能只是半句话。
+          if (parent.matches('p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,caption,figcaption,body'))
+            return true;
+          child = parent;
+        }
+        return false;
+      };
+      const items = [], paragraphs = [], readingItems = [];
       let bytes = 0, scanned = 0, limited = false;
       const encoder = new TextEncoder();
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
-        if (++scanned > 30000 || items.length >= 1024) { limited = true; break; }
+        if (++scanned > 30000 || readingItems.length >= 1024) { limited = true; break; }
         const text = node.data.trim();
-        if (!text || !/\p{L}/u.test(text) || !allowed(node.parentElement)) continue;
+        if (!text || !/[\p{L}\p{N}]/u.test(text) || !allowed(node.parentElement)) continue;
         bytes += encoder.encode(text).length + 1;
         if (bytes > 131072 || text.length > 8192) { limited = true; break; }
-        items.push({node, before: node.data, parent: node.parentElement});
+        // 价格、日期等独立数字只供本地阅读，保持翻译预览、授权和回填的索引不变。
+        const item = {node, before: node.data, parent: node.parentElement, after: node.data};
+        readingItems.push(item);
+        if (!/\p{L}/u.test(text)) continue;
+        items.push(item);
         paragraphs.push(text);
       }
-      globalThis.__aegisTranslation = {id, items, allowed, applied: false};
+      const whole = items.map(i => standalone(i.node));
+      const boundariesIntact = () => items.every((item, index) =>
+          !whole[index] || !/\baccessible\b/i.test(item.before) || standalone(item.node));
+      globalThis.__aegisTranslation = {id, items, readingItems, allowed, boundariesIntact, applied: false};
       const sensitive = Boolean(document.querySelector(
         'form,input,textarea,[contenteditable],[role=textbox],iframe,frame'));
-      return {paragraphs, sensitive, limited};
+      return {paragraphs, sensitive, limited, standalone: whole,
+              readingParagraphs: readingItems.map(i => i.before.trim())};
     })(')JS" + id + "')";
   } else if (op == "read") {
     // 只读仍属于该文档且未被网页改写的片段，不重新抓取或发送页面。
     script = R"JS((id => {
       const state = globalThis.__aegisTranslation;
       if (!state?.applied || state.id !== id) return null;
-      const reading = state.items.filter(i => i.node.isConnected && i.node.ownerDocument === document &&
+      const reading = state.readingItems.filter(i => i.node.isConnected && i.node.ownerDocument === document &&
           i.node.parentElement === i.parent && i.node.data === i.after && state.allowed(i.parent))
           .map(i => [i.before.trim(), i.after.trim()]);
       return reading.length ? {reading} : null;
@@ -411,7 +432,7 @@ void AegisReadingWorkspace::PageCommand(const base::DictValue& request,
         delete globalThis.__aegisTranslation;
         return true;
       }
-      if (values.length !== state.items.length ||
+      if (values.length !== state.items.length || !state.boundariesIntact() ||
           state.items.some(i => !current(i) || i.node.data !== i.before || !state.allowed(i.parent))) return false;
       state.items.forEach((i, index) => {
         i.after = i.before.replace(i.before.trim(), () => values[index]);
@@ -447,7 +468,10 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
   }
   auto* paragraphs = result.FindList("paragraphs");
   const bool translated = result.FindBool("translated").value_or(false);
-  if (!translated && (!paragraphs || paragraphs->empty() || paragraphs->size() > 1024)) {
+  auto* reading = result.FindList("readingParagraphs");
+  const bool read_page = draft_.FindBool("readPage").value_or(false);
+  if (!translated && (!paragraphs || paragraphs->size() > 1024 ||
+                      (paragraphs->empty() && (!read_page || !reading || reading->empty())))) {
     Reply(std::move(callback), {}, "page_text_unavailable");
     return;
   }
@@ -461,7 +485,14 @@ void AegisReadingWorkspace::PageResult(Callback callback, base::Value value) {
   if (!translated) {
     std::string text;
     const bool has_forms = result.FindBool("sensitive").value_or(true);
-    bool safe = !has_forms;
+    bool safe = !has_forms && !paragraphs->empty();
+    if (auto* standalone = result.FindList("standalone");
+        standalone && standalone->size() == paragraphs->size()) {
+      state.Set("standalone", std::move(*standalone));
+    }
+    if (read_page && reading) {
+      state.Set("readingParagraphs", std::move(*reading));
+    }
     for (const auto& line : *paragraphs) {
       if (!line.is_string() || line.GetString().empty() ||
           line.GetString().size() > kMaxText ||

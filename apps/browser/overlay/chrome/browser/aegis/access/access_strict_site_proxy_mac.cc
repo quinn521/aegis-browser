@@ -7,6 +7,7 @@
 #include "chrome/browser/aegis/access/access_site_intent.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/aegis/pref_names.h"
+#include "components/aegis_access/site_proxy_rule_group.h"
 #include "components/prefs/pref_service.h"
 #include "net/base/schemeful_site.h"
 #include "url/gurl.h"
@@ -41,8 +42,21 @@ std::optional<std::string> StrictSiteProxyGroupForUrl(
     return std::nullopt;
   }
   // 损坏的绑定仍受保护，找不到对应的运行节点时请求会被拒绝。
-  const std::string* group = value->GetIfString();
-  return group && !group->empty() ? *group : "invalid-strict-site-binding";
+  if (const std::string* legacy_group = value->GetIfString()) {
+    return legacy_group->empty() ? kInvalidStrictSiteBinding : *legacy_group;
+  }
+  if (const auto* binding = value->GetIfDict()) {
+    const std::string* group = binding->FindString("group");
+    const auto version = binding->FindInt("contract_version");
+    const std::string* core_id = binding->FindString("core_id");
+    if (group && !group->empty() && version && *version > 0 && core_id &&
+        aegis_access::EvaluateSiteBindingCompatibility(
+            static_cast<uint32_t>(*version), *core_id) ==
+            aegis_access::SiteBindingCompatibility::kCompatible) {
+      return *group;
+    }
+  }
+  return kInvalidStrictSiteBinding;
 }
 
 bool StrictSiteProxyMayOwnSite(content::BrowserContext* context,

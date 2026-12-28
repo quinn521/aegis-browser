@@ -13,16 +13,16 @@ spec.loader.exec_module(action)
 sha, tree = action.source()
 run_id, attempt = int(os.environ['GITHUB_RUN_ID']), int(os.environ['GITHUB_RUN_ATTEMPT'])
 kind = os.environ['IMPORT_KIND']
-if kind not in {'draft', 'store', 'new-upload'}:
+if kind not in {'draft', 'store', 'new-upload', 'tag-distribute'}:
     raise ValueError('Unknown restore route')
-producer = 'ios-package' if kind in {'draft', 'new-upload'} else 'import'
+producer = 'upload-new' if kind == 'tag-distribute' else 'ios-package' if kind in {'draft', 'new-upload'} else 'import'
 run = action.api(f'actions/runs/{run_id}')
 allowed = action.transport.PACKAGE_WORKFLOWS if kind in {'draft', 'new-upload'} else {'.github/workflows/ios-delivery.yml', '.github/workflows/ios-delivery-full.yml', '.github/workflows/ios-testflight.yml'}
 if run['head_sha'] != sha or run['run_attempt'] != attempt or run['repository']['full_name'] != os.environ['GITHUB_REPOSITORY'] or run['path'] not in allowed:
     raise ValueError('Current artifact producer source/workflow changed')
 jobs = action.api(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')
 rows = [j for j in jobs['jobs'] if j['name'] == producer or j['name'].endswith(' / '+producer)]
-if jobs['total_count'] > 100 or len(rows) != 1 or rows[0]['status'] != 'completed' or rows[0]['conclusion'] != 'success' or rows[0]['head_sha'] != sha or rows[0].get('run_id') != run_id or rows[0].get('run_attempt') != attempt:
+if jobs['total_count'] != len(jobs['jobs']) or jobs['total_count'] > 100 or len(rows) != 1 or rows[0]['status'] != 'completed' or rows[0]['conclusion'] != 'success' or rows[0]['head_sha'] != sha or rows[0].get('run_id') != run_id or rows[0].get('run_attempt') != attempt:
     raise ValueError('Artifact producer job is not completed successfully at this exact source')
 with tempfile.TemporaryDirectory(prefix='ios-restore-') as tmp:
     staged = Path(tmp)/'package'
@@ -34,7 +34,18 @@ with tempfile.TemporaryDirectory(prefix='ios-restore-') as tmp:
     expected = int(os.environ['PACKAGE_RUN_ID'])
     if origin['runId'] != expected or origin['repository'] != os.environ['GITHUB_REPOSITORY'] or origin['sourceSha'] != sha or origin['sourceTree'] != tree or origin['manifestSha256'] != os.environ['RELEASE_MANIFEST_SHA256']:
         raise ValueError('Package origin mismatch')
-    if kind in {'draft', 'new-upload'}:
+    if kind == 'tag-distribute':
+        result = json.loads((staged/'apple-upload-result.json').read_text())
+        if (attempt != 1 or run.get('id') != run_id or run.get('event') != 'push'
+                or run.get('path') != '.github/workflows/ios-delivery.yml'
+                or run.get('head_branch') != os.environ['RELEASE_TAG']
+                or run.get('head_repository', {}).get('full_name') != os.environ['GITHUB_REPOSITORY']
+                or os.environ['RELEASE_STAGE'] != 'distribute'
+                or result.get('intent', {}).get('operation') != 'apple-upload'
+                or result.get('result', {}).get('status') != 'uploaded_processing_unverified'
+                or any(staged.glob('ios-distribute-*.json'))):
+            raise ValueError('Distribution requires the exact successful tag upload')
+    if kind in {'draft', 'new-upload', 'tag-distribute'}:
         if expected != run_id or origin['attempt'] != attempt or origin['runIdLocal'] != os.environ['RELEASE_RUN_ID']:
             raise ValueError('Draft origin differs from this package job')
     else:

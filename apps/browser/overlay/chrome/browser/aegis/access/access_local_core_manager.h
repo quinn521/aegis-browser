@@ -57,6 +57,12 @@ std::optional<AccessLocalCoreInput> ResolveAccessInternalTestCoreInput(
 // Same build and launch-option admission as ResolveAccessInternalTestCoreInput,
 // without generating a canary marker or reading any file.
 bool CanResolveAccessInternalTestCoreInput();
+// Lexical resolution for portal account acceleration on DEV/Alpha/Beta:
+// selects the packaged Framework AegisAccessCore/core-manifest.json (or
+// --aegis-access-dev-core-manifest on non-official dev/test builds). Fails
+// closed on Release/Stable. Blocking O_NOFOLLOW + SHA-256 verification runs on
+// AccessLocalCoreManager's worker thread.
+std::optional<base::FilePath> ResolveAccessAccountCoreManifestMac();
 #endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 // Display-only anonymous label. Call on a blocking sequence.

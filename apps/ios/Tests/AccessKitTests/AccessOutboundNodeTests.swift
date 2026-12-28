@@ -53,6 +53,66 @@ final class AccessOutboundNodeTests: XCTestCase {
         XCTAssertFalse(old.isWireIdentical(to: different))
     }
 
+    func testPortalTieredHysteria2AndVLESSXHTTPTLSConfigsStartInEmbeddedXrayCore() async throws {
+        let catalogJSON = """
+        {"data":{"items":[
+          {
+            "id":"us-hy2",
+            "protocol":"hysteria2",
+            "transport":"hysteria",
+            "security":"tls",
+            "host":"hy2.example.com",
+            "port":8443,
+            "password":"hy2-secret-password",
+            "server_name":"hy2.example.com",
+            "up_mbps":50,
+            "down_mbps":200
+          },
+          {
+            "id":"us-xhttp-cf",
+            "protocol":"vless",
+            "transport":"xhttp",
+            "security":"tls",
+            "host":"cf.example.com",
+            "port":443,
+            "uuid":"aa000000-0000-4000-8000-000000000001",
+            "server_name":"cf.example.com",
+            "xhttp_path":"/xhttp-cdn",
+            "xhttp_host":"cf.example.com",
+            "xhttp_mode":"auto",
+            "fingerprint":"chrome"
+          }
+        ]}}
+        """
+        let nodes = try AccessLinkProxyCatalogParser.parse(data: Data(catalogJSON.utf8))
+        XCTAssertEqual(nodes.count, 2)
+        XCTAssertEqual(nodes[0].tier, .udpBoost)
+        XCTAssertEqual(nodes[1].tier, .cdnFallback)
+
+        let core = try AccessGoEmbeddedCore()
+        for managed in nodes {
+            let outboundNode = managed.outboundNode
+            let data = try AccessOutboundConfigRegistry.embeddedInstanceJSONData(for: outboundNode)
+            var document = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            var outbounds = try XCTUnwrap(document["outbounds"] as? [[String: Any]])
+            XCTAssertEqual(outbounds.count, 1)
+            var stream = try XCTUnwrap(outbounds[0]["streamSettings"] as? [String: Any])
+            var tls = try XCTUnwrap(stream["tlsSettings"] as? [String: Any])
+            XCTAssertEqual(tls["useSystemCA"] as? Bool, true)
+
+            try await core.start(configData: data)
+            XCTAssertTrue(core.isRunning)
+            let stopped = await core.stopAndConfirm()
+            XCTAssertTrue(stopped)
+
+            tls["allowInsecure"] = true
+            stream["tlsSettings"] = tls
+            outbounds[0]["streamSettings"] = stream
+            document["outbounds"] = outbounds
+            XCTAssertThrowsError(try AccessOutboundConfigRegistry.assertFailClosed(document, profile: outboundNode.profileKey))
+        }
+    }
+
     func testSharedShareLinksPreserveLegacyConfigBytesAndAdmission() throws {
         for fixture in try fixtures() {
             let key = try XCTUnwrap(AccessOutboundProfileKey(profileName: fixture.profileKey))

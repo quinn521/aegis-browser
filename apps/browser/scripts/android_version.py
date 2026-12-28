@@ -20,7 +20,10 @@ def coordinates(product):
 
 def read_product(browser):
     path = Path(browser) / 'args/android-delivery-version.json'
-    metadata = json.loads(path.read_text())
+    return product_from_metadata(json.loads(path.read_text(encoding='utf-8')))
+
+
+def product_from_metadata(metadata):
     if not isinstance(metadata, dict) or set(metadata) != {'productVersion'}:
         raise ValueError('Expected productVersion in android-delivery-version.json')
     product = metadata['productVersion']

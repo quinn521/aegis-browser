@@ -54,7 +54,7 @@ test('Android 阅读库展示来源不自动提取，切换当前页后只采集
   const script = ts.transpileModule(code, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
   const Reader = runInContext(script + '\nReadingWorkspace;', dom.getInternalVMContext(), {filename: reader});
   const calls = [];
-  const r = Object.assign(Object.create(Reader.prototype), {run: cmd => calls.push(cmd)});
+  const r = Object.assign(Object.create(Reader.prototype), {dirty: new Set(), run: cmd => calls.push(cmd)});
   const find = key => w.document.querySelector('#reading-' + key);
   r.library();
   assert.equal(find('library-actions').querySelector('button').disabled, true);
@@ -215,8 +215,11 @@ test('Android 临时阅读批注可取消退出，只主动保存一次，空库
   const record = {id: 'record1', title: '博物馆', kind: 'web', url: 'https://example.invalid/',
     text: 'Open', paragraphs: ['Open'], translation: ['开放'], archived: false, note: '', quote: ''};
   const r = new Reader({handler: {readingCommand: async cmd => {
-    const {op, note} = JSON.parse(cmd);
+    const {op, note, page} = JSON.parse(cmd);
     calls.push(op);
+    if (op === 'split') return {error: 'split_unavailable'};
+    if (page === 0) return {error: 'tabs_changed'};
+    if (op === 'update') return {result: JSON.stringify({records: [{...record, note}]})};
     const state = op === 'save' ? {records: [{...record, note}]} : {draft: record};
     return {result: JSON.stringify(state)};
   }}});
@@ -240,10 +243,49 @@ test('Android 临时阅读批注可取消退出，只主动保存一次，空库
   find('discard').querySelector('button').click();
   assert.equal(note.value, '需要地图');
   const save = find('draft').querySelector('button.primary');
+  r.library({id: 7, title: record.title, url: record.url});
+  const open = find('library-actions').querySelectorAll('button')[1];
+  open.click();
+  assert.equal(w.location.hash, '');
+  find('discard').querySelector('button').click();
+  assert.equal(note.value, '需要地图');
   save.click();
+  assert.ok([...find('draft').querySelectorAll('textarea')].every(field => field.disabled));
   save.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ['capture', 'save']);
   assert.equal(find('records').querySelectorAll('.reading-entry').length, 1);
   assert.match(find('draft').textContent, /已保存到阅读库/);
+  assert.equal(note.disabled, false);
+  note.value = '另一个草稿';
+  note.dispatchEvent(new w.Event('input'));
+  assert.ok(await r.run({op: 'update', id: record.id, note: '需要地图', archived: true}));
+  assert.equal(w.document.title, 'AegisReadingDirty');
+  for (const request of [{op: 'split'}, {op: 'capture', page: 0}]) {
+    const before = calls.length;
+    await r.run(request);
+    assert.equal(calls.length, before);
+    find('discard').querySelectorAll('button')[1].click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.at(-1), request.op);
+    assert.equal(w.document.title, 'AegisReadingDirty');
+    assert.equal(note.value, '另一个草稿');
+  }
+  const entry = find('records').querySelector('details');
+  entry.open = true;
+  entry.dispatchEvent(new w.Event('toggle'));
+  const savedNote = () => find('records').querySelectorAll('textarea')[1];
+  savedNote().value = '放弃的批注';
+  savedNote().dispatchEvent(new w.Event('input'));
+  await r.run({op: 'capture'});
+  find('discard').querySelectorAll('button')[1].click();
+  await new Promise(resolve => setImmediate(resolve));
+  r.renderRecords();
+  assert.equal(savedNote().value, '需要地图');
+  assert.equal(w.document.title, 'AegisReadingClean');
+  savedNote().dispatchEvent(new w.Event('input'));
+  open.click();
+  assert.equal(w.location.hash, '');
+  find('discard').querySelectorAll('button')[1].click();
+  assert.equal(w.location.hash, '#open-file');
 });

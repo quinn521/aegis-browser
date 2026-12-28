@@ -14,6 +14,8 @@ interface ReadingRecord {
 interface ReadingState {
   method?: string; translated?: boolean; limited?: boolean;
   reading?: Array<[string, string]>;
+  readingParagraphs?: string[];
+  standalone?: boolean[];
   aiBlocked?: 'forms'|'protected'|'length'|'settings';
   records?: ReadingRecord[]; revision?: string;
   tabsTruncated?: boolean;
@@ -91,20 +93,42 @@ function clarifyChildAge(source: string, text: string): string {
 // 仅处理线下导览中的明确设施名。文件、网络和否定语境沿用原译。
 function clarifyAccessibleRoute(source: string, translated: string): string {
   if (!/\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i.test(source) ||
-      /\b(?:no|not|never|without|except|server|network|online|website|download|file|login)\b|n['’]t\b/i.test(source)) {
+      /\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|web|websites?|downloads?|files?|login|https?|www|pdf|links?|urls?)\b|n['’]t\b/i.test(source)) {
     return translated;
   }
-  if (/\baccessible route maps?\b/i.test(source)) {
-    translated = translated.replace(/可(?:访问|进入)的?路线图/g, '无障碍路线图');
-  }
-  if (/\baccessible exits?\b/i.test(source)) {
-    translated = translated.replace(/可(?:访问|进入)的?出口/g, '无障碍出口');
-  }
+  // 场馆中的通行权限不代表无障碍设施。英文限定语也可能出现在设施名之后。
+  if (/\b(?:permissions?|badges?|accounts?|members?(?:hip)?|staff|authori[sz]\w*|credentials?|holders?|pass(?:es)?|restricted|only|eligible|depending|if|unless)\b/i.test(source) ||
+      /权限|權限|门禁|門禁|凭证|憑證|会员|會員|持卡|受限/u.test(translated)) return translated;
+  // 修饰词只约束紧随其后的设施。多个原文或译文候选无法一一对应时保留原译。
+  const eligible = (phrase: RegExp, candidate: RegExp) => {
+    const matches = [...source.matchAll(phrase)];
+    const match = matches[0];
+    if (!match || matches.length !== 1) return false;
+    // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
+    const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
+    // 不能丢弃分号、句号之后的资格解释。
+    const tail = source.slice((match.index ?? 0) + match[0].length).trim().replace(/[.!?]$/, '');
+    const guide =
+        /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
+        /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
+        /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
+    const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
+    if (!guide || !location.test(tail) || !/[.!?]$/.test(source.trim())) return false;
+    const targets = [...translated.matchAll(candidate)];
+    return targets.length === 1 && !/(?:[不未无無非]|无法|無法)$/u.test(
+        translated.slice(0, targets[0]!.index).trimEnd().slice(-2));
+  };
+  const maps = /可(?:访问|进入)的?路线图/g;
+  const exits = /可(?:访问|进入)的?出口/g;
+  if (eligible(/\baccessible route maps?\b/gi, maps)) translated = translated.replace(maps, '无障碍路线图');
+  if (eligible(/\baccessible exits?\b/gi, exits)) translated = translated.replace(exits, '无障碍出口');
   return translated;
 }
 
-function localTranslation(direction: string, source: string, text: string): string {
-  return direction === 'en-zh' ? clarifyAccessibleRoute(source, clarifyChildAge(source, text)) : text;
+function localTranslation(direction: string, source: string, text: string, complete: boolean): string {
+  if (direction !== 'en-zh') return text;
+  const age = clarifyChildAge(source, text);
+  return complete ? clarifyAccessibleRoute(source, age) : age;
 }
 
 export class ReadingWorkspace {
@@ -254,7 +278,8 @@ export class ReadingWorkspace {
   }
 
   // 单次输入沿用阅读语言包的上限。所有批次完成且文档仍匹配才一起应用。
-  private async translateNodes(lines: string[], direction: string, status: HTMLElement) {
+  private async translateNodes(lines: string[], direction: string, status: HTMLElement,
+                               standalone?: boolean[]) {
     const result: string[] = [];
     const encoder = new TextEncoder();
     while (result.length < lines.length) {
@@ -269,8 +294,15 @@ export class ReadingWorkspace {
       const batch = await this.pageLocal.run({op: 'translate', direction, paragraphs},
           progress => { this.localProgress(status, progress); });
       if (batch.translations?.length !== paragraphs.length) throw Error('invalid_result');
-      result.push(...batch.translations.map((text, index) =>
-          localTranslation(direction, paragraphs.at(index) ?? '', text)));
+      // 内联标签会拆开通行条件。按整页位置判断句界，批次边界并不代表句末。
+      const offset = result.length;
+      const ended = (i: number) => /[.!?。！？]\s*$/u.test(lines[i] ?? '');
+      result.push(...batch.translations.map((text, index) => {
+        const i = offset + index;
+        const complete = standalone?.[i] === true &&
+            (i === 0 || ended(i - 1)) && (i === lines.length - 1 || ended(i));
+        return localTranslation(direction, lines[i] ?? '', text, complete);
+      }));
     }
     return result;
   }
@@ -496,7 +528,7 @@ export class ReadingWorkspace {
           }
           awaitingModel = method === 'model';
           let translation = method === 'local' ?
-              await this.translateNodes(record.paragraphs, direction.value, status) :
+              await this.translateNodes(record.paragraphs, direction.value, status, state.standalone) :
               (await this.pageCommand({op: 'translate', id, language: target.value,
                 destination: state.destination, model: state.model})).draft?.translation;
           awaitingModel = false;
@@ -543,9 +575,10 @@ export class ReadingWorkspace {
         const article = node('article');
         article.dir = 'auto';
         article.tabIndex = 0;
-        article.append(...record.paragraphs.map(line => node('p', line)));
+        article.append(...(state.readingParagraphs ?? record.paragraphs).map(line => node('p', line)));
         const translate = node('button', translatedTitle || '');
         translate.onclick = () => { void showOptions(); };
+        translate.disabled = !record.paragraphs.length;
         choices.replaceChildren(translate, article);
         status.textContent = packText('临时阅读 · 未保存', 'Temporary reading · not saved', '暫時閱讀 · 未儲存');
         article.focus();
@@ -876,7 +909,8 @@ export class ReadingWorkspace {
           this.localBusy = false;
           const ok = await this.run({op: 'translate_local', id: record.id, draft, language: result.language,
             translation: result.translations.map((line: string, i: number) =>
-                localTranslation(direction.value, record.paragraphs.at(i) ?? '', line)),
+                // 保存的阅读记录没有原网页的节点边界，不能推断无障碍设施。
+                localTranslation(direction.value, record.paragraphs.at(i) ?? '', line, false)),
             quote: quote.value, note: note.value, group: group.value});
           if (!ok) status.textContent = element('status').textContent;
         } catch (error) {

@@ -152,13 +152,15 @@ struct FileReaderWebView: UIViewRepresentable {
                         document.getElementById('filename')?.setAttribute('hidden', '');
                         globalThis.AegisFiles.setLocale(locale);
                         globalThis.AegisFiles.installWorkerSource(worker);
-                        await globalThis.AegisFiles.openBase64(name, encoded);
+                        await globalThis.AegisFiles.openBase64(name, encoded, locale);
                         return true;
                         """,
                         arguments: ["name": item.url.lastPathComponent, "encoded": encoded, "worker": worker,
                                     "locale": AegisLocalization.current.dialect], in: nil, contentWorld: .page)
                 } catch {
-                    if !Task.isCancelled { self?.failed(error.localizedDescription) }
+                    if !Task.isCancelled {
+                        self?.failed((error as? FilePreviewItem.Failure ?? .failed).localizedDescription)
+                    }
                 }
             }
         }
@@ -183,7 +185,7 @@ struct FileReaderWebView: UIViewRepresentable {
             return (bytes.base64EncodedString(), worker.joined(separator: "\n;\n"))
         }
         func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            failed(error.localizedDescription)
+            failed(FilePreviewItem.Failure.failed.localizedDescription)
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             failed(FilePreviewItem.Failure.failed.localizedDescription)

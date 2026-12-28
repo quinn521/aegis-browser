@@ -39,7 +39,7 @@ extension ReadingTranslation {
     }
 
     public static func validatedSegments(_ segments: [String], count: Int) throws -> [String] {
-        guard count > 0, segments.count == count, segments.reduce(0, { $0 + $1.count }) <= 48_000,
+        guard count > 0, segments.count == count, segments.joined(separator: "\n").count <= 48_000,
               segments.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
         else { throw ModelClientError.invalidResponse }
         return segments
@@ -76,7 +76,8 @@ public enum GooglePageTranslation {
         return try ReadingTranslation.validatedSegments(reply.data.translations.map(\.translatedText), count: count)
     }
 
-    public static func translate(_ segments: [String], target: String, key: String) async throws -> [String] {
+    public static func translate(_ segments: [String], target: String, key: String,
+                                 beforeSend: (@MainActor @Sendable () throws -> Void)? = nil) async throws -> [String] {
         let request = try request(segments, target: target, key: key)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
@@ -84,6 +85,8 @@ public enum GooglePageTranslation {
         configuration.urlCache = nil
         let session = URLSession(configuration: configuration, delegate: ModelRedirectGuard(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
+        try await beforeSend?()
+        try Task.checkCancellation()
         let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ModelClientError.invalidResponse }
         return try decode(data, count: segments.count)

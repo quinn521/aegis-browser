@@ -96,8 +96,15 @@ bool AccessRouteRegistry::Install(uint64_t sequence, Snapshot snapshot) {
     const auto binding = ListenerBinding(snapshot, group);
     const auto credentials = LocalCredentials(route);
     const auto& proxy = route->proxy_chain().GetProxyServer(0);
-    const bool fixed_https = proxy.is_https() && !binding && !credentials &&
-        net::FixedHttpsProxyGroup(proxy.host_port_pair().host(), proxy.host_port_pair().port()) == group;
+    const bool fixed_https =
+#if defined(OFFICIAL_BUILD)
+        false;
+#else
+        aegis_access::ChannelAllowsFixedHttpsProxy(owner_.channel) &&
+        proxy.is_https() && !binding && !credentials &&
+        net::FixedHttpsProxyGroup(proxy.host_port_pair().host(),
+                                  proxy.host_port_pair().port()) == group;
+#endif
     const bool no_auth = !proxy.is_https() && binding &&
         aegis_access::IsValidAccessPreparedListenerBinding(*binding) && !credentials;
     const bool legacy_http = !binding && route->proxy_chain().GetProxyServer(0).is_http() &&

@@ -1,5 +1,5 @@
 /* 连接状态属于代理页；页头、卡片、下拉框和登录操作使用共享设置组件。 */
-[hidden], #plan:empty, #planStatus:empty, #proxyState:empty { display: none; }
+[hidden], #plan:empty, #planStatus:empty, #proxyState:empty, #accelState:empty { display: none; }
 .proxy-card > section { padding: 0; margin: 0; border: 0; background: transparent; }
 /* 仅在相邻的可见分组间留白。 */
 .proxy-card > section:not([hidden]) + section:not([hidden]) { margin-top: 16px; }
@@ -18,17 +18,106 @@
   color: light-dark(#087154,#7ae0bb);
 }
 #plan { margin-top: 8px; color: var(--settings-muted); }
+.quota-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--settings-soft);
+}
+.quota-item { margin: 0; }
+.quota-item dt { font-size: 12px; color: var(--settings-muted); }
+.quota-item dd { margin: 4px 0 0; font-size: 15px; font-weight: 600; }
+.account-actions { margin-top: 14px; }
 .controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; }
+.controls.single-column { grid-template-columns: minmax(0, 1fr); }
+.auto-controls { margin-top: 16px; display: grid; gap: 12px; }
+.region-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.region-row > label { flex: 1; min-width: 220px; }
+.accel-meta { margin: 0; font-size: 13px; color: var(--settings-muted); }
+.rule-sources { display: grid; gap: 10px; margin-top: 4px; }
+.rule-source-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--settings-soft);
+}
+.rule-source-card.stacked {
+  display: grid;
+  align-items: stretch;
+  justify-content: stretch;
+  gap: 12px;
+}
+.rule-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.rule-scope-box {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.1));
+}
+.rule-scope-select { font-size: 13px; }
+.rule-category-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 8px 12px;
+}
+.rule-cat-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.rule-custom-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.file-action { cursor: pointer; display: inline-flex; align-items: center; }
+.rule-error {
+  margin: 0;
+  font-size: 12px;
+  color: light-dark(#b33130, #ffb1aa);
+}
+.rule-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 220px;
+  font-weight: 500;
+}
+.rule-toggle-row > span { flex: 1; min-width: 0; }
+.rule-toggle-row small {
+  display: block;
+  margin-top: 4px;
+  font-weight: 400;
+  color: var(--settings-muted);
+}
 label { display: grid; gap: 8px; min-width: 0; font-weight: 600; }
 .connection { margin-top: 18px; justify-content: space-between; }
-#proxyHint, #proxyState { color: var(--settings-muted); font-size: 13px; }
-#proxyState[data-state="ready"] {
+#proxyHint, #proxyState, #accelState, .accel-hint { color: var(--settings-muted); font-size: 13px; }
+.accel-hint { margin: 10px 0 0; }
+#proxyState[data-state="ready"], #accelState[data-state="ready"] {
   color: light-dark(#087154,#7ae0bb);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-#proxyState::before {
+#proxyState::before, #accelState::before {
   content: "";
   display: inline-block;
   margin-inline-end: 9px;
@@ -38,8 +127,8 @@ label { display: grid; gap: 8px; min-width: 0; font-weight: 600; }
   border-radius: 50%;
   background: currentColor;
 }
-#proxyState[data-state="connecting"] { color: var(--settings-accent); }
-#proxyState[data-state="error"] { color: light-dark(#b33130,#ffb1aa); }
+#proxyState[data-state="connecting"], #accelState[data-state="connecting"] { color: var(--settings-accent); }
+#proxyState[data-state="error"], #accelState[data-state="error"] { color: light-dark(#b33130,#ffb1aa); }
 @media (max-width: 470px) {
   .controls { grid-template-columns: minmax(0, 1fr); }
 }

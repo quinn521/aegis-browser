@@ -3913,7 +3913,8 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
 
     case aegis::kTranslateInReading:
       return navigation_allowed && GetBrowser() &&
-             aegis::CanTranslateInReading(source_web_contents_);
+             aegis::PageActionWindow(source_web_contents_,
+                                      aegis::PageAction::kTranslate);
     case IDC_CONTENT_CONTEXT_TRANSLATE:
       return navigation_allowed && IsTranslateEnabled();
 

@@ -4,6 +4,7 @@ import WebKit
 /// 原文与节点的对应关系仅保存在当前文档的独立脚本环境里。
 public struct PageTranslation: Sendable {
     public let segments: [String]
+    public let standalone: [Bool]
     fileprivate let id: String
     fileprivate let tab: UUID
     fileprivate let url: URL
@@ -27,6 +28,19 @@ public struct PageTranslation: Sendable {
         return true;
     };
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    // 在原 DOM 上判断是否独占一个块。只传布尔值，不读取被过滤或截断的相邻正文。
+    const standalone = node => {
+      let child = node;
+      for (let depth = 0; depth < 16; ++depth) {
+        const parent = child.parentElement;
+        if (!parent || child.previousSibling || child.nextSibling) return false;
+        // 只认段落、标题和列表项等语义边界。Flex 子项或样式指定的块仍可能只是半句话。
+        if (parent.matches('p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,caption,figcaption,body'))
+          return true;
+        child = parent;
+      }
+      return false;
+    };
     const segments = [], rows = [];
     let length = 0, node;
     while ((node = walker.nextNode())) {
@@ -39,20 +53,26 @@ public struct PageTranslation: Sendable {
         rows.push({node, parent:node.parentElement, original});
     }
     if (!rows.length) return {segments:[]};
-    const intact = row => row.node.isConnected && row.node.ownerDocument === document &&
-        row.node.parentElement === row.parent && readable(row.parent);
+    const attached = row => row.node.isConnected && row.node.ownerDocument === document &&
+        row.node.parentElement === row.parent;
+    const intact = row => attached(row) && readable(row.parent);
     const restore = () => {
         for (const row of rows) {
-            if (intact(row) && row.node.data === row.translated) row.node.data = row.original;
+            if (attached(row) && row.node.data === row.translated && document.designMode !== 'on' &&
+                !row.parent.isContentEditable && !row.parent.closest('\#(PageSnapshot.protectedElements),code,pre')) {
+                row.node.data = row.original;
+            }
         }
         delete globalThis.originalAt;
         delete globalThis.readTranslation;
         delete globalThis.restorePage;
         removeEventListener('pagehide', restore);
     };
+    const whole = rows.map(row => standalone(row.node));
     globalThis.pageDraft = {id, run(translations, language) {
         if (location.href !== expectedURL || sensitive() ||
-            rows.some(row => !intact(row) || row.node.data !== row.original)) return false;
+            rows.some((row, index) => !intact(row) || row.node.data !== row.original ||
+                (whole[index] && /\baccessible\b/i.test(row.original) && !standalone(row.node)))) return false;
         if (!translations) return true;
         if (translations.length !== rows.length) return false;
         rows.forEach((row, index) => {
@@ -81,7 +101,7 @@ public struct PageTranslation: Sendable {
         addEventListener('pagehide', restore, {once:true});
         return true;
     }};
-    return {segments};
+    return {segments, standalone: whole};
     """#
 }
 
@@ -99,7 +119,9 @@ extension BrowserTab {
         guard result["sensitive"] == nil else { throw PageSnapshotError.sensitive }
         guard result["tooLarge"] == nil else { throw PageSnapshotError.tooLarge }
         guard let segments = result["segments"] as? [String], !segments.isEmpty else { throw PageSnapshotError.unavailable }
-        return PageTranslation(segments: segments, id: id, tab: instanceID, url: url, epoch: epoch, generation: generation)
+        let standalone = result["standalone"] as? [Bool] ?? []
+        return PageTranslation(segments: segments, standalone: standalone.count == segments.count ? standalone : [],
+                               id: id, tab: instanceID, url: url, epoch: epoch, generation: generation)
     }
 
     /// 发送前和写回前都重新核对。仅修改原文本节点，模型输出永远不作为 HTML 或脚本执行。

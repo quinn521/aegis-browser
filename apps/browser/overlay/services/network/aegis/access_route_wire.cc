@@ -88,9 +88,16 @@ std::optional<DecodedAccessRouteSnapshot> DecodeAccessRouteSnapshot(
     const bool fixed_https = endpoint->transport == mojom::AegisAccessProxyTransport::kHttps;
     if (!endpoint->port) return std::nullopt;
     if (fixed_https) {
-      if (endpoint->credentials || endpoint->listener_binding ||
+#if defined(OFFICIAL_BUILD)
+      return std::nullopt;
+#else
+      if (!aegis_access::ChannelAllowsFixedHttpsProxy(owner.channel) ||
+          endpoint->credentials || endpoint->listener_binding ||
           net::FixedHttpsProxyGroup(endpoint->canonical_host, endpoint->port) !=
-              endpoint->proxy_group_id) return std::nullopt;
+              endpoint->proxy_group_id) {
+        return std::nullopt;
+      }
+#endif
     } else if (!address.AssignFromIPLiteral(endpoint->canonical_host) ||
                !address.IsLoopback() || address.ToString() != endpoint->canonical_host) {
       return std::nullopt;

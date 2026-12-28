@@ -1,0 +1,35 @@
+From fd1b2fee2dee96ad82a93c35ef2fee82c2ab9826 Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Sun, 27 Dec 2026 16:57:13 +0800
+Subject: [PATCH] Preserve ambiguous access statements and count traditional
+ Chinese exit variants
+
+---
+ chrome/browser/ui/webui/aegis_agent/reading_workspace.cc | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+index 571ca74e8cf50b9635d062394ac3d3cb7033e98e..ef4c6d2b35b333b024c4f7f131a2572d63d64017 100644
+--- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
++++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+@@ -131,7 +131,7 @@ constexpr char kPageText[] = R"js((id => {
+     // 分别核对路线图和出口。只有单个、非否定的候选译词可以被替换。
+     const eligible = (noun, translation) => {
+       const phrase = String.raw`\baccessible ${noun}\b`;
+-      const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|openly|remotely|privately)\s+)`;
++      const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)(?:(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:freely|publicly|digitally|anonymously|openly|remotely|privately|directly|easily|readily|securely|universally|electronically|independently|legally|globally))*\s+)`;
+       return new RegExp(phrase, 'i').test(source) &&
+           !new RegExp(modifier + phrase, 'i').test(source) &&
+           text.match(translation)?.length === 1 &&
+@@ -140,7 +140,7 @@ constexpr char kPageText[] = R"js((id => {
+     if (eligible('route maps?', /可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu))
+       text = text.replace(/可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu,
+                           target === 'zh-TW' ? '無障礙路線圖' : '无障碍路线图');
+-    if (eligible('exits?', /可(?:进入|進入|访问|訪問)的?出口/gu))
++    if (eligible('exits?', /可(?:进入|進入|访问|訪問|存取)的?出口/gu))
+       text = text.replace(/可(?:进入|進入|访问|訪問)的?出口/gu,
+                           target === 'zh-TW' ? '無障礙出口' : '无障碍出口');
+     return text;
+-- 
+2.54.0 (Apple Git-157)
+

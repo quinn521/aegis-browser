@@ -1,0 +1,134 @@
+From 767fb33d42c59ea20aa7b4bcb94817cd46a6a413 Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:40:43 +0800
+Subject: [PATCH] Keep numeric rows in Android reading and preserve access
+ conditions
+
+---
+ .../ui/webui/aegis_agent/reading_workspace.cc | 73 +++++++++++++++----
+ 1 file changed, 58 insertions(+), 15 deletions(-)
+
+diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+index ef4c6d2b35b333b024c4f7f131a2572d63d64017..86fdd830a9bd200d278f673ee35526e4604b542b 100644
+--- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
++++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+@@ -90,19 +90,34 @@ constexpr char kPageText[] = R"js((id => {
+   };
+   const href = location.href;
+   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+-  const rows = [];
++  // 在原 DOM 上判断是否独占一个块。只传布尔值，不读取被过滤或截断的相邻正文。
++  const standalone = node => {
++    let child = node;
++    for (let depth = 0; depth < 16; ++depth) {
++      const parent = child.parentElement;
++      if (!parent || child.previousSibling || child.nextSibling) return false;
++      // 只认段落、标题和列表项等语义边界。Flex 子项或样式指定的块仍可能只是半句话。
++      if (parent.matches('p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,caption,figcaption,body'))
++        return true;
++      child = parent;
++    }
++    return false;
++  };
++  const readingRows = [];
+   const bytes = new TextEncoder();
+   let budget = 32768;
+-  for (let count = 0; count < 8000 && rows.length < 128; ++count) {
++  for (let count = 0; count < 8000 && readingRows.length < 128; ++count) {
+     const node = walker.nextNode();
+     if (!node) break;
+-    if (node.length > 32768 || !/\p{L}/u.test(node.data) || !canRead(node)) continue;
++    if (node.length > 32768 || !/[\p{L}\p{N}]/u.test(node.data) || !canRead(node)) continue;
+     const text = node.data.trim().replace(/\s+/g, ' ');
+     const cost = bytes.encode(text).length + 1;
+     if (cost > budget) break;
+     budget -= cost;
+-    rows.push({node, parent: node.parentNode, original: node.data, text});
++    readingRows.push({node, parent: node.parentNode, original: node.data, text, whole: standalone(node)});
+   }
++  // 独立金额、时间等只供本地阅读。预览、发送、回填和恢复共用含文字的节点。
++  const rows = readingRows.filter(r => /\p{L}/u.test(r.text));
+   if (!rows.length) return [];
+   // 只消除一个明确的儿童年龄上限歧义。排除否定、区间、多个年龄和不同数字。
+   const clarifyChildAge = (source, text, target) => {
+@@ -128,20 +143,40 @@ constexpr char kPageText[] = R"js((id => {
+         /\b(?:inaccessible|no|not|never|without|except|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
+       return text;
+     }
++    // 门禁、资格和账户条件可能出现在设施名之前或之后，译文也可能调整语序。
++    if (/\b(?:permissions?|badges?|credentials?|clearance|access (?:rights?|levels?)|authori[sz](?:ed|ation)|allowed|restricted|only)\b/i.test(source) ||
++        /\b(?:eligible|eligibility|members?|memberships?|accounts?|roles?|subscriptions?|registered|(?:log(?:ged)?|sign(?:ed)?)[- ]in)\b/i.test(source) ||
++        /\b(?:(?:pass|ticket)[- ]?holders?|(?:valid|your|their) (?:pass(?:es)?|tickets?)|based on|according to|depend(?:s|ing)? on|subject to)\b/i.test(source) ||
++        /门禁|門禁|权限|權限|授权|授權|资格|資格|会员|會員|账户|帳戶|账号|帳號/u.test(text)) {
++      return text;
++    }
+     // 分别核对路线图和出口。只有单个、非否定的候选译词可以被替换。
+     const eligible = (noun, translation) => {
+       const phrase = String.raw`\baccessible ${noun}\b`;
+-      const modifier = String.raw`(?:[-‐‑–—]|\b(?:non|freely|publicly|digitally|anonymously|openly|remotely|privately)(?:(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:freely|publicly|digitally|anonymously|openly|remotely|privately|directly|easily|readily|securely|universally|electronically|independently|legally|globally))*\s+)`;
+-      return new RegExp(phrase, 'i').test(source) &&
+-          !new RegExp(modifier + phrase, 'i').test(source) &&
+-          text.match(translation)?.length === 1 &&
++      const matches = [...source.matchAll(new RegExp(phrase, 'gi'))];
++      if (matches.length !== 1) return false;
++      const match = matches[0];
++      // 仅按明确的场馆导览句式校正。手环颜色、通行级别等未知条件不应被解释为无障碍设施。
++      const lead = source.slice(0, match.index).trim().replace(/\s+/g, ' ');
++      // 独立的设施状态说明不改变导览语义。其他后续条款可能是通行资格解释。
++      const tail = source.slice(match.index + match[0].length).trim()
++          .replace(/[.!?]\s+(?:the )?(?:lifts?|elevators?|ramps?|restrooms?) (?:is|are) (?:unavailable|closed|open)[.!?]?$/i, '')
++          .replace(/[.!?]$/, '');
++      const guide =
++          /^(?:the |a )?(?:museum(?: map)?|map at the (?:main )?entrance|exhibit|visitor cent(?:er|re)) (?:publicly )?(?:has|shows|offers|provides|lists|marks|indicates|announces|announced|highlights)(?: the (?:lifts?|restrooms?|ramps?)(?:, (?:lifts?|restrooms?|ramps?))* and)?(?: an?| the)?$/i.test(lead) ||
++          /^ask(?: privately)? at the (?:main )?entrance for(?: an audio guide or)?(?: an?| the)?$/i.test(lead) ||
++          /^(?:the )?museum staff (?:share information (?:freely )?and )?(?:supply|provide|offer)(?: an?| the)?$/i.test(lead);
++      const location = /^(?:at (?:the )?(?:main )?entrance|for wheelchair users|and (?:non-slip ramps?|wheelchair-accessible restrooms?|accessible exits?))?$/i;
++      const pair = /^accessible route maps? and accessible exits?[.!]?$/i.test(source.trim());
++      if (!pair && (!guide || !location.test(tail) || !/[.!?]$/.test(source.trim()))) return false;
++      return text.match(translation)?.length === 1 &&
+           !new RegExp(String.raw`(?:不|未|无|無|非|无法|無法)\s*` + translation.source, 'u').test(text);
+     };
+     if (eligible('route maps?', /可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu))
+       text = text.replace(/可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu,
+                           target === 'zh-TW' ? '無障礙路線圖' : '无障碍路线图');
+     if (eligible('exits?', /可(?:进入|進入|访问|訪問|存取)的?出口/gu))
+-      text = text.replace(/可(?:进入|進入|访问|訪問)的?出口/gu,
++      text = text.replace(/可(?:进入|進入|访问|訪問|存取)的?出口/gu,
+                           target === 'zh-TW' ? '無障礙出口' : '无障碍出口');
+     return text;
+   };
+@@ -190,8 +225,15 @@ constexpr char kPageText[] = R"js((id => {
+           !rows.every(r => canRead(r.node) && r.node.parentNode === r.parent &&
+               r.node.data === r.original)) return false;
+       if (target) {
+-        const clarified = values.map((t, i) =>
+-            clarifyAccess(rows[i].text, clarifyChildAge(rows[i].text, t, target), target));
++        // strong/span 可能把通行条件拆到相邻节点，不能将节点边界当作句界。
++        const ended = i => /[.!?。！？]$/u.test(rows[i].text);
++        const clarified = values.map((t, i) => {
++          const {node, text} = rows[i];
++          const age = clarifyChildAge(text, t, target);
++          const complete = rows[i].whole && standalone(node) &&
++              (i === 0 || ended(i - 1)) && (i === rows.length - 1 || ended(i));
++          return complete ? clarifyAccess(text, age, target) : age;
++        });
+         if (bytes.encode(JSON.stringify(clarified)).length <= 65536) values = clarified;
+       }
+       for (const [i, r] of rows.entries()) {
+@@ -206,11 +248,12 @@ constexpr char kPageText[] = R"js((id => {
+       return true;
+     },
+     reading() {
+-      // 只交付当次翻译成功且仍在原处的正文。控件、隐藏节点和后来新增的内容不参与对照。
+-      if (!active || href !== location.href || !rows.every(r =>
++      // 数字也必须仍在原处且未经改动。仅使用捕获时的顺序，不重新扫描网页。
++      if (!active || href !== location.href || !readingRows.every(r =>
+           canRead(r.node) && r.node.parentNode === r.parent &&
+-          r.node.data === r.translated)) return null;
+-      return {original: rows.map(r => r.text), translated: rows.map(r => r.translated.trim())};
++          r.node.data === (r.translated ?? r.original))) return null;
++      return {original: readingRows.map(r => r.text),
++              translated: readingRows.map(r => r.translated?.trim() ?? r.text)};
+     },
+     restore() {
+       if (!active) return;

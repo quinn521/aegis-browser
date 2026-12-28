@@ -25,6 +25,11 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) AccessNetworkContextState {
   scoped_refptr<AccessRequestRouteState> CreateWebSocketRoute(
       const mojom::AegisAccessWebSocketGrant& grant, const GURL& target,
       const net::IsolationInfo& isolation_info);
+  scoped_refptr<AccessRequestRouteState> CreateWebSocketRoute(
+      const mojom::AegisAccessWebSocketRoute& route,
+      const GURL& url,
+      const net::IsolationInfo& isolation_info,
+      int* net_error);
   bool CreateFactory(mojom::URLLoaderFactoryParamsPtr params,
       scoped_refptr<ResourceSchedulerClient> scheduler,
       mojom::AegisAccessFactoryBindingPtr binding,

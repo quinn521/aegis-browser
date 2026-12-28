@@ -382,7 +382,7 @@ class FullPlanAndReceiptCartesianMatrix(unittest.TestCase):
                     expected_prof = 'alpha' if prod == 'Auto' else prod.lower()
                     self.assertEqual(
                         (normalized['operation'], normalized['destination'], normalized['tag']),
-                        ('package', 'github-draft', f'candidate/ios/v{VERSION}.{BUILD}-{expected_prof}'),
+                        ('package', 'github-draft', f'candidate/ios/{VERSION}-{expected_prof}.{BUILD}'),
                     )
                 elif op in {'distribute-internal', 'distribute-external'}:
                     suffix = op.removeprefix('distribute-')
@@ -554,7 +554,7 @@ class ManualRecoveryAndReconcileCartesianMatrix(unittest.TestCase):
                     source_sha=SHA,
                 )
                 with self.assertRaises(ValueError):
-                    plan.resolve_recovery(planned, store)
+                    plan.resolve_recovery(planned, store, ref='refs/heads/main')
                 continue
 
             self._seed_allocation(api, store, profile=profile, kind=kind, runner=runner, build=build)
@@ -563,7 +563,7 @@ class ManualRecoveryAndReconcileCartesianMatrix(unittest.TestCase):
                 {'operation': '恢复交付', 'version': VERSION, 'build': build, 'original_run_id': '3901'},
                 source_sha=SHA,
             )
-            plan.resolve_recovery(planned, store)
+            plan.resolve_recovery(planned, store, ref='refs/heads/main')
             plan.signing_runner(planned, {
                 'SHARED_IOS_LABEL': 'aegis-ios-upstream-migration',
                 'PRIVATE_ALPHA_LABEL': 'homeguard-release',

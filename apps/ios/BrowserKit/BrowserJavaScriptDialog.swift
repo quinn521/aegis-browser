@@ -1,10 +1,10 @@
 import Combine
 import UIKit
 
-/// Owns WebKit's completion independently of UIKit's presentation/dismissal callbacks.
+/// Owns the browser dialog's completion independently of UIKit's presentation/dismissal callbacks.
 @MainActor
 final class BrowserJavaScriptDialog: NSObject {
-    enum Kind { case alert, confirm, prompt(String?) }
+    enum Kind { case alert, confirm, prompt(String?), openExternalApp }
     let id: UUID
     let controller: UIAlertController
     private var completion: (@MainActor (Bool, String?) -> Void)?
@@ -20,7 +20,11 @@ final class BrowserJavaScriptDialog: NSObject {
         self.completion = completion
         super.init()
         if case .prompt(let initial) = kind { controller.addTextField { $0.text = initial } }
-        controller.addAction(UIAlertAction(title: AegisLocalization.string("完成"), style: .default) { [weak self] _ in
+        let acceptTitle = switch kind {
+        case .openExternalApp: AegisLocalization.string("允许")
+        default: AegisLocalization.string("完成")
+        }
+        controller.addAction(UIAlertAction(title: acceptTitle, style: .default) { [weak self] _ in
             self?.finish(accept: true, text: self?.controller.textFields?.first?.text)
         })
         if case .alert = kind {} else {

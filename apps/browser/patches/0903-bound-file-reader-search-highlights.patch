@@ -1,0 +1,30 @@
+From 4a4e4d92f6602c6712d5ad51e3681bf93e6403bb Mon Sep 17 00:00:00 2001
+From: quinn521 <287940781+quinn521@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:23:23 +0800
+Subject: [PATCH] Bound file reader search highlights
+
+---
+ chrome/browser/resources/aegis/file_viewer/viewer.js | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/chrome/browser/resources/aegis/file_viewer/viewer.js b/chrome/browser/resources/aegis/file_viewer/viewer.js
+index c13b52ae27fcb77510f2eccabe7b3ee8eeaf9e34..adc34fcef556d8d4419d6e2856e5deceec9f67f1 100644
+--- a/chrome/browser/resources/aegis/file_viewer/viewer.js
++++ b/chrome/browser/resources/aegis/file_viewer/viewer.js
+@@ -119,9 +119,10 @@
+     if (start && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start++;
+     if (end < text.length && /[\uDC00-\uDFFF]/.test(text.charAt(end))) end++;
+     const pre = element('pre');
+-    if (typeof match === 'number' && match >= start && match < end) {
+-      const length = $('query').value.length;
+-      pre.append(text.slice(start, match), element('mark', text.slice(match, match + length)), text.slice(match + length, end));
++    if (typeof match === 'number' && match < end && match + lastQuery.length > start) {
++      const markStart = Math.max(start, match);
++      const markEnd = Math.min(end, match + lastQuery.length);
++      pre.append(text.slice(start, markStart), element('mark', text.slice(markStart, markEnd)), text.slice(markEnd, end));
+     } else pre.textContent = text.slice(start, end);
+     $('page').replaceChildren(pre);
+     pages(rowPage, Math.max(1, Math.ceil(text.length / pageSize)), 0, 1);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -14,6 +14,57 @@ const {document} = dom.window;
 const code = ts.transpileModule(readFileSync(base + 'reading_workspace.ts', 'utf8'), {
   compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS},
 }).outputText;
+// 重放原生隔离世界中的正文脚本。数字留在本地阅读视图，不增加待翻译段落。
+{
+  const cpp = readFileSync(base + '../../ui/webui/aegis_agent/reading_workspace.cc', 'utf8');
+  const start = cpp.indexOf('if (op == "capture" && !page_captured_)');
+  const [capture, read, apply] = Array.from(cpp.slice(start).matchAll(/script = R"JS\(([\s\S]*?)\)JS"/g), m => m[1]);
+  const article = new JSDOM('<h2>Admission price</h2><p>$23.75</p><h2>Opening hours</h2>' +
+      '<p>09:00–17:00</p><p hidden>3399</p><form><span>456</span></form><p>...</p>');
+  const {document: bodyDocument, NodeFilter, HTMLElement} = article.window;
+  HTMLElement.prototype.checkVisibility = () => true;
+  Object.defineProperty(HTMLElement.prototype, 'translate', {get: () => true});
+  const context = vm.createContext({document: bodyDocument, NodeFilter, TextEncoder});
+  const result = vm.runInContext(capture + "abc')", context);
+  assert.deepEqual(Array.from(result.paragraphs), ['Admission price', 'Opening hours']);
+  assert.deepEqual(Array.from(result.readingParagraphs), ['Admission price', '$23.75', 'Opening hours', '09:00–17:00']);
+  assert.equal(vm.runInContext(apply + "abc' , [\"票价\", \"开放时间\"])", context), true);
+  const pairs = () => JSON.parse(JSON.stringify(vm.runInContext(read + "abc')", context).reading));
+  assert.deepEqual(pairs(), [['Admission price', '票价'], ['$23.75', '$23.75'],
+    ['Opening hours', '开放时间'], ['09:00–17:00', '09:00–17:00']]);
+  bodyDocument.querySelector('p').firstChild.data = '$99';
+  assert.equal(pairs().length, 3);
+  assert.equal(vm.runInContext(apply + "abc' , null)", context), true);
+  assert.equal(bodyDocument.querySelector('p').textContent, '$99');
+  // 可见但不参与翻译的前后缀不能让半句话成为完整导览。截断时同样处理。
+  Object.defineProperty(article.window.HTMLSpanElement.prototype, 'translate',
+    {get() { return !this.closest('[translate=no], .notranslate'); }});
+  bodyDocument.body.innerHTML = '<p><span translate=no>For registered users, </span>the museum map shows accessible exits.</p>' +
+      '<p>The museum map shows accessible exits<span class="notranslate"> in your access zone.</span></p>' +
+      '<p><strong>The museum has accessible exits.</strong></p>';
+  const filtered = vm.runInContext(capture + "def')", context);
+  assert.deepEqual(Array.from(filtered.paragraphs), ['the museum map shows accessible exits.',
+    'The museum map shows accessible exits', 'The museum has accessible exits.']);
+  assert.deepEqual(Array.from(filtered.standalone ?? []), [false, false, true]);
+  bodyDocument.querySelector('p:last-child').insertAdjacentHTML('beforeend',
+      '<span translate=no> that your wristband can unlock.</span>');
+  assert.equal(vm.runInContext(apply + "def', ['出口', '出口', '无障碍出口'])", context), false);
+  assert.equal(bodyDocument.querySelector('strong').textContent, 'The museum has accessible exits.');
+  // Flex 子项即使计算为块，也可能只是同一段落中的半句话。
+  bodyDocument.body.innerHTML = '<p style="display:flex"><span style="display:block">' +
+      'The museum map shows accessible exits</span><span translate=no> for registered users.</span></p>';
+  assert.equal(vm.runInContext(capture + "flex')", context).standalone[0], false);
+  bodyDocument.querySelector('span:last-child').remove();
+  assert.equal(vm.runInContext(capture + "flex2')", context).standalone[0], true);
+  bodyDocument.querySelector('p').insertAdjacentHTML('beforeend', '<span> that your wristband can unlock.</span>');
+  assert.equal(vm.runInContext(apply + "flex2', ['无障碍出口'])", context), false);
+  bodyDocument.body.innerHTML = '<p>Text.</p>'.repeat(1023) +
+      '<p>The museum map shows accessible exits<span> in your access zone.</span></p>';
+  const truncated = vm.runInContext(capture + "ghi')", context);
+  assert.equal(truncated.limited, true);
+  assert.equal(truncated.standalone.length, 1024);
+  assert.equal(truncated.standalone.at(-1), false);
+}
 const exports = {};
 const localCalls = [];
 let localReply = {ready: false};
@@ -192,6 +243,18 @@ assert.equal(el('draft-note').value, '离线翻译前的批注');
 assert.equal(el('draft').querySelector('.reading-local-controls select').value, 'fr-en', '翻译回包重绘后保留用户选择的方向');
 assert.equal(el('draft').querySelector('.reading-pairs').textContent.includes('Offline translation'), true);
 assert.equal(localCalls.some(request => request.op === 'research'), false);
+// 阅读库缺少原页面的节点边界。不能把跨段限定词当成独立的翻译任务做设施校词。
+reply = {draft: {...fixture, id: 'split', paragraphs: ['The museum map shows accessible exits',
+    'that your wristband can unlock.'], translation: []}, canTranslate: true};
+event(el('capture'), 'click'); await flush();
+const splitDirection = el('draft').querySelector('.reading-local-controls select');
+splitDirection.add(new dom.window.Option('en-zh', 'en-zh'));
+splitDirection.value = 'en-zh'; event(splitDirection, 'change');
+localReply = {translations: ['博物馆地图显示可进入的出口', '您的手环可以打开。'], language: 'zh'};
+event(button('LocalTranslate'), 'click'); await flush(); await flush();
+assert.equal(calls.at(-1).op, 'translate_local');
+assert.equal(localCalls.at(-1).direction, 'en-zh');
+assert.deepEqual(Array.from(calls.at(-1).translation), localReply.translations);
 // 下载管理会刷新资料列表；已保存条目里尚未提交的批注不能因此丢失。
 reply = {records: [fixture], minimEnabled: true, phishlangEnabled: false};
 el('search').value = ''; event(el('search'), 'input');
@@ -267,6 +330,7 @@ let googleError = '';
 let modelError = '';
 let translated = false;
 let pageChanged = false;
+let readingParagraphs;
 let aiBlocked;
 const page = new exports.ReadingWorkspace({handler: {readingCommand: async wire => {
   const request = JSON.parse(wire.replace(/^page:/, ''));
@@ -282,7 +346,7 @@ const page = new exports.ReadingWorkspace({handler: {readingCommand: async wire 
     assert.ok(translated);
     return {result: JSON.stringify({reading: [[fixture.title, fixture.translation[0]]]})};
   }
-  return {result: JSON.stringify({method: preference, translated, draft: fixture,
+  return {result: JSON.stringify({method: preference, translated, draft: fixture, readingParagraphs,
     destination: 'http://127.0.0.1', model: 'fixture', aiBlocked, canTranslate: !aiBlocked})};
 }}});
 await page.initializePageMethod();
@@ -299,7 +363,40 @@ const chooseDefault = async method => {
 const panel = selector => document.querySelector('#page-translation ' + selector);
 const action = text => [...document.querySelectorAll('#page-translation button')].find(b => b.textContent === text);
 // 新用户只预选本机，缺包时保留管理入口，不下载也不转交在线服务。
-const local = vm.runInNewContext(code + '\nlocalTranslation', {exports: {}, require: () => ({})});
+const translateStandalone = vm.runInNewContext(code + '\nlocalTranslation', {exports: {}, require: () => ({})});
+const local = (direction, source, text) => translateStandalone(direction, source, text, true);
+for (const modifier of ['publicly', 'publicly and easily', 'digitally', 'privately', 'remotely', 'freely']) {
+  const source = 'The museum has ' + modifier + ' accessible exits.';
+  assert.equal(local('en-zh', source, '博物馆有可进入的出口。'), '博物馆有可进入的出口。');
+}
+assert.equal(local('en-zh', 'The museum has publicly accessible route maps.', '可访问的路线图'), '可访问的路线图');
+assert.equal(local('en-zh', 'The museum has accessible exits.', '不可进入的出口'), '不可进入的出口');
+assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口和可进入的出口'), '可进入的出口和可进入的出口');
+assert.equal(local('en-zh', 'Ask privately at the entrance for an accessible route map.', '可访问的路线图'), '无障碍路线图');
+for (const restricted of [
+  'The museum app shows accessible exits based on your badge permissions.',
+  'The museum lists accessible exits for members only.',
+  'The museum has accessible exits depending on your account.',
+  'The museum has accessible exits if you have a valid pass.',
+  'The museum has accessible exits for ticket holders.',
+]) {
+  const existing = '根据您的门禁卡权限显示可进入的出口。';
+  assert.equal(local('en-zh', restricted, existing), existing, restricted);
+}
+assert.equal(local('en-zh', 'The museum lists accessible route maps for staff only.', '可访问的路线图'), '可访问的路线图');
+for (const phrase of [
+  'Your wristband color determines the accessible exits at the museum.',
+  'The museum map shows accessible exits; here “accessible” means your wristband unlocks the gate.',
+  'The museum map shows accessible exits. Your wristband unlocks them.',
+  'The museum lists accessible exits for registered users.',
+  'Your pass color determines which accessible exits the museum lists.',
+  'The museum map shows accessible exits in your access zone.',
+  'The museum lists accessible exits that you are permitted to use.',
+  'Your wristband color determines the accessible route maps at the museum.',
+]) {
+  const line = phrase.includes('route maps') ? '手环颜色决定可访问的路线图。' : '您的手环颜色决定可进入的出口。';
+  assert.equal(local('en-zh', phrase, line), line, phrase);
+}
 const guidance = 'Ask at the entrance for an accessible route map.';
 assert.equal(local('en-zh', guidance, '可访问的路线图'), '无障碍路线图');
 assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口'), '无障碍出口');
@@ -472,6 +569,33 @@ const childAgeCases = [
   [fare, '12岁以下儿童和 60 岁以上人士免费。'],
   [fare, '12歲以下兒童免費。'],
 ];
+localReply = {translations: ['可进入的出口', '可进入的出口']};
+assert.deepEqual(Array.from(await page.translateNodes(Array(2).fill('The museum map shows accessible exits.'),
+    'en-zh', el('view'), [false, true])), ['可进入的出口', '无障碍出口']);
+// 跨 strong/span 的限定词可能在前一节点、后一节点，甚至另一批次。
+for (const tag of ['strong', 'span']) {
+  const fragment = new JSDOM('<p>The museum map shows accessible exits <' + tag +
+      '>in your access zone.</' + tag + '></p><p>For registered users, <' + tag +
+      '>the museum map shows accessible exits.</' + tag + '></p><p>The museum has accessible exits.</p>');
+  const lines = Array.from(fragment.window.document.querySelectorAll('p'))
+      .flatMap(p => Array.from(p.childNodes, n => n.textContent.trim()));
+  const padding = Array(127).fill('The museum is open.');
+  const original = [...padding, ...lines];
+  const expected = [...padding, '可进入的出口', '在所选区域。', '对注册用户，', '可进入的出口。', '无障碍出口。'];
+  const previous = page.pageLocal.run;
+  let start = 0;
+  page.pageLocal.run = async ({paragraphs}) => {
+    const translations = expected.slice(start, start + paragraphs.length).map(t => t.replace('无障碍', '可进入的'));
+    start += paragraphs.length;
+    return {translations};
+  };
+  try {
+    assert.deepEqual(Array.from(await page.translateNodes(original, 'en-zh', el('view'), original.map(() => true))).slice(-5), expected.slice(-5));
+  } finally {
+    page.pageLocal.run = previous;
+    fragment.window.close();
+  }
+}
 localReply = {translations: childAgeCases.map(row => row[1])};
 const sourceLines = childAgeCases.map(row => row[0]);
 const localResult = async direction => Array.from(await page.translateNodes(sourceLines, direction, el('view')));
@@ -497,10 +621,11 @@ assert.equal(document.getElementById('page-translation'), null);
 translated = false;
 document.body.className = 'central-settings';
 fixture.readPage = true;
+readingParagraphs = [...fixture.paragraphs, '$23.75'];
 const beforeRead = pageCalls.length;
 await page.showPageTranslation(true);
 assert.equal(panel('h2').textContent, '阅读此页');
-assert.equal(panel('article').textContent, fixture.paragraphs.join(''));
+assert.equal(panel('article').textContent, readingParagraphs.join(''));
 action('翻译网页').click();
 await flush();
 assert.equal(panel('h2').textContent, '翻译网页');

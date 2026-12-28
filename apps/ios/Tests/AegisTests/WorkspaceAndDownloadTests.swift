@@ -66,10 +66,25 @@ final class WorkspaceAndDownloadTests: XCTestCase {
                 '<div hidden>SECRET</div><div contenteditable>SECRET</div><div translate=NO>SECRET</div><form>SECRET</form>' +
                 '<div class="notranslate"><span>SECRET</span></div><div role=searchbox>SECRET</div><div role=combobox>SECRET</div>' +
                 '<math><mi>SECRET</mi></math><datalist><option>SECRET</option></datalist>');
+            document.body.insertAdjacentHTML('beforeend',
+                '<p><span translate=no>SECRET</span>the museum map shows accessible exits.</p>' +
+                '<p>The museum map shows accessible exits<span class="notranslate">SECRET</span></p>' +
+                '<p style="display:flex"><span style="display:block">The museum map shows accessible exits</span>' +
+                '<span translate=no>SECRET</span></p>' +
+                '<p style="display:flex"><span style="display:block">The museum has accessible exits.</span></p>');
             window.originalLink = document.querySelector('a'); true;
         """)
         let draft = try await tab.pageTranslation()
         XCTAssertFalse(draft.segments.joined().contains("SECRET"))
+        XCTAssertEqual(draft.standalone.count, draft.segments.count)
+        XCTAssertEqual(Array(draft.standalone.suffix(4)), [false, false, false, true])
+        _ = try await view.evaluateJavaScript("""
+            document.body.lastElementChild.insertAdjacentHTML('beforeend',
+              '<span id="late-access" translate=no> that your wristband can unlock.</span>')
+        """)
+        do { try await tab.checkPageTranslation(draft, applying: draft.segments.map { _ in "过期" }); XCTFail("句界已变") }
+        catch { XCTAssertTrue(error is PageSnapshotError) }
+        _ = try await view.evaluateJavaScript("document.getElementById('late-access').remove()")
         XCTAssertFalse(draft.segments.joined().contains("private form text"))
         _ = try await view.evaluateJavaScript("document.querySelector('p').textContent = '内容变化'")
         do { try await tab.checkPageTranslation(draft, applying: draft.segments.map { _ in "错位" }); XCTFail("已变更") }
@@ -96,8 +111,10 @@ final class WorkspaceAndDownloadTests: XCTestCase {
         _ = try await view.evaluateJavaScript("document.querySelector('p').firstChild.data = '新鲜内容'")
         do { _ = try await tab.translatedReading(); XCTFail("正文已变化，不应返回过期译文") }
         catch { XCTAssertTrue(error is PageSnapshotError) }
+        _ = try await view.evaluateJavaScript("document.querySelector('h1').style.display = 'none'")
         try await tab.restorePageTranslation()
         let restored = try await view.evaluateJavaScript("""
+            document.querySelector('h1').style.display = '';
             document.querySelector('h1').textContent === '城市绿地观察' &&
             document.querySelector('p').textContent === '新鲜内容' && window.originalLink === document.querySelector('a')
         """)

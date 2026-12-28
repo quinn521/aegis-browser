@@ -215,11 +215,15 @@ void AccessPrivateURLLoaderFactory::CreateLoaderAndStartWithRoute(
 void AccessPrivateURLLoaderFactory::PreconnectNavigation(
     mojom::AegisAccessRequestEnvelopePtr request,
     const net::NetworkAnonymizationKey& key) {
+#if defined(OFFICIAL_BUILD)
+  return;
+#else
   // 预连接沿用浏览器为当前文档下发的网络限制。缺少标识时只跳过预连接。
   if (!network_restrictions_id_ || network_restrictions_id_->is_empty()) {
     return;
   }
   if (!request || !request->generations || !request->required_proxy_source ||
+      !aegis_access::ChannelAllowsFixedHttpsProxy(binding_.owner.channel) ||
       !request->target.SchemeIsHTTPOrHTTPS() || request->method != "GET" ||
       request->hop != 0 || request->registration_id.empty() ||
       request->request_token.empty() || request->incarnation != incarnation_ ||
@@ -244,6 +248,7 @@ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
       1, request->target, mojom::CredentialsMode::kInclude, key,
       *network_restrictions_id_, net::MutableNetworkTrafficAnnotationTag(),
       std::nullopt, mojo::NullRemote(), std::move(decision.route));
+#endif
 }
 
 void AccessPrivateURLLoaderFactory::Clone(

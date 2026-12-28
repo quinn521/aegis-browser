@@ -30,8 +30,8 @@ test('Android 本地 PDF 指定页单次传递，隐私模式与无文字层不�
   assert.match(files.get(reading), /NewEntry\(GURL\(\), name, "pdf", page\)[\s\S]*model_allowed_ = false/);
 });
 
-test('Android PDF 批注只提交笔记、选段与分组，不发送文件名、内容或 URI', t => {
-  const dom = new JSDOM('<input id="reading-group">', {runScripts: 'outside-only'});
+test('Android PDF 批注只提交笔记、选段与分组，不发送文件名、内容或 URI', async t => {
+  const dom = new JSDOM('<input id="reading-group">', {url: 'https://local.test/?view=reading&ticket=sample', runScripts: 'outside-only'});
   t.after(() => dom.window.close());
   const w = dom.window;
   w.loadTimeData = {getString: key => key};
@@ -40,7 +40,7 @@ test('Android PDF 批注只提交笔记、选段与分组，不发送文件名�
       '\nglobalThis.Reader = ReadingWorkspace;');
   const commands = [];
   const workspace = Object.assign(Object.create(w.Reader.prototype), {
-    edits: new Map(), run: request => commands.push(request),
+    edits: new Map(), dirty: new Set(), run: async request => { commands.push(request); return true; },
   });
   const record = {title: '报告.pdf', kind: 'pdf', id: 'pdf-5', page: 5, url: '',
     text: '<img src=x>\n第五页', note: '', quote: '', group: '', paragraphs: ['第五页'],
@@ -60,10 +60,34 @@ test('Android PDF 批注只提交笔记、选段与分组，不发送文件名�
   draft.querySelector('#reading-draft-note').value = '要点';
   draft.querySelector('#reading-draft-group').value = '样例';
   save.click();
+  assert.equal(save.disabled, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(save.disabled, false);
+  assert.match(save.textContent, /保存更改|Save changes|儲存變更/);
+  assert.match(draft.querySelector('[role=status]').textContent, /已保存|Saved to library|已儲存/);
   assert.deepEqual(JSON.parse(JSON.stringify(commands)), [{
     op: 'save', id: 'pdf-5', quote: '第五页', note: '要点', group: '样例', archived: false,
   }]);
+  const edited = draft.querySelector('#reading-draft-note');
+  edited.value += '补充';
+  edited.dispatchEvent(new w.Event('input'));
+  assert.match(draft.querySelector('[role=status]').textContent, /未保存|Unsaved changes|未儲存/);
+  assert.equal(workspace.dirty.size, 1);
   const saved = workspace.editor(record, false);
   assert.doesNotMatch(saved.textContent, /readingOpen|readingTranslate|readingConsent/);
   assert.match(saved.textContent, /readingArchive/);
+});
+
+test('Android 重新提取失败时，恢复可保存的草稿及其原始来源和权限', () => {
+  const capture = files.get(reading).split('void AegisReadingWorkspace::Capture(')[1]
+      .split('void AegisReadingWorkspace::Captured(')[0];
+  const clear = capture.indexOf('draft_.clear();');
+  assert.ok(clear > capture.indexOf('page > 10000'));
+  const rollback = capture.slice(0, clear);
+  assert.match(rollback, /!page_translation_ && !draft_\.empty\(\)/);
+  assert.match(rollback, /if \(self && !error\.empty\(\)\)/);
+  for (const field of ['draft_', 'source_document_', 'source_url_', 'captured_at_', 'model_allowed_', 'pending_local_pdf_']) {
+    assert.ok(rollback.includes('self->' + field + ' = '), field);
+  }
+  assert.match(capture, /std::make_shared<Callback>\(std::move\(callback\)\)[\s\S]*capture_timer_\.Start/);
 });

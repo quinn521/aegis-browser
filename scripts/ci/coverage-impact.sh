@@ -15,6 +15,7 @@ paths=(
   apps/browser/scripts/android-ui-driver/Driver.java
   apps/browser/scripts/android-ui-driver/assets/read-profile-fds.sh
   apps/browser/scripts/android-ui-driver/jacoco-agent.properties
+  apps/browser/scripts/ci/android_apk.py
   apps/browser/scripts/common.sh
   apps/browser/scripts/package-android.sh
   apps/browser/scripts/package-android-guards_test.sh

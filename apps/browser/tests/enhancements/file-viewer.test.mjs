@@ -129,9 +129,10 @@ test('离线查看器只翻译控件和提示，保留原始文件名和正文',
   const w = dom.window;
   const el = id => w.document.getElementById(id);
   w.eval(readFileSync(new URL('vendor/purify.min.js', root), 'utf8'));
+  w.eval(readFileSync(new URL('i18n.js', root), 'utf8'));
   w.eval(readFileSync(new URL('viewer.js', root), 'utf8'));
   for (const [locale, find, next, sheet] of [
-    ['en-US', 'Find next', 'Next', 'Sheet'],
+    ['en-US', 'Find next', 'Next page', 'Sheet'],
     ['zh-Hant-HK', '尋找下一個', '下一頁', '工作表'],
     ['zh-Hans-CN', '查找下一个', '下一页', '工作表'],
   ]) {
@@ -156,6 +157,7 @@ test('文件选择前就显示正确语言，只接收浏览器父页面的消�
   w.document.write(readFileSync(new URL('viewer.html', root), 'utf8'));
   w.document.close();
   w.eval(readFileSync(new URL('vendor/purify.min.js', root), 'utf8'));
+  w.eval(readFileSync(new URL('i18n.js', root), 'utf8'));
   w.eval(readFileSync(new URL('viewer.js', root), 'utf8'));
   const change = (origin, source, locale) => w.dispatchEvent(new w.MessageEvent('message', {
     data: {type: 'aegis-file-locale', locale}, origin, source}));
@@ -166,5 +168,23 @@ test('文件选择前就显示正确语言，只接收浏览器父页面的消�
   change('chrome://aegis', w, 'zh-CN');
   assert.equal(status.textContent, 'Choose a file to preview.');
   change('chrome://aegis', dom.window, 'zh-Hant-HK');
-  assert.equal(status.textContent, '請選擇要檢視的檔案。');
+  assert.equal(status.textContent, '請選擇要預覽的檔案。');
+});
+
+test('Word localizes only generated image descriptions, retaining author-supplied alt text', async () => {
+  const {context} = reader();
+  const bytes = readFileSync(new URL('meeting.docx', fixtures));
+  const descriptions = [];
+  context.mammoth = {
+    images: {imgElement: convert => convert},
+    async convertToHtml(input, {convertImage}) {
+      for (const altText of [undefined, '图片格式不受支持']) {
+        const image = await convertImage({contentType: 'image/tiff', altText});
+        descriptions.push(image.alt);
+      }
+      return {value: ''};
+    },
+  };
+  await context.AegisFileParser.parse('会议.docx', Uint8Array.from(bytes).buffer, 'auto', 'Unsupported image format');
+  assert.deepEqual(descriptions, ['Unsupported image format', '图片格式不受支持']);
 });

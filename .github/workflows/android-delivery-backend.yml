@@ -26,12 +26,8 @@ env:
   ANDROID_DELIVERY_INPUTS: ${{ inputs.delivery_inputs }}
   GH_TOKEN: ${{ github.token }}
   AEGIS_RELEASE_ENABLED: ${{ vars.AEGIS_RELEASE_ENABLED }}
-  AEGIS_RELEASE_REHEARSAL: ${{ vars.AEGIS_RELEASE_REHEARSAL }}
-  AEGIS_RELEASE_TEST_REPOSITORY_ID: ${{ vars.AEGIS_RELEASE_TEST_REPOSITORY_ID }}
-  AEGIS_ANDROID_REHEARSAL_ENABLED: ${{ vars.AEGIS_ANDROID_REHEARSAL_ENABLED }}
   AEGIS_ANDROID_RELEASE_ENABLED: ${{ vars.AEGIS_ANDROID_RELEASE_ENABLED }}
   AEGIS_ANDROID_DELIVERY_BOT: ${{ vars.AEGIS_ANDROID_DELIVERY_BOT }}
-  AEGIS_ANDROID_REHEARSAL_SOURCE_SHA: ${{ vars.AEGIS_ANDROID_REHEARSAL_SOURCE_SHA }}
   FASTLANE_SKIP_UPDATE_CHECK: '1'
   FASTLANE_HIDE_GITHUB_ISSUES: '1'
   FASTLANE_OPT_OUT_USAGE: '1'
@@ -40,7 +36,7 @@ env:
   RELEASE_PLATFORM: android
 jobs:
   admission:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' }}
+    if: ${{ github.repository == 'gcsagroup/aegis-browser' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -108,6 +104,7 @@ jobs:
     timeout-minutes: 4320
     outputs:
       handoff: ${{ steps.build.outputs.handoff }}
+      producer_site: ${{ steps.build.outputs.producer_site }}
     env:
       AEGIS_LINK_PRODUCTION_PORTAL: ${{ vars.AEGIS_LINK_PRODUCTION_PORTAL }}
       GH_TOKEN: ''
@@ -134,6 +131,8 @@ jobs:
         name: Compile unsigned AAB / 编译未签名 AAB
         env:
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          # The admitted producer uses this repository configuration as its site anchor.
+          AEGIS_ANDROID_DELIVERY_SITE: ${{ vars.AEGIS_CHROMIUM_ROOT }}
           DEPOT_TOOLS_DIR: ${{ vars.AEGIS_DEPOT_TOOLS_DIR }}
           AEGIS_ANDROID_EXPERIMENTAL_ARM64: ${{ vars.AEGIS_ANDROID_EXPERIMENTAL_ARM64 }}
         run: python3 scripts/release/android-delivery.py compile
@@ -212,6 +211,7 @@ jobs:
       - name: Sign admitted AAB and verify upload signature / 签名并验签
         env:
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          AEGIS_ANDROID_DELIVERY_SITE: ${{ vars.AEGIS_CHROMIUM_ROOT }}
           AEGIS_ANDROID_COMPILE_HANDOFF: ${{ needs.compile.outputs.handoff }}
           AEGIS_ANDROID_KEYSTORE: ${{ vars.AEGIS_ANDROID_KEYSTORE }}
           AEGIS_ANDROID_KEY_ALIAS: ${{ vars.AEGIS_ANDROID_KEY_ALIAS }}
@@ -262,10 +262,11 @@ jobs:
           AEGIS_ANDROID_PACKAGE_ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
           AEGIS_ANDROID_PACKAGE_ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact_digest }}
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          AEGIS_ANDROID_DELIVERY_SITE: ${{ vars.AEGIS_CHROMIUM_ROOT }}
           AEGIS_ANDROID_CERT_SHA256: ${{ vars.AEGIS_ANDROID_CERT_SHA256 }}
         run: python3 scripts/release/android-delivery.py record-package
   retire:
-    needs: [admission, record]
+    needs: [admission, compile, record]
     if: ${{ needs.record.result == 'success' }}
     runs-on: ${{ fromJSON(needs.admission.outputs.runner) }}
     permissions:
@@ -283,6 +284,7 @@ jobs:
       - name: Retire the recorded producer's build output
         env:
           CHROMIUM_ROOT: ${{ vars.AEGIS_CHROMIUM_ROOT }}
+          AEGIS_ANDROID_COMPILED_SITE: ${{ needs.compile.outputs.producer_site }}
         run: |
           if ! python3 scripts/release/android-delivery.py retire-producer-output; then
             echo '::warning title=Android producer output retirement failed::Review the producer log and remaining output on the build runner.'

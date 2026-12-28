@@ -125,7 +125,7 @@ struct AegisRootView: View {
                 if case .filePreview = presented.route { consumeSharedURLIfPresent() }
             }
         }) { request in
-            presentationContent(request.route)
+            presentationContent(request)
                 .modifier(RegionChangeNoticeOverlay(isVisible: !regionNoticeConfirmationPresented))
                 .onAppear { presentation.didPresent(request.id) }
         }
@@ -147,10 +147,7 @@ struct AegisRootView: View {
         }
         .onChange(of: browser.activeTabID) { _, _ in
             updateAddress()
-            presentation.invalidate { route in
-                if case .find = route { return true }
-                return route.isPageCaptureOrShare
-            }
+            presentation.activeTabDidChange()
         }
         .onChange(of: browser.isWindowClosed) { _, closed in
             if closed { inputs.close(); presentation.closeWindow() }
@@ -195,11 +192,7 @@ struct AegisRootView: View {
             guard phase == .active else {
                 regionNotice = nil
                 browser.persistSession()
-                presentation.invalidate { route in
-                    // 系统语言包确认可能暂时让窗口失去焦点，由翻译面板区分下载和外发。
-                    if phase == .inactive, case .pageTranslation = route { return false }
-                    return route.isDocumentBound
-                }
+                presentation.scenePhaseChanged(phase)
                 return
             }
             consumeSharedURLIfPresent()
@@ -258,8 +251,8 @@ struct AegisRootView: View {
         return alert
     }
 
-    @ViewBuilder private func presentationContent(_ route: BrowserPresentationCoordinator.Route) -> some View {
-        switch route {
+    @ViewBuilder private func presentationContent(_ request: BrowserPresentationCoordinator.Request) -> some View {
+        switch request.route {
         case .tabs: TabSwitcher()
         case .assistant: PageAssistantView().presentationDragIndicator(.visible)
         case .library: BrowserLibraryView(dataStore: browser.dataStore, workspaces: browser.workspaceStore)
@@ -271,11 +264,14 @@ struct AegisRootView: View {
         case let .find(id, instance):
             if let tab = browser.activeTab, tab.id == id, tab.instanceID == instance { FindInPageView(tab: tab).id(tab.instanceID) }
         case .reading: ReadingLibraryView(window: readingWindow)
-        case let .readPage(record): ReadingEditor(record: record, window: readingWindow)
+        case let .readPage(draft):
+            ReadingEditor(record: draft.record, window: readingWindow, pageSource: draft.source)
         case let .pageTranslation(preview):
             PageTranslationView(preview: preview, method: preview.method, open: presentation.request)
-        case let .translationLimit(record): PageTranslationLimitView(record: record)
-        case let .readingTranslation(record): ReadingEditor(record: record, translationFirst: true)
+        case let .translationLimit(draft):
+            PageTranslationLimitView(draft: draft) { presentation.didPresent(request.id, readingOverflow: true) }
+        case let .readingTranslation(draft):
+            ReadingEditor(record: draft.record, translationFirst: true, pageSource: draft.source)
         case .assistantTranslation: PageAssistantView(startWithTranslation: true).presentationDragIndicator(.visible)
         case let .filePreview(item): FilePreviewView(item: item)
         case let .markdown(document): MarkdownReaderView(initial: document)
@@ -529,7 +525,7 @@ private struct BrowserPane: View {
     private func clearWebpageCapture() {
         captureTask?.cancel()
         captureTask = nil
-        presentation.invalidate(where: \.isPageCaptureOrShare)
+        presentation.pageDidNavigate()
     }
 
     @ViewBuilder private var translationAction: some View {
@@ -549,15 +545,9 @@ private struct BrowserPane: View {
         captureTask = Task {
             defer { if !Task.isCancelled { captureTask = nil } }
             do {
-                let record: ReadingRecord
-                if tab.hasPageTranslation {
-                    record = try await tab.translatedReading(privateReadConfirmed: profile.isPrivate)
-                } else {
-                    let snapshot = try await tab.snapshot(privateReadConfirmed: profile.isPrivate)
-                    record = ReadingLibrary.fromSnapshot(snapshot)
-                }
-                guard !Task.isCancelled, scenePhase == .active, browser.profile == profile, browser.activeTab === tab else { return }
-                presentation.request(.readPage(record))
+                let draft = try await ReadingDraft.capture(tab: tab, browser: browser)
+                guard !Task.isCancelled, scenePhase == .active else { return }
+                presentation.request(.readPage(draft))
             } catch {
                 guard !Task.isCancelled, scenePhase == .active, browser.profile == profile, browser.activeTab === tab else { return }
                 presentation.request(.inputError(.error(error)))
@@ -594,15 +584,16 @@ private struct BrowserPane: View {
                     try await tab.restorePageTranslation()
                     guard !restore, !Task.isCancelled, browser.profile == profile, browser.activeTab === tab else { return }
                 }
+                guard let source = TranslationPageSource(browser: browser, tab: tab) else { throw PageSnapshotError.changed }
                 let route: BrowserPresentationCoordinator.Route
                 do {
                     let page = try await tab.pageTranslation(privateReadConfirmed: profile.isPrivate)
-                    route = .pageTranslation(PageTranslationPreview(page: page, settings: settings))
+                    route = .pageTranslation(PageTranslationPreview(page: page, source: source, settings: settings))
                 } catch PageSnapshotError.tooLarge {
                     let snapshot = try await tab.snapshot(privateReadConfirmed: profile.isPrivate)
-                    route = .translationLimit(ReadingLibrary.fromSnapshot(snapshot))
+                    route = .translationLimit(ReadingDraft(record: ReadingLibrary.fromSnapshot(snapshot), source: source))
                 }
-                guard !Task.isCancelled, scenePhase == .active, browser.profile == profile, browser.activeTab === tab else { return }
+                guard !Task.isCancelled, scenePhase == .active, source.matches(browser) else { return }
                 presentation.request(route)
             } catch {
                 guard !Task.isCancelled, scenePhase == .active, browser.profile == profile else { return }

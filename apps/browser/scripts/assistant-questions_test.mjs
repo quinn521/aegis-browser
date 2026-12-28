@@ -181,9 +181,46 @@ const verify = vm.runInNewContext(bundle + '\ncheckAdmission', {packText: zh => 
 const question = 'Can a visitor aged 12 enter free and get a free map?';
 sourceText = 'Tickets cost $23.75 per adult. Children under 12 enter free.\nVisitors aged 12 and under receive a free pocket map.';
 answer = '不能免费入场，但可以拿到免费地图。\n所以要买票，票价为“Tickets cost $23.75 per adult.”中的23.75美元（该句只提到成人票价）。';
+for (const ambiguous of ['Can a child not yet aged 12 enter free?', 'Can a child below age 12 enter free?',
+                          'Can a nearly 12-year-old enter free?', 'Can a child aged 12 months enter free?', 'Can a child aged 12 weeks enter free?',
+                          'Can a child aged 12 to 14 enter free?', 'Do children aged 12.5 enter free?',
+                          'Can a child aged 12 or younger enter free?', '未满12岁的儿童能免票吗？',
+                          '12岁和8个月的孩子都免票吗？', '112岁是否免票？', '孩子还没满12岁，能免票吗？',
+                          '孩子快到12岁，免票吗？', '孩子过两天才到12岁可以免票吗？']) {
+  assert.equal(verify(ambiguous, sourceText, 'The child pays $23.75.'), '', ambiguous);
+}
+for (const question of ['孩子12岁，陪同家长的门票多少钱？', '12岁的生日还没到，孩子能免票吗？我带他去一共需付多少钱？',
+                        'Can a child aged 12 enter free and how much does the parent pay?',
+                        '孩子12岁，我和他两个人要付多少钱？']) {
+  assert.equal(verify(question, sourceText, '孩子未满12岁，可免票。需付23.75美元。'), '', question);
+}
+assert.match(verify('孩子12岁，能免票吗？', sourceText, '应付23.75美元。'), /该年龄票价未说明/);
+assert.equal(verify('孩子还没满12岁，能免票吗？', sourceText, '可以，未满12岁免票。票价 $23.75 是成人价。'), '');
+for (const adultAnswer of ['票价 $23.75 是成人价。', '票价为 23.75 美元。', 'The ticket costs $23.75.',
+                           'A 12-year-old pays €23.75.', 'A 13-year-old pays $23.75.',
+                           'Does a 12-year-old pay $23.75?', 'The child pays $23.75 less than an adult.',
+                           'The child pays €23.75.', 'The child pays $23.75?', '13 岁需付 23.75 美元。', '票价 $23.75（成人）。',
+                           'The price of $23.75 is not confirmed for children.', 'The map costs $23.75.',
+                           'The price is $23.75 (adults only).', 'Infants enter free. Adults pay $23.75.', 'Parents pay $23.75.',
+                           'Admission costs $23.75 for adults.', '成人需要支付23.75美元，儿童票价未知。',
+                           'Children pay $123.75.', 'A child does not need to pay $23.75.',
+                           'The price is $23.75 per parent.', '无需支付23.75美元。']) {
+  assert.equal(verify(question, sourceText, adultAnswer), '', adultAnswer);
+}
+for (const claim of ['12 岁的孩子需付 23.75 美元。', 'The child pays $23.75.', 'A 12-year-old pays $23.75.']) {
+  assert.match(verify(question, sourceText, claim), /该年龄票价未说明/, claim);
+}
+assert.match(verify('孩子刚满12周岁，能免票吗？', sourceText, '需付23.75美元。'), /该年龄票价未说明/);
 assert.equal(verify(question, sourceText, 'Tickets cost $23.75 per adult. No other price is stated.'), '');
 assert.equal(verify(question, sourceText, '只有成人票价是23.75美元，未说明儿童票价。'), '');
 assert.equal(verify(question, sourceText + ' Children aged 12 pay $10.', answer), '');
+for (const extra of ['Children aged 12 and over enter free on Tuesdays.',
+                     'Admission is free on Tuesdays.', 'Visitors with a pass enter at no charge.',
+                     'Children under 15 enter free.', '周二全场免票。']) {
+  assert.equal(verify('Can a 12-year-old enter free on Tuesday?', sourceText + ' ' + extra,
+      'Adults pay $23.75; a 12-year-old enters free on Tuesday.'), '', extra);
+}
+assert.equal(verify(question, '成人票价为 ￥ 23.75 元，未满12岁免票。每周二免费入场。', '需付23.75元。'), '');
 assert.equal(verify(question, sourceText + ' Visitors aged 12 pay the adult rate.', answer), '');
 assert.equal(verify('Total admission for one adult and an 11 year old?', sourceText, answer), '');
 assert.match(verify(question, '成人票价为 ￥ 23.75 元，未满12岁免票。', '需要支付23.75元。'), /该年龄票价未说明/);

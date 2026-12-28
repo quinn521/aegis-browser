@@ -118,24 +118,40 @@ final class TorrentDownloads: ObservableObject {
         !browser.isWindowClosed && !browser.profile.isPrivate && browser.activeTab?.permitsTorrentDownload == true
     }
 
+    /// 只有恢复成功且权限仍有效时才返回 nil，调用方才能把任务标记为传输中。
+    static func resume(_ item: Item, canContinue: () -> Bool,
+                       networkAllowed: (DownloadTransferPreferences) -> Bool,
+                       command: (TorrentEngine.Command, String) async throws -> Void) async throws -> Notice? {
+        guard canContinue() else { return .unableToStart }
+        guard networkAllowed(item.network) else { return .network }
+        try await command(.resume, item.id)
+        // 等待引擎期间任务仍标记为暂停，网络变化回调不会替它暂停传输。
+        let reason: Notice
+        if !canContinue() { reason = .paused }
+        else if !networkAllowed(item.network) { reason = .network }
+        else { return nil }
+        try await command(.pause, item.id)
+        return reason
+    }
+
     func setPaused(_ paused: Bool, id: String, browser: BrowserSession) async {
-        guard !busy, let item = items.first(where: { $0.id == id }) else { return }
-        if !paused {
-            guard foreground, Self.canStart(browser) else { notice = .unableToStart; return }
-            guard Self.networkAllowed(item.network, monitor.currentPath) else { notice = .network; return }
-        }
+        guard !busy, let item = items.first(where: { $0.id == id }), paused || item.paused else { return }
         let token = generation
         busy = true
         defer { busy = false }
         do {
-            try await engine.command(paused ? .pause : .resume, id: id)
-            guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-            if !paused && (token != generation || !foreground || !Self.canStart(browser)) {
+            if paused {
                 try await engine.command(.pause, id: id)
-                items[i].paused = true
-                notice = .paused
+            } else if let reason = try await Self.resume(
+                item,
+                canContinue: { token == generation && foreground && Self.canStart(browser) },
+                networkAllowed: { Self.networkAllowed($0, monitor.currentPath) },
+                command: { try await engine.command($0, id: $1) }
+            ) {
+                notice = reason
                 return
             }
+            guard let i = items.firstIndex(where: { $0.id == id }) else { return }
             items[i].paused = paused
             items[i].failed = false
             notice = nil

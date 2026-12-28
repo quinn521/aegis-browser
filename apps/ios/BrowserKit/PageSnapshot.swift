@@ -42,9 +42,10 @@ extension BrowserTab {
 
 extension PageSnapshot {
     // 问答、阅读与原页翻译共用控件和隐藏区域的排除规则。
-    static let excludedElements = "script,style,template,noscript,iframe,object,canvas,svg,math,form,input,textarea,select,option,button," +
+    static let protectedElements = "script,style,template,noscript,iframe,object,canvas,svg,math,form,input,textarea,select,option,button," +
         "[contenteditable],[role=textbox i],[role=searchbox i],[role=combobox i],[role=button i],[role=toolbar i],[role=navigation i]," +
-        "[translate=no i],.notranslate,[hidden],[inert],[aria-hidden=true i]"
+        "[translate=no i],.notranslate"
+    static let excludedElements = protectedElements + ",[hidden],[inert],[aria-hidden=true i]"
 
     /// 从固定文档读取可见文本，拒绝登录、支付及验证码页面。
     @MainActor

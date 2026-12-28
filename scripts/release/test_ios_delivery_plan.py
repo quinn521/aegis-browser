@@ -110,7 +110,7 @@ class DeliveryPlanTests(unittest.TestCase):
                          dict(schema=planner.recovery.SCHEMA, version='1.1.0', build='37', run_id='3701',
                               kind=kind, profile=profile, runner='original runner'))
             resolved = dict(planned)
-            planner.resolve_recovery(resolved, store)
+            planner.resolve_recovery(resolved, store, ref='refs/heads/main')
             self.assertEqual((resolved['profile'], resolved['recovery_kind'], resolved['alpha_presets']),
                              (profile, kind, str(kind == 'private-alpha-presets').lower()))
             alpha_choice = ('presets' if kind == 'private-alpha-presets' else
@@ -207,7 +207,7 @@ class DeliveryPlanTests(unittest.TestCase):
                 plan = self.plan(dict(operation=operation, version='1.0.0(33)', product=profile))
                 self.assertEqual(plan['operation'], 'package')
                 self.assertEqual(plan['destination'], 'github-draft' if operation == 'draft' else 'artifacts')
-                self.assertEqual(plan['tag'], f'candidate/ios/v1.0.0.33-{profile}' if operation == 'draft' else '')
+                self.assertEqual(plan['tag'], 'candidate/ios/1.0.0-'+profile+'.33' if operation == 'draft' else '')
             for stage in ['upload', 'wait', 'status', 'metadata', 'compliance']:
                 plan = self.plan(dict(operation=stage, source=self.token(profile, state='101')))
                 self.assertEqual([plan[k] for k in ['profile', 'version', 'build', 'destination']],
@@ -248,9 +248,9 @@ class DeliveryPlanTests(unittest.TestCase):
                 self.plan(dict(operation=label, source=self.token(state='101'), groups='group'))
 
     def test_tag_derives_identity_and_only_packages_private_draft(self):
-        current = self.plan({}, event='push', ref='refs/tags/candidate/ios/v1.1.0.48-beta')
-        self.assertEqual([current[key] for key in ['version', 'build', 'profile', 'destination']],
-                         ['1.1.0', '48', 'beta', 'github-draft'])
+        # 四段候选标签走 TestFlight 标签交付；未开启渠道时拒绝，不退回草稿。
+        with self.assertRaisesRegex(ValueError, 'not enabled'):
+            planner.normalize('push', 'refs/tags/candidate/ios/v1.1.0.48-beta', {}, tag_env={})
         for profile in ['alpha', 'beta', 'release']:
             plan = self.plan({}, event='push', ref='refs/tags/candidate/ios/1.0.0-'+profile+'.33')
             self.assertEqual([plan[k] for k in ['operation', 'profile', 'version', 'build', 'destination']],

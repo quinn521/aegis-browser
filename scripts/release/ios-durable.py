@@ -57,6 +57,74 @@ def producer(api, run_id, attempt, sha):
     return matches[0]
 
 
+def _positive_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*', value) is not None
+
+
+def tag_producer(claim, start=None, recovered=None):
+    """Return validated (run_id, attempt, is_recovery) for a claimed tag delivery."""
+    if (not isinstance(claim, dict) or claim.get('status') != 'claimed'
+            or claim.get('signingMode') not in {'manual', 'cloud'}
+            or not _positive_id(claim.get('runId')) or claim.get('attempt') != '1'
+            or not all(isinstance(claim.get(k), str) and claim[k]
+                       for k in ('tag', 'version', 'build', 'channel', 'line', 'sourceSha', 'sourceTree'))
+            or claim['tag'] != f"candidate/ios/v{claim['version']}.{claim['build']}-{claim['channel']}"):
+        raise ValueError('Tag claim is invalid')
+    if recovered is None:
+        return claim['runId'], '1', False
+    from ios_manual_delivery import SCHEMA
+    claim_source = {'sha': claim['sourceSha'], 'tree': claim['sourceTree']}
+    if (claim['signingMode'] != 'manual' or claim['line'] != 'main'
+            or not isinstance(start, dict) or not isinstance(recovered, dict)
+            or start.get('schema') != SCHEMA or start.get('kind') != 'standard'
+            or start.get('run_id') != claim['runId'] or start.get('attempt') != '1'
+            or start.get('version') != claim['version'] or start.get('build') != claim['build']
+            or start.get('profile') != claim['channel'] or start.get('source') != claim_source
+            or recovered.get('schema') != SCHEMA or recovered.get('kind') != 'standard'
+            or recovered.get('original_run') != claim['runId']
+            or not _positive_id(recovered.get('run_id')) or recovered.get('attempt') != '1'
+            or recovered['run_id'] == claim['runId']
+            or recovered.get('profile') != claim['channel'] or recovered.get('source') != claim_source
+            or start.get('input_sha256') is not None or recovered.get('input_sha256') is not None
+            or any(not isinstance(start.get(k), str) or not start[k] or recovered.get(k) != start[k]
+                   for k in ('runner', 'host_sha256', 'signing_sha256', 'archive_settings_sha256',
+                             'version', 'build'))):
+        raise ValueError('Tag recovery producer chain is invalid')
+    return recovered['run_id'], '1', True
+
+
+def valid_tag_run(claim, run, run_id, attempt, *, recovered=False, sha=None):
+    """Return True when run matches the expected GitHub workflow run for claim."""
+    if not isinstance(claim, dict) or not isinstance(run, dict):
+        return False
+    expected_sha = claim.get('sourceSha') if sha is None else sha
+    if (not _positive_id(run_id) or not _positive_id(attempt)
+            or not isinstance(expected_sha, str) or not expected_sha
+            or type(run.get('id')) is not int or run['id'] != int(run_id)
+            or type(run.get('run_attempt')) is not int or run['run_attempt'] != int(attempt)
+            or run.get('head_sha') != expected_sha
+            or run.get('status') != 'completed'
+            or run.get('path') != '.github/workflows/ios-delivery.yml'
+            or any(not isinstance(run.get(k), dict) or run[k].get('id') != REPOSITORY_ID
+                   for k in ('repository', 'head_repository'))):
+        return False
+    if not recovered:
+        return (run_id == claim.get('runId') and attempt == '1'
+                and run.get('event') == 'push'
+                and isinstance(claim.get('tag'), str) and bool(claim['tag'])
+                and run.get('head_branch') == claim['tag'])
+    from ios_manual_delivery import RECOVERY
+    version, build = claim.get('version'), claim.get('build')
+    return (claim.get('signingMode') == 'manual' and claim.get('line') == 'main'
+            and claim.get('sourceSha') == expected_sha and run_id != claim.get('runId')
+            and attempt == '1'
+            and isinstance(version, str) and bool(version)
+            and isinstance(build, str) and bool(build)
+            and run.get('event') == 'workflow_dispatch'
+            and run.get('head_branch') == 'main'
+            and run.get('display_title') == f'iOS Delivery {RECOVERY} {version}({build})')
+
+
 def seal(directory, environment):
     manifest = json.loads((directory / 'ios-manifest.json').read_text())
     origin = json.loads((directory / 'package-origin.json').read_text())
@@ -90,9 +158,13 @@ def seal(directory, environment):
                 or origin['manifestSha256'] != environment['RELEASE_MANIFEST_SHA256']):
             raise ValueError('Sealing request differs from this workflow allocation')
     from ios_manual_delivery import SCHEMA, seal_key
-    start = store.read('export-start', budget)
-    if start is not None and start.get('schema') == SCHEMA:
-        owner = store.read('archive-recovery', budget) or start
+    export_start = store.read('export-start', budget)
+    start = export_start
+    recovered = None
+    manual_enrolled = start is not None and start.get('schema') == SCHEMA
+    if manual_enrolled:
+        recovered = store.read('archive-recovery', budget)
+        owner = recovered or start
         manual = store.read('manual-sealed', seal_key(budget, owner['run_id'], owner['attempt']))
         if (owner.get('kind') != 'standard' or manual is None or manual.get('archive') != owner
                 or manual.get('manifestSha256') != origin['manifestSha256']):
@@ -102,6 +174,42 @@ def seal(directory, environment):
             or start['profile'] != manifest['profile'] or start['run_id'] != str(origin['runId'])
             or start['attempt'] != str(origin['attempt'])):
         raise ValueError('Package has no matching export allocation')
+    candidate = (environment.get('GITHUB_EVENT_NAME') == 'push'
+                 and (environment.get('RELEASE_TAG') or '').startswith('candidate/ios/v'))
+    tag = store.read('tag-delivery', budget)
+    if candidate or tag is not None:
+        if not manual_enrolled:
+            recovered = store.read('archive-recovery', budget)
+        try:
+            producer_run, producer_attempt, is_recovery = tag_producer(tag, export_start, recovered)
+        except ValueError as error:
+            raise ValueError('Package seal differs from the tag claim') from error
+        details = manifest.get('details')
+        signing_mode = details.get('signingMode') if isinstance(details, dict) else None
+        if ((tag['version'], tag['build'], tag['channel']) != (manifest['version'], manifest['build'], manifest['profile'])
+                or (tag['sourceSha'], tag['sourceTree']) != (origin['sourceSha'], origin['sourceTree'])
+                or type(origin.get('runId')) is not int or type(origin.get('attempt')) is not int
+                or str(origin['runId']) != producer_run or str(origin['attempt']) != producer_attempt
+                or signing_mode != tag['signingMode']
+                or (is_recovery and (not manual_enrolled or environment.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'))
+                or (not is_recovery and (not candidate or environment['RELEASE_TAG'] != tag['tag']))):
+            raise ValueError('Package seal differs from the tag claim')
+        ipa = next(asset for asset in manifest['assets'] if asset['name'].endswith('.ipa'))
+        with (directory / ipa['name']).open('rb') as content:
+            md5 = hashlib.file_digest(content, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
+        payload.update(ipa=ipa, ipaMd5=md5, signingMode=tag['signingMode'], artifactExpiresAt=rows[0]['expires_at'])
+        if tag['signingMode'] == 'cloud':
+            if manifest['details'].get('cloudReservation') != 'cloud-upload-reservation.json':
+                raise ValueError('Missing manifest-bound cloud reservation')
+            proof = json.loads((directory / 'cloud-upload-reservation.json').read_text())
+            if (proof.get('source') != start['source'] or proof.get('version') != manifest['version']
+                    or proof.get('build') != manifest['build'] or proof.get('absentBeforeExport') is not True
+                    or not isinstance(proof.get('reservations'), list) or len(proof['reservations']) > 1):
+                raise ValueError('Cloud reservation differs from sealed source')
+            payload['cloudReservation'] = proof
+        if environment.get('GITHUB_STEP_SUMMARY'):
+            with open(environment['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                summary.write(f"Package {rows[0]['id']} expires {rows[0]['expires_at']}. Keep the release line unchanged until recovery completes.\n")
     store.create('package', budget, payload)
 
 
@@ -181,9 +289,20 @@ def main(*, action=None):
         return
     store = records()
     if args.operation == 'export-start':
-        store.create('export-start', key(args.version, args.build),
-                     dict(source=source(), profile=args.profile, run_id=os.environ.get('GITHUB_RUN_ID'),
-                          attempt=os.environ.get('GITHUB_RUN_ATTEMPT')))
+        payload = dict(source=source(), profile=args.profile, run_id=os.environ.get('GITHUB_RUN_ID'),
+                       attempt=os.environ.get('GITHUB_RUN_ATTEMPT'))
+        budget = key(args.version, args.build)
+        existing = store.read('export-start', budget)
+        if existing is not None:
+            tag = store.read('tag-delivery', budget) or {}
+            if (existing != payload or os.environ.get('GITHUB_EVENT_NAME') != 'push'
+                    or tag.get('tag') != f'candidate/ios/v{args.version}.{args.build}-{args.profile}'
+                    or tag['tag'] != os.environ.get('RELEASE_TAG') or tag['runId'] != payload['run_id']
+                    or tag['attempt'] != payload['attempt'] or store.read('tag-retired', budget) is not None
+                    or store.read('package', budget) is not None or store.read('upload-start', budget) is not None):
+                raise ValueError('Allocation already recorded; reconcile instead of replaying')
+            return
+        store.create('export-start', budget, payload)
         return
     manifest = json.loads((args.directory / 'ios-manifest.json').read_text())
     budget = key(manifest['version'], manifest['build'])

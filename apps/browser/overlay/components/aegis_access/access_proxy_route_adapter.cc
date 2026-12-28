@@ -111,7 +111,12 @@ std::optional<net::ProxyServer> BuildRegisteredProxyServer(
 
 bool RegisteredProxyEndpoint::HasValidProxyAddress() const {
   if (transport == RegisteredProxyTransport::kHttps) {
-    return net::FixedHttpsProxyGroup(host, port) == proxy_group_id;
+#if defined(OFFICIAL_BUILD)
+    return false;
+#else
+    return ChannelAllowsFixedHttpsProxy(owner.channel) &&
+           net::FixedHttpsProxyGroup(host, port) == proxy_group_id;
+#endif
   }
   return !proxy_group_id.starts_with("fixed-https:") && port &&
          IsNumericLoopback(host) &&

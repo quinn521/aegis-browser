@@ -94,17 +94,39 @@ function verifyArtifact(file, artifact) {
   }
 }
 
+export function downloadJacoco(artifact, file, run = spawnSync) {
+  const mirror = new URL(artifact.url);
+  mirror.hostname = 'maven-central.storage-download.googleapis.com';
+  const partial = file + '.part';
+  for (const url of [artifact.url, mirror.href]) {
+    try {
+      const {error, signal, status, stdout} = run('curl', ['--disable', '--fail', '--silent', '--show-error',
+        '--write-out', '%{http_code}', '--output', partial, url], {encoding: 'utf8', timeout: 60000});
+      const http = /^[0-9]{3}$/u.test(stdout) ? stdout : 'unknown';
+      if (!error && !signal && status === 0 && http === '200') {
+        fs.chmodSync(partial, 0o600);
+        verifyArtifact(partial, artifact);
+        fs.renameSync(partial, file);
+        return url;
+      }
+      const reason = error?.code ?? (signal ? 'signal-' + signal : 'exit-' + status);
+      const detail = `JaCoCo ${artifact.file} ${new URL(url).hostname} HTTP ${http} (curl ${reason})`;
+      if (url !== artifact.url || error || signal || status !== 22 || !['429', '500', '502', '503', '504'].includes(http)) {
+        fail(detail);
+      }
+      console.warn(detail + '，改用固定 Maven Central 镜像');
+    } finally {
+      fs.rmSync(partial, {force: true});
+    }
+  }
+}
+
 function fetchJacoco({output}) {
   requireNewAbsolute(output, 'JaCoCo 输出目录');
   fs.mkdirSync(output, {mode: 0o700});
-  for (const artifact of [JACOCO_ARTIFACTS.cli, JACOCO_ARTIFACTS.runtime]) {
-    const file = path.join(output, artifact.file);
-    command('curl', ['--fail', '--location', '--silent', '--show-error', '--output', file, artifact.url], {timeout: 60000});
-    fs.chmodSync(file, 0o600);
-    verifyArtifact(file, artifact);
-  }
-  const record = {source: 'Maven Central', version: JACOCO_ARTIFACTS.version,
-    artifacts: [JACOCO_ARTIFACTS.cli, JACOCO_ARTIFACTS.runtime]};
+  const artifacts = [JACOCO_ARTIFACTS.cli, JACOCO_ARTIFACTS.runtime];
+  const downloadUrls = artifacts.map(artifact => downloadJacoco(artifact, path.join(output, artifact.file)));
+  const record = {source: 'Maven Central', version: JACOCO_ARTIFACTS.version, artifacts, downloadUrls};
   save(path.join(output, 'tools.json'), record);
   console.log(JSON.stringify(record, null, 2));
 }

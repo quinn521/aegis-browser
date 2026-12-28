@@ -5,10 +5,15 @@
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/webui/aegis/link_background_sync.h"
-#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"
+#if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/ui/webui/aegis/link_background_sync.h"  // nogncheck
+#include "chrome/browser/ui/webui/aegis/link_first_run_choice.h"  // nogncheck
+#endif
 #include "chrome/browser/ui/webui/aegis/link_portal_origin.h"
-#include "chrome/browser/ui/webui/aegis/link_vault_passwords.h"
+#if !BUILDFLAG(IS_ANDROID)
+// Android 不构建桌面密码库；账号会话仍由门户核验与核心栅栏维护。
+#include "chrome/browser/ui/webui/aegis/link_vault_passwords.h"  // nogncheck
+#endif
 #include "chrome/common/aegis/link_account.h"
 #include "chrome/common/webui_url_constants.h"
 #include "components/prefs/pref_service.h"
@@ -17,9 +22,13 @@
 #include "net/base/isolation_info.h"
 #include "net/base/load_flags.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "ui/base/page_transition_types.h"
+#include "url/gurl.h"
 #include "url/origin.h"
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
-#include "chrome/browser/ui/webui/aegis/link_subscription.h"
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/ui/webui/aegis/link_account_core.h"  // nogncheck
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#include "chrome/browser/ui/webui/aegis/link_subscription.h"  // nogncheck
 #endif
 
 namespace aegis::link {
@@ -48,7 +57,9 @@ bool AcceptSession(Profile* profile,
   const auto* csrf = data.FindString("csrf_token");
   if (!profile->IsRegularProfile() || profile->IsOffTheRecord() || !principal ||
       !csrf || csrf->empty()) {
+#if !BUILDFLAG(IS_ANDROID)
     ClearVaultProfile(profile);
+#endif
     return false;
   }
   const auto* kind = principal->FindString("kind");
@@ -56,7 +67,9 @@ bool AcceptSession(Profile* profile,
   const auto* email = principal->FindString("email");
   if (!kind || *kind != "user" || !id || id->empty() || !email ||
       email->empty()) {
+#if !BUILDFLAG(IS_ANDROID)
     ClearVaultProfile(profile);
+#endif
     return false;
   }
   // 门户 Cookie 可能仍然有效。只有显式登录的成功回执能恢复本机关联。
@@ -65,19 +78,30 @@ bool AcceptSession(Profile* profile,
     profile->GetPrefs()->ClearPref(kLocallyUnlinked);
   }
   // 仅更新身份边界。普通登录不读取本机密码，也不会自动开库。
+#if !BUILDFLAG(IS_ANDROID)
   BindVaultProfile(profile, *id, *csrf);
+#endif
   const auto* name = principal->FindString("display_name");
   profile->GetPrefs()->SetString(kEmail, *email);
   profile->GetPrefs()->SetString(kDisplayName, name ? *name : "");
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+  // 未开放加速的渠道仍允许普通 Link 登录，不能让加速核心撤销该身份。
+  if (IsAccountAccelerationAdmitted(profile)) {
+    SetAccountCoreSession(profile, *id);
+  }
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   SetProxyAccount(profile, *id);
 #endif
   return true;
 }
 
 void ClearSession(Profile* profile) {
+#if !BUILDFLAG(IS_ANDROID)
   ClearVaultProfile(profile);
-#if BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
+#endif
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ANDROID)
+  SetAccountCoreSession(profile, "");
+#elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_X86_64)
   SetProxyAccount(profile, "");
 #endif
   profile->GetPrefs()->ClearPref(kEmail);
@@ -85,6 +109,13 @@ void ClearSession(Profile* profile) {
 }
 
 void FinishBrowserLogin(content::WebContents* contents) {
+#if BUILDFLAG(IS_ANDROID)
+  content::NavigationController::LoadURLParams target(
+      GURL(kAndroidAccountPage));
+  target.should_replace_current_entry = true;
+  target.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
+  contents->GetController().LoadURLWithParams(target);
+#else
   // 同账号再次登录时邮箱偏好不变，仍需显式恢复同步。
   RequestBackgroundSync(
       Profile::FromBrowserContext(contents->GetBrowserContext()));
@@ -97,5 +128,6 @@ void FinishBrowserLogin(content::WebContents* contents) {
   target.should_replace_current_entry = true;
   target.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
   contents->GetController().LoadURLWithParams(target);
+#endif
 }
 }  // namespace aegis::link

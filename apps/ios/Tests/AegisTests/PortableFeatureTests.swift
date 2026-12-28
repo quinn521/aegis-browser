@@ -61,6 +61,24 @@ final class PortableFeatureTests: XCTestCase {
         XCTAssertEqual(restored.site(for: site).resolvedEnvironment?.language, "en-GB")
     }
 
+    func testSiteEnvironmentLanguageValidationOnSave() throws {
+        let prefs = BrowserPreferences(defaults: defaults)
+        let site = try XCTUnwrap(URL(string: "https://example.org"))
+        let longTag = "en-x" + String(repeating: "-abcdefgh", count: 14)
+        for tag in ["enUS", "zhCN", "de-1996-1996", "en_US", "en-u", longTag] {
+            let environment = SiteEnvironment(language: tag)
+            let preset = SiteEnvironmentPreset(name: "Test", region: "亚洲", environment: environment)
+            XCTAssertThrowsError(try prefs.applyEnvironment(environment, to: site), tag)
+            XCTAssertThrowsError(try prefs.storePreset(preset, replacing: false), tag)
+        }
+        XCTAssertNil(prefs.site(for: site).environment)
+        XCTAssertTrue(prefs.environmentPresets.isEmpty)
+        for tag in ["", "zh-Hant-TW", "es-419", "de-1996", "en-US-u-ca-gregory-nu-latn", "fr-x-test"] {
+            try prefs.applyEnvironment(.init(language: " \(tag) ", timeZone: "UTC"), to: site)
+            XCTAssertEqual(prefs.site(for: site).environment?.language, tag)
+        }
+    }
+
     func testSiteEnvironmentPresetSnapshotsSurviveEditingDeletionAndRestart() throws {
         let prefs = BrowserPreferences(defaults: defaults)
         let site = try XCTUnwrap(URL(string: "https://example.org/a"))
@@ -520,6 +538,30 @@ final class PortableFeatureTests: XCTestCase {
         XCTAssertThrowsError(try ReadingLibrary.pdfRecord(data: Data("bad".utf8), name: "坏文件.pdf", page: 1))
     }
 
+    func testLibraryCaptureBindsBothOriginalAndTranslatedReadingToTheCapturedDocument() async throws {
+        let browser = session()
+        let tab = try await loaded(browser)
+        let lifetime = AssistantOperationLifetime(applicationIsActive: { true })
+        let original = try await ReadingDraft.capture(tab: tab, browser: browser)
+        let page = try await tab.pageTranslation()
+        try await tab.checkPageTranslation(page, applying: page.segments.map { "译文 " + $0 }, language: "简体中文")
+        let translated = try await ReadingDraft.capture(tab: tab, browser: browser)
+        XCTAssertFalse(translated.record.translation.isEmpty)
+        let captures = [original, translated]
+        let approvals = try captures.map { draft in
+            let source = try XCTUnwrap(draft.source)
+            return try XCTUnwrap(TranslationAuthorization(browser: browser, lifetime: lifetime, source: source))
+        }
+        let saved = try XCTUnwrap(TranslationAuthorization(browser: browser, lifetime: lifetime, source: nil))
+        tab.reload()
+        try await waitUntil { !tab.isLoading && tab.url?.path == "/article" }
+        for (draft, approval) in zip(captures, approvals) {
+            XCTAssertThrowsError(try approval.check(browser: browser, lifetime: lifetime))
+            XCTAssertNil(TranslationAuthorization(browser: browser, lifetime: lifetime, source: draft.source))
+        }
+        XCTAssertNoThrow(try saved.check(browser: browser, lifetime: lifetime))
+    }
+
     func testTranslationRejectsToolsBlankAndOversizedInput() throws {
         XCTAssertEqual(try ReadingTranslation.decode("{\"translation\":\"译文\"}"), "译文")
         for text in ["{\"translation\":\"\"}", "{\"translation\":\"ok\",\"tool\":\"run\"}", "```json\n{\"translation\":\"ok\"}\n```", "{\"translation\":12}"] {
@@ -595,6 +637,15 @@ final class PortableFeatureTests: XCTestCase {
             XCTAssertThrowsError(try ReadingTranslation.decodeSegments(invalid, count: 6))
         }
         XCTAssertThrowsError(try ReadingTranslation.decodeSegments(wrapped, count: 5))
+    }
+
+    func testPageTranslationCountsSeparatorsInTheSavedText() throws {
+        let overLimit = [String(repeating: "甲", count: 47_997), "乙", "丙"]
+        let valid = [String(repeating: "甲", count: 47_996), "乙", "丙"]
+        XCTAssertEqual(try ReadingTranslation.validatedSegments(valid, count: 3).joined(separator: "\n").count, 48_000)
+        XCTAssertThrowsError(try ReadingTranslation.validatedSegments(overLimit, count: 3))
+        let reply = try JSONEncoder().encode(["translations": overLimit])
+        XCTAssertThrowsError(try ReadingTranslation.decodeSegments(String(decoding: reply, as: UTF8.self), count: 3))
     }
 
     func testPageTranslationRequiresCompleteOrderedText() throws {

@@ -11,6 +11,8 @@ is not reported as an enterprise rollback.
  chrome/browser/updater/browser_updater_client_util_mac.mm | 18 ++++++++++++++++--
  1 file changed, 16 insertions(+), 2 deletions(-)
 
+diff --git a/chrome/browser/updater/browser_updater_client_util_mac.mm b/chrome/browser/updater/browser_updater_client_util_mac.mm
+index 903abd4ab5b95f61e7e516ce6c80a10c980ad80d..ce7ccfd4b8a9915f62695d9c092dfe16f0fa7ba5 100644
 --- a/chrome/browser/updater/browser_updater_client_util_mac.mm
 +++ b/chrome/browser/updater/browser_updater_client_util_mac.mm
 @@ -45,6 +45,7 @@

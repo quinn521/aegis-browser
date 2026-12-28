@@ -137,9 +137,10 @@ public struct ModelClient: Sendable {
     }
 
     /// 结构化阅读结果仍是文字；调用方必须校验完整结构，不会执行模型输出中的代码。
-    public func completeStructured(goal: String, sources: [String], language: String, disableLocalQwenThinking: Bool = false) async throws -> String {
+    public func completeStructured(goal: String, sources: [String], language: String, disableLocalQwenThinking: Bool = false,
+                                   beforeSend: (@MainActor @Sendable () throws -> Void)? = nil) async throws -> String {
         let body = try completionRequest(goal: goal, sources: sources, language: language, structured: true, disableLocalQwenThinking: disableLocalQwenThinking)
-        return try Self.decodeCompletion(try await perform(body), provider: configuration.provider)
+        return try Self.decodeCompletion(try await perform(body, beforeSend: beforeSend), provider: configuration.provider)
     }
 
     public func streamComplete(goal: String, sources: [String], language: String,
@@ -279,13 +280,17 @@ public struct ModelClient: Sendable {
         return request
     }
 
-    private func perform(_ request: URLRequest) async throws -> Data {
+    private func perform(_ request: URLRequest, beforeSend: (@MainActor @Sendable () throws -> Void)? = nil) async throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         let session = URLSession(configuration: config, delegate: ModelRedirectGuard(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         do {
+            if let beforeSend {
+                try await beforeSend()
+                try Task.checkCancellation()
+            }
             let (stream, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw ModelClientError.invalidResponse }
             try Self.validateHTTP(http)
