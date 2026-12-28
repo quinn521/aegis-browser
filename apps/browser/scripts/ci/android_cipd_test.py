@@ -20,52 +20,12 @@ from types import SimpleNamespace
 import zipfile
 
 import android_build_snapshot as snapshots
+from android_test_git import install_test_git
 import android_cipd as cipd
 
 
-_FAST_GIT_TEMP = None
-_ORIGINAL_MODULE_PATH = None
-
-
-def _resolve_darwin_native_git():
-    try:
-        found = subprocess.check_output(['xcrun', '--find', 'git'], text=True, stderr=subprocess.DEVNULL).strip()
-        if found and Path(found).is_file() and os.access(found, os.X_OK):
-            return found
-    except (OSError, subprocess.SubprocessError):
-        pass
-    for candidate in ('/Applications/Xcode.app/Contents/Developer/usr/bin/git',
-                      '/Library/Developer/CommandLineTools/usr/bin/git'):
-        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    return None
-
-
 def setUpModule():
-    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
-    if sys.platform != 'darwin':
-        return
-    found = _resolve_darwin_native_git()
-    if not found:
-        return
-    _FAST_GIT_TEMP = tempfile.TemporaryDirectory(prefix='aegis-fast-git-')
-    bin_dir = Path(_FAST_GIT_TEMP.name)
-    bin_dir.chmod(0o700)
-    (bin_dir / 'git').symlink_to(found)
-    _ORIGINAL_MODULE_PATH = os.environ.get('PATH')
-    os.environ['PATH'] = f'{bin_dir}{os.pathsep}{_ORIGINAL_MODULE_PATH}' if _ORIGINAL_MODULE_PATH else str(bin_dir)
-
-
-def tearDownModule():
-    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
-    if _ORIGINAL_MODULE_PATH is not None:
-        os.environ['PATH'] = _ORIGINAL_MODULE_PATH
-        _ORIGINAL_MODULE_PATH = None
-    elif _FAST_GIT_TEMP is not None:
-        os.environ.pop('PATH', None)
-    if _FAST_GIT_TEMP is not None:
-        _FAST_GIT_TEMP.cleanup()
-        _FAST_GIT_TEMP = None
+    install_test_git()
 
 
 @unittest.skipUnless(os.name == 'posix', 'Android transition requires POSIX ownership and flock')
@@ -949,7 +909,7 @@ else:
         self.assertEqual(self.marker.read_text(), f'{self.site}\n')
 
     def test_pin_switch_authenticates_the_outgoing_chromium_and_v8_profile(self):
-        native_git = (_resolve_darwin_native_git() if sys.platform == 'darwin' else None) or shutil.which('git')
+        native_git = shutil.which('git')
         git_env = {**self.env, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
         v8 = self.source / 'v8'
         v8.mkdir()

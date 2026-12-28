@@ -17,6 +17,7 @@ import time
 from unittest.mock import call, patch, Mock
 from types import SimpleNamespace
 import android_build_snapshot as snapshots
+from android_test_git import install_test_git
 
 from android_build_snapshot import copy_source, copy_regular, create_snapshot, run_build
 from android_build_snapshot import snapshot_git, record_snapshot, retained_snapshot, verify_private_inputs
@@ -59,49 +60,25 @@ def run_build_shell_fixture(script, tools, env, *args, cwd=None):
                           capture_output=True, encoding='utf-8', errors='backslashreplace')
 
 
-_FAST_GIT_TEMP = None
-_ORIGINAL_MODULE_PATH = None
-
-
-def _resolve_darwin_native_git():
-    try:
-        found = subprocess.check_output(['xcrun', '--find', 'git'], text=True, stderr=subprocess.DEVNULL).strip()
-        if found and Path(found).is_file() and os.access(found, os.X_OK):
-            return found
-    except (OSError, subprocess.SubprocessError):
-        pass
-    for candidate in ('/Applications/Xcode.app/Contents/Developer/usr/bin/git',
-                      '/Library/Developer/CommandLineTools/usr/bin/git'):
-        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    return None
-
-
 def setUpModule():
-    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
-    if sys.platform != 'darwin':
-        return
-    found = _resolve_darwin_native_git()
-    if not found:
-        return
-    _FAST_GIT_TEMP = tempfile.TemporaryDirectory(prefix='aegis-fast-git-')
-    bin_dir = Path(_FAST_GIT_TEMP.name)
-    bin_dir.chmod(0o700)
-    (bin_dir / 'git').symlink_to(found)
-    _ORIGINAL_MODULE_PATH = os.environ.get('PATH')
-    os.environ['PATH'] = f'{bin_dir}{os.pathsep}{_ORIGINAL_MODULE_PATH}' if _ORIGINAL_MODULE_PATH else str(bin_dir)
+    install_test_git()
 
 
-def tearDownModule():
-    global _FAST_GIT_TEMP, _ORIGINAL_MODULE_PATH
-    if _ORIGINAL_MODULE_PATH is not None:
-        os.environ['PATH'] = _ORIGINAL_MODULE_PATH
-        _ORIGINAL_MODULE_PATH = None
-    elif _FAST_GIT_TEMP is not None:
-        os.environ.pop('PATH', None)
-    if _FAST_GIT_TEMP is not None:
-        _FAST_GIT_TEMP.cleanup()
-        _FAST_GIT_TEMP = None
+class DarwinTestGitTests(unittest.TestCase):
+    def test_falls_back_to_validated_system_git(self):
+        from android_test_git import darwin_git
+        with (patch('android_test_git.trusted_program', side_effect=[ValueError('untrusted'), '/usr/bin/git']) as check,
+              patch('android_test_git.os.access', return_value=True)):
+            self.assertEqual(darwin_git(), '/usr/bin/git')
+            self.assertEqual(check.call_args_list, [
+                call('/Library/Developer/CommandLineTools/usr/bin/git'), call('/usr/bin/git')])
+
+    def test_no_implicit_path_fallback(self):
+        from android_test_git import darwin_git
+        with (patch('android_test_git.trusted_program', side_effect=[FileNotFoundError(), '/usr/bin/git']),
+              patch('android_test_git.os.access', return_value=False),
+              self.assertRaisesRegex(RuntimeError, 'No trusted')):
+            darwin_git()
 
 
 @unittest.skipUnless(os.name == 'posix', 'Android snapshots use POSIX account isolation')
