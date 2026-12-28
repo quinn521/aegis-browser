@@ -23,6 +23,9 @@
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/aegis/aegis_download_prefs.h"
+#if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/aegis/question_panel.h"
+#endif
 #include "chrome/browser/aegis/aegis_service.h"
 #include "chrome/browser/aegis/aegis_service_factory.h"
 #if BUILDFLAG(IS_MAC)
@@ -86,7 +89,6 @@ constexpr base::TimeDelta kMetalinkRequestTtl = base::Minutes(1);
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 constexpr base::TimeDelta kTorrentRequestTtl = base::Minutes(1);
 constexpr size_t kMaxTorrentBytes = 4 * 1024 * 1024;
-constexpr size_t kMaxMagnetBytes = 16 * 1024;
 constexpr size_t kMaxTorrentFiles = 2048;
 
 #endif
@@ -757,7 +759,7 @@ base::DictValue AegisUIHandler::BuildStatus() {
                  LinkAccountHandler::IsQuotaPageAvailable(profile));
   const bool browser_agent_available =
       supported_profile &&
-      base::FeatureList::IsEnabled(aegis::features::kAegisAgent);
+      aegis::features::IsAgentPanelEnabled();
   status.Set("browserAgentAvailable", browser_agent_available);
   status.Set("browserAgentEnabled",
              browser_agent_available &&
@@ -840,7 +842,16 @@ void AegisUIHandler::OnAegisStateChanged() {
 void AegisUIHandler::HandleGetStatus(const base::ListValue& args) {
   AllowJavascript();
   const base::Value& callback_id = args[0];
-  ResolveJavascriptCallback(callback_id, BuildStatus());
+  auto status = BuildStatus();
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  if (status.FindBool("torrentSupported").value_or(false)) {
+    auto magnet = aegis::TakeMagnetPreview(*web_ui()->GetWebContents());
+    if (!magnet.empty()) {
+      status.Set("magnetPreview", std::move(magnet));
+    }
+  }
+#endif
+  ResolveJavascriptCallback(callback_id, status);
 }
 
 #if BUILDFLAG(IS_MAC)
@@ -1490,7 +1501,7 @@ void AegisUIHandler::HandleSetModuleEnabled(const base::ListValue& args) {
     const bool agent_profile_supported =
         aegis::IsAegisProfileSupported(profile);
     if (!agent_profile_supported ||
-        !base::FeatureList::IsEnabled(aegis::features::kAegisAgent)) {
+        !aegis::features::IsAgentPanelEnabled()) {
       base::DictValue status = BuildStatus();
       status.Set("ok", false);
       status.Set("error", "Browser Agent feature is unavailable");
@@ -1530,7 +1541,7 @@ void AegisUIHandler::HandleOpenBrowserAgent(const base::ListValue& args) {
       section == "workspace" ? "?view=reading" : "";
   Profile* profile = Profile::FromWebUI(web_ui());
   if (!aegis::IsAegisProfileSupported(profile) ||
-      !base::FeatureList::IsEnabled(aegis::features::kAegisAgent) ||
+      !aegis::features::IsAgentPanelEnabled() ||
       (!reading_settings &&
        !profile->GetPrefs()->GetBoolean(aegis::prefs::kAgentEnabled))) {
     status.Set("ok", false);
@@ -1548,12 +1559,12 @@ void AegisUIHandler::HandleOpenBrowserAgent(const base::ListValue& args) {
   SidePanelUI* side_panel =
       browser ? SidePanelUI::From(browser) : nullptr;
   if (!aegis::IsAegisProfileSupported(profile) || !browser || !side_panel ||
-      !base::FeatureList::IsEnabled(aegis::features::kAegisAgent) ||
+      !aegis::features::IsAgentPanelEnabled() ||
       !profile->GetPrefs()->GetBoolean(aegis::prefs::kAgentEnabled)) {
     status.Set("ok", false);
     status.Set("error", "Enable Browser Agent before opening it");
   } else {
-    side_panel->Show(SidePanelEntry::Id::kAegisAgent,
+    side_panel->Show(aegis::AssistantEntry(),
                      SidePanelOpenTrigger::kAegisAgent);
     status.Set("ok", true);
   }
@@ -2072,7 +2083,7 @@ void AegisUIHandler::HandleParseMagnet(const base::ListValue& args) {
   pending_torrent_.reset();
   const std::string& magnet_uri = args[1].GetString();
   base::DictValue failure;
-  if (magnet_uri.empty() || magnet_uri.size() > kMaxMagnetBytes) {
+  if (magnet_uri.empty() || magnet_uri.size() > aegis::kMaxMagnetPreviewBytes) {
     failure.Set("ok", false);
     failure.Set("error", "magnet link is invalid or too large");
     ResolveJavascriptCallback(args[0], failure);

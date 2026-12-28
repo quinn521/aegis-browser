@@ -58,6 +58,10 @@ final class ModelConnection: ObservableObject {
         models = []
     }
 
+    var matchedSingleModel: Bool {
+        models.count == 1 && models.first == configuration.model
+    }
+
     func detect() {
         cancel()
         let id = UUID()
@@ -81,6 +85,7 @@ final class ModelConnection: ObservableObject {
                 self.models = names
                 if self.configuration.model.isEmpty, let first = names.first { self.configuration.model = first }
                 self.message = names.isEmpty ? interfaceText("未列出模型，请手动填写名称。")
+                    : self.matchedSingleModel ? interfaceText("已选择唯一可用的模型，请保存。")
                     : AegisLocalization.string("连接成功，请选择模型并保存。")
             case .failure(let error):
                 self.message = error.localizedDescription
@@ -88,7 +93,8 @@ final class ModelConnection: ObservableObject {
         }
     }
 
-    func save(in settings: BrowserSettings) {
+    @discardableResult
+    func save(in settings: BrowserSettings) -> Bool {
         do {
             _ = try configuration.validatedURL()
             guard !configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -100,7 +106,11 @@ final class ModelConnection: ObservableObject {
             key = ""
             hasSavedKey = !credential(configuration).isEmpty
             message = AegisLocalization.string("模型设置已保存。")
-        } catch { message = error.localizedDescription }
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
     }
 
     func removeKey() {
@@ -115,11 +125,13 @@ final class ModelConnection: ObservableObject {
 }
 
 struct ModelSettingsView: View {
+    var onSaved: (() -> Void)?
     @EnvironmentObject private var settings: BrowserSettings
     @Environment(\.locale) private var locale
     @StateObject private var connection = ModelConnection()
     @State private var filter = ""
     @State private var clearing = false
+    @State private var detectionVisible = false
     @FocusState private var editing: Bool
 
     private func field<Value: Equatable>(_ path: WritableKeyPath<ModelConfiguration, Value>) -> Binding<Value> {
@@ -159,6 +171,7 @@ struct ModelSettingsView: View {
                 } else {
                     Button("检测可用模型") { editing = false; filter = ""; connection.detect() }
                         .accessibilityIdentifier("detect-models")
+                        .onScrollVisibilityChange(threshold: 0.95) { detectionVisible = $0 }
                 }
                 if let message = connection.message {
                     Text(message).font(.callout).textSelection(.enabled).accessibilityIdentifier("model-status")
@@ -177,12 +190,14 @@ struct ModelSettingsView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .accessibilityIdentifier("model-filter")
                 }
-                ForEach(connection.models.filter { filter.isEmpty || $0.localizedStandardContains(filter) }, id: \.self) { name in
-                    Button { connection.update(\.model, name) } label: {
-                        HStack {
-                            Text(name)
-                            Spacer()
-                            if name == connection.configuration.model { Image(systemName: "checkmark").accessibilityHidden(true) }
+                if !connection.matchedSingleModel {
+                    ForEach(connection.models.filter { filter.isEmpty || $0.localizedStandardContains(filter) }, id: \.self) { name in
+                        Button { connection.update(\.model, name) } label: {
+                            HStack {
+                                Text(name)
+                                Spacer()
+                                if name == connection.configuration.model { Image(systemName: "checkmark").accessibilityHidden(true) }
+                            }
                         }
                     }
                 }
@@ -204,11 +219,24 @@ struct ModelSettingsView: View {
         }
         .localizedNavigationTitle("模型服务")
         .navigationBarTitleDisplayMode(.inline)
-        .guardSettingsDraft(connection.dirty)
+        .guardSettingsDraft(connection.dirty, editing: $editing)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("保存设置") { editing = false; connection.save(in: settings) }
-                    .disabled(connection.busy).accessibilityIdentifier("save-model")
+                Button("保存设置") {
+                    editing = false
+                    if connection.save(in: settings) { onSaved?() }
+                }.disabled(connection.busy || connection.configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("save-model")
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                if editing {
+                    if !detectionVisible && !connection.busy {
+                        Button("检测可用模型") { editing = false; filter = ""; connection.detect() }
+                            .accessibilityIdentifier("keyboard-detect-models")
+                    }
+                    Spacer()
+                    Button("收起键盘") { editing = false }.accessibilityIdentifier("model-dismiss-keyboard")
+                }
             }
         }
         .alert(interfaceText("清除已保存的密钥"), isPresented: $clearing) {

@@ -28,6 +28,7 @@
 #include "chrome/browser/aegis/aegis_service_factory.h"
 #include "chrome/browser/ui/webui/aegis_agent/assistant_browser_broker.h"
 #include "chrome/browser/ui/webui/aegis_agent/assistant_native_channel.h"
+#include "chrome/common/aegis/features.h"
 #include "crypto/hash.h"
 
 #if BUILDFLAG(IS_WIN)
@@ -57,13 +58,43 @@ const char* RuntimeText(std::string_view locale,
              : simplified;
 }
 
-constexpr char kRuntimeSwitch[] = "aegis-assistant-runtime";
 constexpr char kNodeSwitch[] = "aegis-assistant-node";
 constexpr char kModelSwitch[] = "aegis-assistant-model-config";
 constexpr char kNativeChannelSwitch[] = "aegis-assistant-native-channel";
 constexpr char kProfileRuntimeKey[] = "aegis-assistant-runtime-v1";
 constexpr size_t kMaxDiagnosticBytes = 32 * 1024;
 constexpr size_t kMaxDiagnosticEvents = 512;
+constexpr auto kStartupTimeout = base::Seconds(45);
+
+#if BUILDFLAG(IS_WIN)
+constexpr auto kProgressInterval = base::Seconds(15);
+constexpr auto kMaxStartupTimeout = base::Seconds(120);
+
+// 仅在启动期检查助手进程自身的读取进度。无进展、取样失败或到达
+// 总时限时均不续期。沿用原截止点，避免轮询延迟累积成额外等待。
+struct StartupReads {
+  base::TimeDelta extended;
+  std::optional<uint64_t> last_bytes;
+
+  bool ShouldSample(base::TimeDelta remaining) const {
+    if (!last_bytes) {
+      // 在首次截止前 15 秒记下基线，不能拿进程创建以来的总量当进度。
+      return remaining.is_positive() && remaining <= kProgressInterval;
+    }
+    return !remaining.is_positive() && remaining > -kProgressInterval &&
+           kStartupTimeout + extended < kMaxStartupTimeout;
+  }
+
+  bool Advance(uint64_t bytes) {
+    const bool progressed = last_bytes && bytes > *last_bytes;
+    last_bytes = bytes;
+    if (progressed) {
+      extended += kProgressInterval;
+    }
+    return progressed;
+  }
+};
+#endif
 
 // AegisService exposes the owned DevTools endpoint as the validated
 // host:port pair used by its settings UI. The assistant Host accepts a URL
@@ -103,6 +134,7 @@ const char* StageName(StartupStage stage) {
     case StartupStage::kChildOriginOther: return "child_origin_other";
     case StartupStage::kHostStart: return "host_start";
     case StartupStage::kProcessCreated: return "process_created";
+    case StartupStage::kStartupExtended: return "startup_extended";
     case StartupStage::kReadyVerified: return "ready_verified";
     case StartupStage::kHostFailed: return "host_failed";
     case StartupStage::kBootstrapRequest: return "bootstrap_request";
@@ -188,6 +220,7 @@ struct AssistantRuntime::Child {
   // The browser owns the Host and its descendants, including an optional local
   // vision runner. Never inherit this handle: its last close revokes the tree.
   base::win::ScopedHandle job;
+  std::optional<StartupReads> startup_reads;
 #endif
   base::FilePath ready_path;
   std::string error;
@@ -217,13 +250,24 @@ bool IsAssistantMode() {
 #if BUILDFLAG(IS_ANDROID)
   return false;
 #else
-  return base::CommandLine::ForCurrentProcess()->HasSwitch(kRuntimeSwitch);
+  return !aegis::features::BundledAssistantRoot().empty() ||
+         base::CommandLine::ForCurrentProcess()->HasSwitch(aegis::features::kAssistantRuntimeSwitch);
 #endif
 }
 
 bool IsAssistantProfileSupported(const Profile* profile) {
   return profile && profile->IsRegularProfile() && !profile->IsGuestSession() &&
          !profile->IsSystemProfile();
+}
+
+base::TimeDelta AssistantRuntime::SurfaceBootstrapTimeout() {
+#if BUILDFLAG(IS_WIN)
+  if (!aegis::features::BundledAssistantRoot().empty()) {
+    // 服务就绪后还需等待原生通道注册侧栏（最多 10 秒）与回调调度。
+    return kMaxStartupTimeout + base::Seconds(15);
+  }
+#endif
+  return base::Seconds(50);
 }
 
 AssistantRuntime* AssistantRuntime::Get(Profile* profile) {
@@ -255,8 +299,9 @@ AssistantRuntime::AssistantRuntime(Profile* profile)
       base::BindRepeating(&AssistantRuntime::OnActionContextChanged,
                           weak_factory_.GetWeakPtr()));
   const auto* command = base::CommandLine::ForCurrentProcess();
-  native_channel_enabled_ = command->HasSwitch(kNativeChannelSwitch);
-  native_channel_valid_ = !native_channel_enabled_ ||
+  native_channel_enabled_ = !aegis::features::BundledAssistantRoot().empty() ||
+                            command->HasSwitch(kNativeChannelSwitch);
+  native_channel_valid_ = !command->HasSwitch(kNativeChannelSwitch) ||
       command->GetSwitchValueASCII(kNativeChannelSwitch) == "stdio-v2";
 }
 
@@ -530,13 +575,19 @@ std::unique_ptr<AssistantRuntime::Child> AssistantRuntime::Launch(
     return child;
   }
   const auto* command = base::CommandLine::ForCurrentProcess();
-  const auto runtime = command->GetSwitchValuePath(kRuntimeSwitch);
-  const auto node = command->GetSwitchValuePath(kNodeSwitch);
-  const auto config = command->GetSwitchValuePath(kModelSwitch);
-  const auto entry = runtime.AppendASCII("dist")
-                         .AppendASCII("src")
-                         .AppendASCII("server")
-                         .AppendASCII("main.js");
+  const auto bundle = aegis::features::BundledAssistantRoot();
+  const auto runtime = bundle.empty()
+      ? command->GetSwitchValuePath(aegis::features::kAssistantRuntimeSwitch)
+      : bundle.AppendASCII("assistant");
+  const auto node = bundle.empty()
+      ? command->GetSwitchValuePath(kNodeSwitch)
+      : bundle.AppendASCII("tools").AppendASCII("node").AppendASCII("node.exe");
+  const auto config = bundle.empty() ? command->GetSwitchValuePath(kModelSwitch)
+                                     : base::FilePath();
+  const auto entry = bundle.empty()
+      ? runtime.AppendASCII("dist").AppendASCII("src")
+            .AppendASCII("server").AppendASCII("main.js")
+      : bundle.AppendASCII("bootstrap.mjs");
   if (!runtime.IsAbsolute() || !node.IsAbsolute() ||
       (!config.empty() && (!config.IsAbsolute() || !base::PathExists(config))) ||
       !base::PathExists(entry) || !base::PathExists(node) ||
@@ -564,6 +615,9 @@ std::unique_ptr<AssistantRuntime::Child> AssistantRuntime::Launch(
   options.current_directory = runtime;
 #if BUILDFLAG(IS_WIN)
   options.start_hidden = true;
+  if (!bundle.empty()) {
+    child->startup_reads.emplace();
+  }
   child->job.Set(::CreateJobObjectW(nullptr, nullptr));
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
   limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -712,7 +766,7 @@ void AssistantRuntime::Start() {
     wait_for_playwright_endpoint = service->IsAiControlEnabled() &&
                                    playwright_endpoint.empty();
   }
-  deadline_ = base::TimeTicks::Now() + base::Seconds(45);
+  deadline_ = base::TimeTicks::Now() + kStartupTimeout;
   timer_.Start(FROM_HERE, base::Milliseconds(200), this, &AssistantRuntime::Poll);
   if (wait_for_playwright_endpoint) {
     pending_ready_path_ = ready_path;
@@ -749,7 +803,19 @@ void AssistantRuntime::Poll() {
   if (state_ != State::kStarting) {
     return;
   }
-  if (base::TimeTicks::Now() >= deadline_) {
+  const auto now = base::TimeTicks::Now();
+#if BUILDFLAG(IS_WIN)
+  if (child_ && child_->startup_reads &&
+      child_->startup_reads->ShouldSample(deadline_ - now)) {
+    IO_COUNTERS io = {};
+    if (::GetProcessIoCounters(child_->process.Handle(), &io) &&
+        child_->startup_reads->Advance(io.ReadTransferCount)) {
+      deadline_ += kProgressInterval;
+      RecordStartup(StartupStage::kStartupExtended);
+    }
+  }
+#endif
+  if (now >= deadline_) {
     Fail(RuntimeText(
         AssistantUiLocale(),
         "助手服务启动超时。请重新打开侧栏；如仍失败，请联系管理员（HOST_START_"

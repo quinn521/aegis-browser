@@ -34,9 +34,15 @@ def apply_hunk(lines, header, source):
     # Untouched vendor lines need no checkout. Known lines must match the
     # preimage, including context received from earlier patches.
     source.extend([None] * max(0, index + old_count - len(source)))
-    for known, expected in zip(source[index:index + old_count], old):
-        if known is not None and known != expected:
-            raise ValueError(f"Unexpected hunk preimage at {start}: {known!r}")
+    if any(known is not None and known != expected
+           for known, expected in zip(source[index:index + old_count], old)):
+        # Chromium rebases move code between patch generations. Only relocate
+        # to a unique, fully known preimage. Unknown lines are not wildcards.
+        matches = [i for i, line in enumerate(source)
+                   if line == old[0] and source[i:i + old_count] == old]
+        if len(matches) != 1:
+            raise ValueError(f"Unexpected or ambiguous hunk preimage at {start}")
+        index = matches[0]
     source[index:index + old_count] = new
 
 
@@ -73,7 +79,38 @@ def enum_entries(lines, pattern):
     return entries
 
 
+class SparsePatchTests(unittest.TestCase):
+    def test_relocates_only_a_unique_complete_preimage(self):
+        header = HUNK.match("@@ -1,2 +1,2 @@")
+        lines = [" anchor\n", "-old\n", "+new\n"]
+        original = ["anchor\n", "old\n"]
+        source = ["other\n", None, *original]
+        apply_hunk(iter(lines), header, source)
+        self.assertEqual(source, ["other\n", None, "anchor\n", "new\n"])
+        for tail in (["anchor\n", None], [*original, *original], ["anchor\n", "changed\n"]):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                apply_hunk(iter(lines), header, ["other\n", None, *tail])
+
+
 class ContextMenuUmaCompatibilityTests(unittest.TestCase):
+    def test_desktop_image_recognition_has_matching_menu_ids(self):
+        # 菜单分派在取图前会校验通用编号，缺项会直接终止进程。
+        sources = patched_sources(BROWSER / "patches")
+        command = "IDC_CONTENT_CONTEXT_RECOGNIZE_IMAGE"
+        cpp = enum_entries(sources[CPP], re.compile(rf"\{{{command},\s*(\d+)\}},"))
+        self.assertEqual(cpp, {GENERAL: [177], SPECIFIC: [38]})
+        for enum, label in ((GENERAL, command), (SPECIFIC, "Recognize image text")):
+            xml = enum_entries(sources[XML], re.compile(rf'<int value="(\d+)" label="{label}"/>'))
+            self.assertEqual(xml[enum], cpp[enum])
+
+    def test_reading_translation_has_separate_menu_ids(self):
+        sources = patched_sources(BROWSER / "patches")
+        cpp = enum_entries(sources[CPP], re.compile(r"\{aegis::kTranslateInReading,\s*(\d+)\},"))
+        self.assertEqual(cpp, {GENERAL: [178], SPECIFIC: [39]})
+        for enum, label in ((GENERAL, "AegisTranslateInReading"), (SPECIFIC, "Translate page in Reading")):
+            xml = enum_entries(sources[XML], re.compile(rf'<int value="(\d+)" label="{label}"/>'))
+            self.assertEqual(xml[enum], cpp[enum])
+
     def test_metadata_preserves_each_enum_and_matches_cpp(self):
         cpp_row = re.compile(rf"\{{{COMMAND},\s*(\d+)\}},")
         for platform in ("patches", "patches-android"):

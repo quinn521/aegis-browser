@@ -3,7 +3,6 @@
 
 #include "net/base/network_anonymization_key.h"
 #include "net/http/access_proxy_route.h"
-#include "services/network/public/cpp/constants.h"
 #include "services/network/network_context.h"
 
 #include "base/check.h"
@@ -160,6 +159,7 @@ AccessPrivateURLLoaderFactory::AccessPrivateURLLoaderFactory(
     base::OnceCallback<void(AccessPrivateURLLoaderFactory*)> on_destroy)
     : context_(context), registry_(std::move(registry)), binding_(std::move(binding)),
       ignore_factory_reset_(params->ignore_factory_reset),
+      network_restrictions_id_(params->network_restrictions_id),
       incarnation_(std::move(incarnation)), on_destroy_(std::move(on_destroy)),
       cors_factory_(std::make_unique<cors::CorsURLLoaderFactory>(context,
           std::move(params), std::move(scheduler), origin_access_list, this)) {
@@ -218,6 +218,10 @@ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
 #if defined(OFFICIAL_BUILD)
   return;
 #else
+  // 预连接沿用浏览器为当前文档下发的网络限制。缺少标识时只跳过预连接。
+  if (!network_restrictions_id_ || network_restrictions_id_->is_empty()) {
+    return;
+  }
   if (!request || !request->generations || !request->required_proxy_source ||
       !aegis_access::ChannelAllowsFixedHttpsProxy(binding_.owner.channel) ||
       !request->target.SchemeIsHTTPOrHTTPS() || request->method != "GET" ||
@@ -242,7 +246,7 @@ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
   used_tokens_.insert(request->request_token);
   context_->PreconnectSocketsWithRoute(
       1, request->target, mojom::CredentialsMode::kInclude, key,
-      GetNoOpNetworkRestrictionsId(), net::MutableNetworkTrafficAnnotationTag(),
+      *network_restrictions_id_, net::MutableNetworkTrafficAnnotationTag(),
       std::nullopt, mojo::NullRemote(), std::move(decision.route));
 #endif
 }

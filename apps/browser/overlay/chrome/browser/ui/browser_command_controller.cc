@@ -4,6 +4,7 @@
 
 #include "chrome/browser/ui/browser_command_controller.h"
 #include "chrome/browser/aegis/webpage_capture.h"
+#include "chrome/browser/aegis/question_panel.h"
 
 #include <stddef.h>
 
@@ -1377,11 +1378,11 @@ void BrowserCommandController::HandleCommandWithDisposition(
     case IDC_AEGIS_ENHANCEMENTS:
     case IDC_AEGIS_MARKDOWN:
       if (IsAegisProfileSupported(profile()))
-        ShowSingletonTab(browser_, GURL(id == IDC_AEGIS_ENHANCEMENTS ? "chrome://settings/aegisEnhancements" : "chrome://settings/aegisReading"));
+        ShowSingletonTab(browser_, GURL(id == IDC_AEGIS_ENHANCEMENTS ? "chrome://settings/aegisEnhancements" : "chrome://aegis/?workspace=reading"));
       break;
     case IDC_SHOW_AEGIS_AGENT:
       SidePanelUI::From(browser_)->Show(
-          SidePanelEntryId::kAegisAgent, SidePanelOpenTrigger::kAegisAgent);
+          aegis::AssistantEntry(), SidePanelOpenTrigger::kAegisAgent);
       break;
     case IDC_EDIT_SEARCH_ENGINES:
       ShowSearchEngineSettings(webui::GetBrowserForOpeningWebUi(browser_));
@@ -1978,7 +1979,7 @@ void BrowserCommandController::InitCommandState() {
   command_updater_->UpdateCommandEnabled(IDC_SHOW_COMMENTS_SIDE_PANEL, true);
   command_updater_->UpdateCommandEnabled(
       IDC_SHOW_AEGIS_AGENT,
-      base::FeatureList::IsEnabled(aegis::features::kAegisAgent) &&
+      aegis::features::IsAgentPanelEnabled() &&
           IsAegisProfileSupported(profile()));
   command_updater_->UpdateCommandEnabled(IDC_FIND_AND_EDIT_MENU, true);
   command_updater_->UpdateCommandEnabled(IDC_SAVE_AND_SHARE_MENU, true);
@@ -2585,7 +2586,7 @@ void BrowserCommandController::UpdateCommandsForFullscreenMode() {
   command_updater_->UpdateCommandEnabled(
       IDC_SHOW_AEGIS_AGENT,
       show_main_ui &&
-          base::FeatureList::IsEnabled(aegis::features::kAegisAgent) &&
+          aegis::features::IsAgentPanelEnabled() &&
           IsAegisProfileSupported(profile()));
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
   command_updater_->UpdateCommandEnabled(IDC_CHROME_TIPS, show_main_ui);

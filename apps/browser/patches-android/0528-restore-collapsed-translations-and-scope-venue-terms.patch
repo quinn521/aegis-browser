@@ -1,0 +1,54 @@
+From 982d06aaa5234473f5069a655c9d76dbf3d22623 Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Sun, 27 Dec 2026 16:06:46 +0800
+Subject: [PATCH] Restore collapsed translations and scope accessible route
+ terms to venues
+
+---
+ .../ui/webui/aegis_agent/reading_workspace.cc    | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+index 31580846b217d7f1d665703fcb1a8afd22745604..75431a9b3dae6bb31372e7d85757a767b0e2c629 100644
+--- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
++++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+@@ -78,10 +78,10 @@ constexpr char kPageText[] = R"js((id => {
+   if (!document.body || document.designMode === 'on' || globalThis.aegisPageTranslation?.active) {
+     return [];
+   }
+-  const ignored = 'script,style,noscript,template,code,pre,svg,math,iframe,canvas,object,' +
+-      'form,input,textarea,select,option,button,output,[contenteditable],[hidden],[inert],' +
+-      '[role="textbox"],[role="searchbox"],[role="combobox"],[translate="no"],.notranslate,' +
+-      '[aria-hidden="true"]';
++  const protectedElements = 'script,style,noscript,template,code,pre,svg,math,iframe,canvas,object,' +
++      'form,input,textarea,select,option,button,output,[contenteditable],' +
++      '[role="textbox"],[role="searchbox"],[role="combobox"],[translate="no"],.notranslate';
++  const ignored = protectedElements + ',[hidden],[inert],[aria-hidden="true"]';
+   const canRead = node => {
+     const el = node.parentElement;
+     return node.isConnected && node.ownerDocument === document && el &&
+@@ -122,6 +122,12 @@ constexpr char kPageText[] = R"js((id => {
+   // 仅在场馆导览的明确通行语境下处理逐词误译，不改变文件访问等其他意思。
+   const clarifyAccess = (source, text, target) => {
+     if (target !== 'zh-CN' && target !== 'zh-TW') return text;
++    const venue = /\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i;
++    const directions = /\broute maps?\b/i.test(source) && /\bexits?\b/i.test(source);
++    if ((!venue.test(source) && !directions) ||
++        /\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
++      return text;
++    }
+     if (/\baccessible route maps?\b/i.test(source))
+       text = text.replace(/可(?:访问|訪問|存取|进入|進入)的?(?:路线图|路線圖)/gu,
+                           target === 'zh-TW' ? '無障礙路線圖' : '无障碍路线图');
+@@ -202,7 +208,7 @@ constexpr char kPageText[] = R"js((id => {
+       for (const r of rows) {
+         if (r.node.ownerDocument === document && r.node.parentNode === r.parent &&
+             r.node.data === r.translated && document.designMode !== 'on' &&
+-            !r.parent.isContentEditable && !r.parent.closest(ignored)) r.node.data = r.original;
++            !r.parent.isContentEditable && !r.parent.closest(protectedElements)) r.node.data = r.original;
+       }
+       active = false;
+       document.removeEventListener('pointerdown', showOriginal, true);
+-- 
+2.54.0 (Apple Git-157)
+

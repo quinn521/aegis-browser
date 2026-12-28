@@ -50,11 +50,16 @@ let activeView: 'task'|'automation'|'research'|'reading' = 'task';
 let researchTabs: ResearchTab[] = [];
 const selectedResearchTabs = new Set<number>();
 const launchParameters = new URLSearchParams(window.location.search);
+const legacyTaskPanel = loadTimeData.getBoolean('legacyTaskPanel');
+const questionPanel = !legacyTaskPanel && window === window.top &&
+    !loadTimeData.getBoolean('isAndroid') && launchParameters.get('view') === 'questions';
 const settingsSection = launchParameters.get('settings') === 'experiments' ? 'experiments' :
     launchParameters.get('settings') === 'reading' ? 'reading' :
-    launchParameters.get('settings') === '1' ? 'ai' : '';
+    launchParameters.get('settings') === '1' ? 'ai' :
+    !legacyTaskPanel && !questionPanel &&
+        launchParameters.get('view') !== 'reading' ? 'ai' : '';
 const settingsMode = settingsSection !== '';
-const launchRequest = settingsMode ? {goal: '', autoStart: false} : consumeLaunchRequest();
+const launchRequest = settingsMode || !legacyTaskPanel ? {goal: '', autoStart: false} : consumeLaunchRequest();
 const launchGoal = launchRequest.goal;
 const launchAutoStart = launchRequest.autoStart;
 
@@ -217,6 +222,425 @@ function humanStatus(next: TaskSnapshot): string {
   return loadTimeData.getString('statusFailed');
 }
 
+// 独立问答不建立任务，不执行工具。页面和模型变更会同时作废预览及其回调。
+let questions: ReturnType<typeof initializeQuestions>|null = null;
+
+function initializeQuestions(separate = false) {
+  const view = element('question-view');
+  const button = (id: string) => element<HTMLButtonElement>('question-' + id);
+  const input = element<HTMLTextAreaElement>('question-input');
+  const plain = button('plain'), page = button('page'), action = button('action');
+  const back = button('back'), advanced = button('advanced');
+  const fresh = button('new'), reading = button('reading'), choose = button('choose');
+  const asked = element('question-asked'), expand = button('expand');
+  const evidence = element<HTMLDetailsElement>('question-evidence');
+  const excerpt = element('question-excerpt');
+  const source = element('question-source'), notice = element('question-notice');
+  const paper = element('question-paper'), heading = element('question-heading');
+  const body = element('question-body'), recipient = element('question-recipient');
+  const choices = element('question-choices');
+  const history = element<HTMLDetailsElement>('question-history');
+  const reference = element('question-reference');
+  const original = element<HTMLDetailsElement>('question-original');
+  const raw = element('question-raw');
+  let selected: number|null = null;
+  const t = packText;
+  element('question-previous').textContent = t('上一条回答 · 仅供对照，不会发送',
+      'Previous answer · for reference only, never sent', '上一條回答 · 僅供對照，不會傳送');
+  element('question-disclosure').textContent = t('查看模型原答', 'View model response', '查看模型原答');
+  let generation = 0, stamp = '', sourceId = '', previewId = '', invocation = '';
+  let previousTask = '', taskMode = Boolean(launchGoal), configure = false;
+  let stage: 'draft'|'source'|'reading'|'review'|'sending'|'answer' = 'draft';
+  const title = t('想了解什么？', 'What would you like to know?', '想瞭解什麼？');
+  const changed = t('页面或模型已更改，请重新选择来源并预览。',
+      'The page or model changed. Select a source and preview again.',
+      '網頁或模型已變更，請重新選擇來源並預覽。');
+  const stopped = t('已停止等待，模型服务可能已收到请求。',
+      'Stopped waiting. The service may have received your request.',
+      '已停止等候，模型服務可能已收到請求。');
+  plain.textContent = t('只问问题', 'Question only', '只問問題');
+  page.textContent = t('结合此页', 'Use this page', '結合此頁');
+  element('question-label').textContent = t('我的问题', 'Your question', '我的問題');
+  input.placeholder = t('例如，如何规划半天的行程？', 'How can I plan a half-day trip?', '例如，如何規劃半天的行程？');
+  element('question-sources').setAttribute('aria-label', t('来源', 'Source', '來源'));
+  fresh.textContent = t('新问题', 'New question', '新問題');
+  choose.textContent = t('选择普通网页', 'Choose a web page', '選擇一般網頁');
+  element('question-citation').textContent = t('查看引用原文', 'View source text', '查看引用原文');
+  const suggestions = element('question-suggestions');
+  for (const text of [t('概括重点', 'Summarize', '概括重點'),
+                      t('提取时间和费用', 'Find dates and costs', '找出時間和費用'),
+                      t('列出注意事项', 'List caveats', '列出注意事項')]) {
+    const item = document.createElement('button');
+    item.textContent = text;
+    item.onclick = () => {
+      input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+      input.focus();
+      paint();
+    };
+    suggestions.append(item);
+  }
+
+  function paint() {
+    const draft = stage === 'draft';
+    const waiting = stage === 'reading' || stage === 'sending' || stage === 'source';
+    const modelName = snapshot?.agentEnabled && snapshot.modelConfigured && !configure ?
+        snapshot.modelName : null;
+    const ready = modelName !== null;
+    element('question-editor').hidden = !draft && stage !== 'source';
+    plain.setAttribute('aria-pressed', String(!sourceId && stage !== 'source'));
+    page.setAttribute('aria-pressed', String(!!sourceId || stage === 'source'));
+    page.disabled = stage === 'source' || !snapshot?.agentEnabled;
+    if (!sourceId) source.textContent = stage === 'source' ?
+        t('正在核对网页…', 'Checking page…', '正在核對網頁…') : '';
+    source.hidden = !source.textContent;
+    history.hidden = !draft || !reference.textContent;
+    original.hidden = stage !== 'answer' || !raw.textContent;
+    fresh.hidden = stage !== 'answer' || !sourceId;
+    asked.hidden = stage !== 'answer';
+    evidence.hidden = asked.hidden || !excerpt.textContent;
+    paper.hidden = draft || stage === 'source' || stage === 'reading';
+    suggestions.hidden = !sourceId;
+    if (draft) {
+      recipient.textContent = !ready ?
+          t('可先起草，不会自动发送。', 'Draft now. Nothing sends automatically.', '可先起草，不會自動傳送。') :
+          (sourceId ? t('本次问题＋所选网页 · ', 'Question + selected page · ', '本次問題＋所選網頁 · ') :
+                      t('仅本次问题 · ', 'Question only · ', '僅本次問題 · ')) + modelName;
+    }
+    action.disabled = waiting || (draft && ready && !input.value.trim());
+    action.textContent = stage === 'review' ? t('确认发送', 'Confirm and send', '確認傳送') :
+        stage === 'answer' ? (sourceId ?
+            t('继续问此页', 'Ask about this page again', '繼續問此頁') : fresh.textContent) :
+        stage === 'sending' ? t('正在回答…', 'Waiting for reply…', '正在回答…') :
+        waiting ? t('正在准备…', 'Preparing…', '正在準備…') :
+        !snapshot?.agentEnabled ? t('启用助手', 'Enable assistant', '啟用助手') :
+        !ready ? t('配置模型', 'Configure model', '設定模型') :
+        t('预览发送内容', 'Preview message', '預覽傳送內容');
+    back.hidden = draft;
+    back.textContent = stage === 'sending' ? t('停止等待', 'Stop waiting', '停止等候') :
+        waiting ? t('取消', 'Cancel', '取消') : t('返回编辑', 'Back to edit', '返回編輯');
+  }
+
+  function reset(reason = '') {
+    ++generation;
+    void proxy.handler.readingCommand('question:cancel');
+    sourceId = previewId = '';
+    stage = 'draft';
+    body.textContent = excerpt.textContent = asked.textContent = '';
+    selected = null;
+    choices.replaceChildren();
+    choices.hidden = true;
+    reference.textContent = raw.textContent = '';
+    history.open = original.open = evidence.open = false;
+    choose.hidden = expand.hidden = true;
+    body.classList.remove('expanded');
+    notice.textContent = reason;
+    paint();
+  }
+
+  async function request(op: 'source'|'preview'|'send') {
+    const ticket = ++generation;
+    choices.hidden = choose.hidden = true;
+    stage = op === 'source' ? 'source' : op === 'preview' ? 'reading' : 'sending';
+    notice.textContent = '';
+    paint();
+    try {
+      const payload = op === 'source' ? {op, tab: snapshot?.activeTabId} :
+          op === 'preview' ? {op, source: sourceId, question: input.value.trim()} :
+                             {op, id: previewId};
+      const reply = await proxy.handler.readingCommand('question:' + JSON.stringify(payload));
+      if (generation !== ticket) return;
+      if (reply.error) throw Error(reply.error);
+      const data = JSON.parse(reply.result) as {
+        source: string, title: string, host: string, id: string, question: string,
+        text?: string, model: string, destination: string, answer: string,
+      };
+      if (op === 'source') {
+        sourceId = data.source;
+        source.textContent = data.title + '\n' + data.host;
+        stage = 'draft';
+      } else if (op === 'preview') {
+        previewId = data.id;
+        stage = 'review';
+        heading.textContent = t('确认发送内容', 'Review before sending', '確認傳送內容');
+        recipient.textContent = data.model + ' · ' + data.destination;
+        asked.textContent = body.textContent = data.question;
+        excerpt.textContent = data.text || '';
+        if (data.text) {
+          const count = data.text.split(/\n+/).filter(line => line.trim()).length;
+          expand.textContent = t('展开全部 ' + count + ' 段', 'Show all ' + count + ' sections',
+                                 '展開全部 ' + count + ' 段');
+          body.textContent += '\n\n' + source.textContent + '\n' +
+              t('提取的正文 · ' + count + ' 段', 'Extracted text · ' + count + ' sections',
+                '擷取的正文 · ' + count + ' 段') + '\n' + data.text;
+        }
+      } else {
+        previewId = '';
+        stage = 'answer';
+        heading.textContent = t('回答', 'Answer', '回答');
+        recipient.textContent = sourceId ? source.textContent : plain.textContent;
+        expand.hidden = true;
+        body.classList.remove('expanded');
+        const warning = checkAdmission(asked.textContent || '', excerpt.textContent || '', data.answer);
+        raw.textContent = warning ? data.answer : '';
+        body.textContent = warning || data.answer;
+      }
+      paint();
+      if (op !== 'source') {
+        body.scrollTop = 0;
+        expand.hidden = stage !== 'review' || !sourceId || body.scrollHeight <= body.clientHeight;
+        heading.focus();
+      }
+    } catch (e) {
+      if (generation !== ticket) return;
+      const error = e instanceof Error ? e.message : '';
+      configure = error === 'model_settings';
+      reset(configure ? t('请检查 AI 权限和默认模型连接。', 'Check AI permissions and the default model.',
+                          '請檢查 AI 權限和預設模型連線。') :
+          error === 'tabs_changed' && op !== 'source' ? changed :
+          op === 'send' ? t('未收到可用回复。请重新预览后再试。',
+              'No answer received. Preview again to retry.', '未收到可用回覆。請重新預覽後再試。') :
+          error === 'invalid_question' ? t('请精简问题后重试。', 'Please shorten your question.', '請精簡問題後重試。') :
+          t('当前页是内置页或受保护的网页，无法读取。请选择普通网页，或只问问题。',
+              'This internal or protected page cannot be read. Choose a web page or ask without it.',
+              '目前是內建或受保護的網頁，無法讀取。請選擇一般網頁，或只問問題。'));
+      choose.hidden = op !== 'source' || configure;
+    }
+  }
+
+  choose.onclick = async () => {
+    const ticket = ++generation;
+    const command = (op: string, tab?: number) =>
+        proxy.handler.readingCommand('question:' + JSON.stringify({op, tab}));
+    try {
+      const reply = await command('choose');
+      if (ticket !== generation) return;
+      if (reply.error) throw Error(reply.error);
+      const {tabs} = JSON.parse(reply.result) as {tabs: Array<{id: number, title: string, host: string}>};
+      choices.replaceChildren();
+      for (const tab of tabs) {
+        const item = document.createElement('button');
+        item.textContent = tab.title ? tab.title + ' · ' + tab.host : tab.host;
+        item.onclick = async () => {
+          if (ticket !== generation || selected !== null) return;
+          selected = tab.id;
+          choices.hidden = true;
+          try {
+            const result = await command('select', tab.id);
+            if (result.error) throw Error(result.error);
+          } catch {
+            if (ticket === generation) { reset(changed); choose.hidden = false; }
+          }
+        };
+        choices.append(item);
+      }
+      const search = document.createElement('button');
+      search.textContent = t('搜索所有标签页', 'Search all tabs', '搜尋所有分頁');
+      search.onclick = () => { choices.hidden = true; void command('search'); };
+      choices.append(search);
+      choices.hidden = choose.hidden = false;
+      notice.textContent = tabs.length ? '' :
+          t('此窗口没有可用网页。', 'No available pages in this window.', '此視窗沒有可用網頁。');
+    } catch {
+      if (ticket === generation) reset(changed);
+    }
+  };
+  expand.onclick = () => {
+    expand.hidden = true;
+    body.classList.add('expanded');
+    body.focus();
+  };
+  function nextQuestion(keepPage: boolean) {
+    const previous = body.textContent;
+    input.value = '';
+    reset();
+    if (keepPage) {
+      reference.textContent = previous;
+      void request('source');
+    }
+    input.focus();
+  }
+  fresh.onclick = () => { nextQuestion(false); };
+  plain.onclick = () => { reset(); };
+  page.onclick = () => { reset(); void request('source'); };
+  input.oninput = () => { notice.textContent = ''; paint(); };
+  back.onclick = () => {
+    const reselect = Boolean(sourceId);
+    reset(stage === 'sending' ? stopped : '');
+    if (reselect && !notice.textContent) void request('source');
+    input.focus();
+  };
+  action.onclick = () => {
+    if (stage === 'answer') {
+      // 只重新核对来源，不复用上次的正文、回答或发送许可。
+      nextQuestion(Boolean(sourceId));
+    } else if (stage === 'review') {
+      void request('send');
+    } else if (stage === 'draft') {
+      if (!snapshot?.agentEnabled || !snapshot.modelConfigured || configure) {
+        void proxy.handler.readingCommand(JSON.stringify({op: 'open_tool', tool: 'ai'}));
+      } else if (input.value.trim()) {
+        void request('preview');
+      }
+    }
+  };
+  if (separate) {
+    // Windows 安装包的任务与工作流由独立助手处理，不复用问答正文或授权。
+    element('tool-drawer').hidden = true;
+    // 独立问答不会启动任务渲染器，初始模板的控制栏和时间线也不能露出。
+    for (const group of document.querySelectorAll<HTMLElement>('.controls, .activity-card')) {
+      group.hidden = true;
+    }
+  }
+  reading.textContent = t('阅读库', 'Reading library', '閱讀庫');
+  reading.onclick = event => {
+    reset();
+    void proxy.handler.readingCommand(JSON.stringify({
+      op: 'open_tool', tool: 'reading', ...(event.ctrlKey || event.metaKey ? {newTab: true} : {}),
+      closeEmpty: !input.value && !snapshot?.taskId,
+    }));
+  };
+  advanced.onclick = () => {
+    if (separate) {
+      reset();
+      void proxy.handler.readingCommand('question:advanced');
+      return;
+    }
+    taskMode = !taskMode;
+    renderView();
+    (taskMode ? element('goal') : input).focus();
+  };
+  return {
+    askPage(tabId: number) {
+      if (snapshot?.activeTabId !== tabId) return;
+      activeView = 'task';
+      taskMode = false;
+      renderView();
+      // 直接入口只选来源，不能覆盖现有回答、确认页或进行中的请求。
+      if (stage === 'draft') {
+        if (snapshot.agentEnabled) { reset(); void request('source'); }
+        input.focus();
+      }
+    },
+    suspend() {
+      if (stage !== 'draft' || sourceId || selected !== null || !choices.hidden) reset(stage === 'sending' ? stopped : '');
+    },
+    render() {
+      const task = activeView === 'task';
+      if (snapshot) {
+        if (!separate && snapshot.taskId && snapshot.taskId !== previousTask) taskMode = true;
+        previousTask = snapshot.taskId;
+        const next = JSON.stringify([snapshot.activeTabId, snapshot.activeOrigin,
+          snapshot.modelConnectionRevision, snapshot.agentEnabled, snapshot.modelConfigured]);
+        if (stamp && stamp !== next) {
+          // 仅主动选择的标签可以带回来源。预览前不读取正文。
+          const attach = selected !== null && selected === snapshot.activeTabId && task &&
+              !taskMode && snapshot.agentEnabled && stage === 'draft';
+          configure = false;
+          reset(stage === 'sending' ? stopped : sourceId || previewId ? changed : '');
+          if (attach) void request('source');
+        }
+        stamp = next;
+        // 网页主动唤起时只预选来源并展示草稿，正文仍需用户主动预览。
+        if (snapshot.invocationContext && invocation !== snapshot.invocationContext &&
+            !taskMode && task && !input.value && stage === 'draft') {
+          invocation = snapshot.invocationContext;
+          input.value = snapshot.suggestedGoal;
+          if (snapshot.agentEnabled) void request('source');
+        }
+      }
+      if (!task || taskMode) this.suspend();
+      const header = element('title').closest('header');
+      if (header) header.hidden = !task;
+      view.hidden = !task || taskMode;
+      element('question-tools').hidden = !task;
+      reading.hidden = taskMode;
+      advanced.textContent = taskMode ? t('返回问答', 'Back to questions', '返回問答') :
+          t('高级操作', 'Advanced', '進階操作');
+      advanced.title = taskMode ? '' : t('任务与工作流', 'Tasks and workflows', '任務與工作流程');
+      document.body.classList.toggle('asking', !view.hidden);
+      if (!view.hidden) {
+        element('title').textContent = title;
+        element('tool-label').textContent = t('更多工具', 'More tools', '更多工具');
+        paint();
+      } else if (task) {
+        element('title').textContent = snapshot?.taskId ?
+            t('当前任务', 'Current task', '目前任務') : t('新任务', 'New task', '新任務');
+      }
+    },
+  };
+}
+
+// 只核对网页明确给出的成人价和免票年龄。缺乏依据时保留可展开的完整模型原答。
+function checkAdmission(question: string, source: string, answer: string): string {
+  // 必须是完整的单人票务问题。不能从年龄片段推断陪同家长、合计票价或即将过生日的孩子。
+  const query = question.trim().replace(/\s+/g, ' ');
+  const chinese = query.match(new RegExp([
+    /^(?:请问|請問)?[，, ]*(?:(?:我家|我的)?(?:孩子|小孩|儿童|兒童|游客|遊客))?/,
+    /(?:今年|[刚剛][满滿]|已[经經]?[满滿]|正好)?\s*(\d{1,2})\s*[周週]?[岁歲]/,
+    /(?:的(?:孩子|小孩|儿童|兒童|游客|遊客)|了)?\s*[，,]?\s*(?:能否|能|可以|是否|需要|要|需)?/,
+    /(?:免票|免费入场|免費入場|免费|免費|[买買]票|[购購]票|付[费費]|付多少[钱錢]?|票[价價]是多少)/,
+    /(?:[，,]?(?:和|[并並]|[还還]能)(?:[领領]取?|拿到)(?:免[费費])?地[图圖])?[吗嗎呢]?[？?。]?$/,
+  ].map(part => part.source).join(''), 'u'));
+  const english = query.match(new RegExp([
+    /^(?:(?:can|does|is|what does|how much (?:does|must)) )?(?:(?:a|an|the|my) )?/,
+    /(?:(?:child|visitor|kid) aged? (\d{1,2})(?: years?(?: old)?)?|(\d{1,2})[ -]years?[ -]old(?: (?:child|visitor|kid))?) /,
+    /(?:enter (?:for )?free|(?:admitted )?free|pay(?: for (?:a ticket|admission))?|need a ticket)/,
+    /(?: on (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))?/,
+    /(?: and (?:get|receive) a (?:free )?(?:pocket )?map)?[?.]?(?: cite both rules(?: in chinese)?\.?)?$/,
+  ].map(part => part.source).join(''), 'i'));
+  const stated = chinese?.[1] ?? english?.[1] ?? english?.[2];
+  if (!stated) return '';
+  const years = Number(stated);
+  const boundary = source.match(/(?:children|kids)\s+under\s+(\d{1,2})\s+enter\s+free\b|未[满滿]\s*(\d{1,2})\s*[岁歲](?:的)?(?:儿童|兒童)?(?:免票|免费入场|免費入場)/i);
+  if (!boundary || years < Number(boundary[1] || boundary[2]) || years >= 18) return '';
+  const rate = source.match(/[$£€¥]\s*(\d+[.,]\d+|\d+)\s*(?:per|an?)\s+adult\b|成人票[价價]?[为為]?(?:\s*[¥￥]\s*|\s*)(\d+[.,]\d+|\d+)/i);
+  if (!rate) return '';
+  const price = rate[1] || rate[2] || '';
+  // 仅解释能够逐项识别的完整条款。其余文字可能是会员、日期或另一年龄段的例外。
+  const remaining = source.replace(boundary[0], ' ').replace(rate[0], ' ')
+      .replace(/\btickets? costs?\b/i, ' ').replace(/元/, ' ')
+      .replace(/\bvisitors aged \d{1,2} and under receive a free (?:pocket )?map\./i, ' ')
+      .replace(/\bID \d+$/i, ' ');
+  if (/[^\s.,;，。；]/u.test(remaining)) return '';
+  // 有独立票价、明确同价规则或其他例外时不代替原文作判断。
+  // 优先匹配完整小数，避免将「￥23.75 元」的小数部分当成第二个票价。
+  if (source.match(/[$£€¥￥]\s*(?:\d+[.,]\d+|\d+)|(?<!\d)(?:\d+[.,]\d+|\d+)\s*(?:元|美元)/g)?.length !== 1 ||
+      /(?:same|adult|full|standard) (?:price|rate|fare)|pay (?:the )?adult|all visitors|except|同价|同價|全票|按成人/i.test(source) ||
+      !answer.includes(price)) return '';
+  const unquoted = answer.replace(/“[^”]*”|"[^"]*"|「[^」]*」/g, '');
+  const asserted = unquoted.split(/[。！；\n;!]/).some(line => {
+    const index = line.indexOf(price);
+    if (index < 0 || /\d$/.test(line.slice(0, index)) || /^\d/.test(line.slice(index + price.length))) return false;
+    // 数字相同仍可能是另一种币种、另一位游客，或者只是复述成人价格。
+    const before = line.slice(0, index).trim();
+    const after = line.slice(index + price.length).trim();
+    const currency = before.match(/[$£€¥￥]$/)?.[0] ||
+        (/^(?:美元|dollars?)/i.test(after) ? '$' : /^euros?/i.test(after) ? '€' :
+         /^pounds?/i.test(after) ? '£' : /^元/.test(after) ? '¥' : '');
+    if (currency && currency.replace('￥', '¥') !== rate[0].match(/[$£€¥￥]/)?.[0].replace('￥', '¥')) return false;
+    if (!/^(?:美?元|dollars?|euros?|pounds?)?\s*(?:[（(](?:该句|原文|该段)(?:只|仅)(?:提到|给出|说明)(?:了)?成人票价[）)])?\.?$/i.test(after)) return false;
+    const claim = before.replace(/[$£€¥￥]$/, '').trimEnd();
+    const subject = claim.match(/^(?:an? )?(\d{1,2})(?:[ -]years?[ -]old\b|\s*[周週]?[岁歲]的?)\s*/i);
+    if (subject && Number(subject[1]) !== years) return false;
+    const action = claim.slice(subject?.[0].length ?? 0);
+    return /^(?:所以|因此)?(?:孩子|儿童|兒童|小孩)?(?:需要支付|需支付|应付|應付|需付|支付|须付|須付|要买票[，,]\s*票[价價][为為是]?(?:中的)?)$/u.test(action) ||
+        /^(?:(?:a |the )?(?:child|kid|visitor|it|they|he|she) )(?:(?:must|will|has to|needs to) )?(?:costs?|pays?)$/i.test(action) ||
+        (!!subject && /^(?:must )?pays?$/i.test(action));
+  });
+  if (!asserted) return '';
+  // 分别核对免票与赠图的资格，不将模型的首句直接当作核实结果。
+  const map = source.match(/\bvisitors aged (\d{1,2}) and under receive a free (?:pocket )?map\./i);
+  const freeMap = /map|地图|地圖/i.test(question) && map && years <= Number(map[1]);
+  const lead = packText(years + ' 岁不符合免票条件', 'Age ' + years + ' does not qualify for free entry',
+      years + ' 歲不符合免票條件') + (freeMap ?
+          packText('，可领取免费地图。', ', but qualifies for a free map.', '，可領取免費地圖。') :
+          packText('。', '.', '。'));
+  const warning = packText('原文未证实 · 该年龄票价未说明',
+      'Not supported by the source · No price is given for this age',
+      '原文未證實 · 該年齡票價未說明');
+  return lead + '\n\n' + warning;
+}
+
 function renderView() {
   const taskView = element('task-view');
   element('tool-label').textContent = activeView === 'task' ?
@@ -242,6 +666,7 @@ function renderView() {
   automationButton.disabled = busy;
   element('target-card').hidden = !taskSelected ||
       !(snapshot?.activeOrigin && refersToCurrentPage(element<HTMLTextAreaElement>('goal').value));
+  questions?.render();
 }
 
 function researchMessage(error: string): string {
@@ -609,10 +1034,19 @@ function renderPlan(plan: PlanSummary|null, hasTask: boolean, state: string) {
 function renderResult(next: TaskSnapshot) {
   const partial = hasPartialResult(next);
   const scheduled = scheduledTaskStatus(next);
+  // 历史回执记录的是创建时的状态。删除监控后，以实时列表为准。
+  const ended = !scheduled && !partial && next.mode === 'automate' &&
+      next.state === 'completed' &&
+      (next.resultOutcome === 'monitoring' ||
+       (next.resultOutcome === 'completed' &&
+        next.plan?.steps.some(step => step.toolName === 'monitor.create')));
   const summary = scheduled && !partial ?
       loadTimeData.getString(
           scheduled === 'paused' ? 'automationPausedHelp' :
                                    'automationScheduledHelp') :
+      ended ? packText('此任务已结束，当前没有运行中的监控。',
+          'This task has ended and has no active monitors.',
+          '此任務已結束，目前沒有執行中的監控。') :
       next.resultSummary;
   const card = element('result-card');
   card.hidden = !summary && !partial;
@@ -763,7 +1197,8 @@ async function reviewCurrentDownload() {
 
 function renderTimeline(next: TaskSnapshot) {
   const partial = hasPartialResult(next);
-  const finished = next.resultOutcome === 'completed';
+  const finished = next.resultOutcome === 'completed' ||
+      (next.mode === 'automate' && next.resultOutcome === 'monitoring');
   const scheduled = scheduledTaskStatus(next);
   const monitoring = Boolean(scheduled);
   const events = next.timeline;
@@ -953,7 +1388,11 @@ function renderMonitors(monitors: MonitorSummary[], task?: TaskSnapshot|null) {
       const title = document.createElement('strong');
       title.textContent = humanStatus(current);
       const description = document.createElement('small');
-      description.textContent = current.goal;
+      // 只在展示时去掉浏览器附加的定时约束，保留原任务及授权范围。
+      description.textContent = current.mode === 'automate' ?
+          current.goal.replace(
+              /\n\nBrowser-owned schedule: monitor\.create must use interval_minutes=(\d+)\. The user selected this frequency; do not change it\. \[AEGIS_SCHEDULE_INTERVAL_MINUTES=\1\]$/u,
+              '') : current.goal;
       const open = document.createElement('button');
       open.type = 'button';
       open.disabled = busy;
@@ -1343,13 +1782,37 @@ function reportSettingsDraft() {
   parent.postMessage({type: 'aegis-settings-dirty', dirty}, 'chrome://settings');
 }
 function render(next: TaskSnapshot) {
+  // 推送和请求响应走不同通道。迟到的初始回执不能覆盖计划或单步审批。
+  // 独立设置页没有选中的任务。保存连接时附带的任务可能已经切换，
+  // 仍须回读当前配置和版本，以免下一次保存误报冲突。
+  if (!settingsMode && next.taskId && snapshot?.taskId === next.taskId) {
+    if (next.state === 'planning' && snapshot.state !== 'draft' &&
+        snapshot.state !== 'planning') {
+      return;
+    }
+    if (next.state === 'running') {
+      // 时间线只保留最近 50 条。长度相同时，旧回执的末条事件
+      // 已在当前状态之前出现，不能靠长度或系统时钟先后来判断。
+      const previous = snapshot.timeline;
+      const last = next.timeline.at(-1);
+      if (next.timeline.length < previous.length ||
+          (last && next.timeline.length === previous.length &&
+           snapshot.state !== 'running' &&
+           previous.slice(0, -1).some(event =>
+               event.timestamp === last.timestamp &&
+               event.title === last.title && event.detail === last.detail))) {
+        return;
+      }
+    }
+  }
   if (creatingTask) {
     // 新请求有自己的等待态；旧任务事件不能带回旧结果或时间线。
     next = {...next, taskId: '', state: '', plan: null, resultSummary: '',
       researchSaveAvailable: false, downloadEvidence: [],
       resultOutcome: '', resultSources: [], unfinishedItems: [], timeline: [],
       pendingApproval: null, undoAvailable: false, lastError: ''};
-  } else if (selectedTaskId !== null && next.taskId !== selectedTaskId) {
+  } else if (!settingsMode && selectedTaskId !== null &&
+             next.taskId !== selectedTaskId) {
     // 监控列表属于整个工作区；旧任务结果仍隔离，但删除旧监控也必须更新列表。
     renderMonitors(next.monitors, snapshot);
     if (snapshot) {
@@ -1475,9 +1938,10 @@ function render(next: TaskSnapshot) {
     const takeover = pendingApproval.requiresUserTakeover;
     element('approval-title').textContent = loadTimeData.getString(
         takeover ? 'takeoverReady' : 'waitingApproval');
-    element('approval-detail').textContent =
-        `${pendingApproval.toolName} · ${pendingApproval.origin} · ` +
-        humanRisk(pendingApproval.risk);
+    element('approval-detail').textContent = [
+      pendingApproval.toolName, pendingApproval.origin,
+      humanRisk(pendingApproval.risk),
+    ].filter(Boolean).join(' · ');
     const transfer = pendingApproval.isDataTransfer;
     element('approval-data-flow').hidden = !transfer;
     element('approval-data-flow').textContent = transfer ?
@@ -2478,6 +2942,14 @@ try {
   proxy = BrowserProxy.getInstance();
   bindActions();
   const reading = new ReadingWorkspace(proxy);
+  if (settingsSection === 'reading') void reading.initializePageMethod();
+  proxy.callbackRouter.onAskCurrentPage.addListener(
+      (tabId: number) => { questions?.askPage(tabId); });
+  proxy.callbackRouter.onPageTranslation.addListener(
+      (active: boolean) => {
+        if (active) questions?.suspend();
+        void reading.showPageTranslation(active);
+      });
   if (loadTimeData.getBoolean('isAndroid')) {
     initializeMobileAgentSettings(() => reading.refresh(), () => {
       activeView = 'reading'; renderView();
@@ -2488,37 +2960,65 @@ try {
     if (poolDraftDirty || (modelFormInitialized && form !== lastRenderedModelForm) || element<HTMLInputElement>('model-api-key').value || typesafeEnabledDirty || element<HTMLInputElement>('typesafe-api-key').value) { event.preventDefault(); event.returnValue = ''; }
   });
   document.body.classList.remove('initializing');
-  if (!settingsMode && launchParameters.get('view') === 'reading') {
+  const readingOnly = !settingsMode && launchParameters.get('view') === 'reading';
+  const readingPanel = readingOnly && window === window.top && !loadTimeData.getBoolean('isAndroid');
+  if (!readingOnly && !settingsMode && !loadTimeData.getBoolean('isAndroid')) {
+    questions = initializeQuestions(questionPanel);
+  }
+  if (readingOnly) {
     document.body.classList.add('reading-workspace-only');
-    activeView = 'reading'; renderView(); void reading.refresh();
-    const reportHeight = () => { parent.postMessage({type: 'aegis-workspace-height', height: main.getBoundingClientRect().height + 32}, 'chrome://aegis'); };
-    new ResizeObserver(reportHeight).observe(main); reportHeight();
+    if (window !== window.top && !loadTimeData.getBoolean('isAndroid')) {
+      element('reading-title').textContent =
+          packText('阅读来源', 'Reading sources', '閱讀來源');
+    }
+    activeView = 'reading'; renderView();
+    if (readingPanel) {
+      // 翻译只依赖当前文档的授权，不等待旧任务面板的快照或初始化。
+      main.inert = false;
+      element('startup-state').hidden = true;
+      proxy.handler.showUI();
+    } else {
+      const reportHeight = () => { parent.postMessage({type: 'aegis-workspace-height', height: main.getBoundingClientRect().height + 32}, 'chrome://aegis'); };
+      new ResizeObserver(reportHeight).observe(main); reportHeight();
+    }
+    void reading.refresh(Number(launchParameters.get('translate-tab')));
   }
   element('reading-view-button').addEventListener('click', () => {
     activeView = 'reading';
     renderView();
     void reading.refresh();
   });
-  proxy.callbackRouter.onSnapshotChanged.addListener(render);
-  proxy.handler.getSnapshot().then(({snapshot: initial}) => {
-    main.inert = false; element('startup-state').hidden = true;
-    render(initial);
-    if (settingsSection === 'ai' && location.hash === '#api-key') {
-      focusDefaultKey();
-    }
-    if (!settingsMode) {
-      proxy.handler.showUI();
-      // 设置子页不申请自动焦点，避免与搜索和凭据输入竞争。
-      if (window === window.top && activeView === 'task' &&
-          document.hasFocus() && document.activeElement === document.body) {
-        element('goal').focus({preventScroll: true});
+  if (!readingPanel) {
+    const show = (next: TaskSnapshot) => {
+      if (!questionPanel) {
+        render(next);
+        return;
       }
-    }
-    // 只有已消费的一次性原生启动请求才创建新任务。
-    if (launchAutoStart && initial.modelConfigured && initial.agentEnabled) {
-      element<HTMLButtonElement>('plan-button').click();
-    }
-  }).catch(showStartupError).finally(observeSettingsHeight);
+      snapshot = next;
+      renderView();
+    };
+    proxy.callbackRouter.onSnapshotChanged.addListener(show);
+    proxy.handler.getSnapshot().then(({snapshot: initial}) => {
+      main.inert = false; element('startup-state').hidden = true;
+      show(initial);
+      if (settingsSection === 'ai' && location.hash === '#api-key') {
+        focusDefaultKey();
+      }
+      if (!settingsMode) {
+        proxy.handler.showUI();
+        // 设置子页不申请自动焦点，避免与搜索和凭据输入竞争。
+        if (window === window.top && activeView === 'task' &&
+            document.hasFocus() && document.activeElement === document.body) {
+          element(element('question-view').hidden ? 'goal' : 'question-input')
+              .focus({preventScroll: true});
+        }
+      }
+      // 只有已消费的一次性原生启动请求才创建新任务。
+      if (launchAutoStart && initial.modelConfigured && initial.agentEnabled) {
+        element<HTMLButtonElement>('plan-button').click();
+      }
+    }).catch(showStartupError).finally(observeSettingsHeight);
+  }
 } catch {
   showStartupError();
   observeSettingsHeight();

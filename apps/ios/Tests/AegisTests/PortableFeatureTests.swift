@@ -1,10 +1,12 @@
 import XCTest
 import CryptoKit
+import NaturalLanguage
 import PDFKit
 import UIKit
 import WebKit
 @testable import BrowserKit
 @testable import AgentKit
+@testable import Aegis
 
 @MainActor
 final class PortableFeatureTests: XCTestCase {
@@ -536,6 +538,30 @@ final class PortableFeatureTests: XCTestCase {
         XCTAssertThrowsError(try ReadingLibrary.pdfRecord(data: Data("bad".utf8), name: "坏文件.pdf", page: 1))
     }
 
+    func testLibraryCaptureBindsBothOriginalAndTranslatedReadingToTheCapturedDocument() async throws {
+        let browser = session()
+        let tab = try await loaded(browser)
+        let lifetime = AssistantOperationLifetime(applicationIsActive: { true })
+        let original = try await ReadingDraft.capture(tab: tab, browser: browser)
+        let page = try await tab.pageTranslation()
+        try await tab.checkPageTranslation(page, applying: page.segments.map { "译文 " + $0 }, language: "简体中文")
+        let translated = try await ReadingDraft.capture(tab: tab, browser: browser)
+        XCTAssertFalse(translated.record.translation.isEmpty)
+        let captures = [original, translated]
+        let approvals = try captures.map { draft in
+            let source = try XCTUnwrap(draft.source)
+            return try XCTUnwrap(TranslationAuthorization(browser: browser, lifetime: lifetime, source: source))
+        }
+        let saved = try XCTUnwrap(TranslationAuthorization(browser: browser, lifetime: lifetime, source: nil))
+        tab.reload()
+        try await waitUntil { !tab.isLoading && tab.url?.path == "/article" }
+        for (draft, approval) in zip(captures, approvals) {
+            XCTAssertThrowsError(try approval.check(browser: browser, lifetime: lifetime))
+            XCTAssertNil(TranslationAuthorization(browser: browser, lifetime: lifetime, source: draft.source))
+        }
+        XCTAssertNoThrow(try saved.check(browser: browser, lifetime: lifetime))
+    }
+
     func testTranslationRejectsToolsBlankAndOversizedInput() throws {
         XCTAssertEqual(try ReadingTranslation.decode("{\"translation\":\"译文\"}"), "译文")
         for text in ["{\"translation\":\"\"}", "{\"translation\":\"ok\",\"tool\":\"run\"}", "```json\n{\"translation\":\"ok\"}\n```", "{\"translation\":12}"] {
@@ -543,6 +569,91 @@ final class PortableFeatureTests: XCTestCase {
         }
         XCTAssertThrowsError(try ReadingTranslation.preparedText(String(repeating: "a", count: 24_001)))
         XCTAssertThrowsError(try ReadingTranslation.preparedText("password=my-secret-password"))
+    }
+
+    func testOnDeviceTranslationPreservesNodeOrderAndTargetLanguage() {
+        let segments = ["The river flows through the city.", "城市公园位于美丽的河畔。", "2026", "The sky is blue today."]
+        XCTAssertEqual(DevicePageTranslation.batches(segments, target: .english), [[1]])
+        XCTAssertEqual(DevicePageTranslation.batches(segments, target: .simplifiedChinese), [[0, 3]])
+        XCTAssertEqual(DevicePageTranslation.batches(segments, target: .traditionalChinese), [[0, 3], [1]])
+    }
+
+    func testPageTranslationDefaultMigration() {
+        XCTAssertEqual(PageTranslationMethod.allCases, [.local, .ai, .google])
+        for saved in [nil, "ask", "local", "unknown"] {
+            defaults.set(saved, forKey: "browser.pageTranslationMethod")
+            XCTAssertEqual(BrowserSettings(defaults: defaults).pageTranslationMethod, .local)
+        }
+        for saved in ["inline", "reader", "assistant", "ai"] {
+            defaults.set(saved, forKey: "browser.pageTranslationMethod")
+            XCTAssertEqual(BrowserSettings(defaults: defaults).pageTranslationMethod, .ai)
+        }
+        BrowserSettings(defaults: defaults).pageTranslationMethod = .google
+        XCTAssertEqual(BrowserSettings(defaults: defaults).pageTranslationMethod, .google)
+    }
+
+    func testGooglePageTranslationRequestAndCompleteResponse() throws {
+        let input = ["First", "Second"]
+        let request = try GooglePageTranslation.request(input, target: "zh-CN", key: "fixture-key")
+        XCTAssertEqual(request.url?.absoluteString, "https://translation.googleapis.com/language/translate/v2")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Goog-Api-Key"), "fixture-key")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertEqual(Set(json.keys), ["target", "q", "format"])
+        XCTAssertEqual(json["target"] as? String, "zh-CN")
+        XCTAssertEqual(json["format"] as? String, "text")
+        XCTAssertEqual(json["q"] as? [String], input)
+        for key in ["", "bad\nkey"] {
+            XCTAssertThrowsError(try GooglePageTranslation.request(input, target: "en", key: key))
+        }
+        XCTAssertThrowsError(try GooglePageTranslation.request(Array(repeating: "a", count: 129), target: "en", key: "test"))
+        let data = Data(#"{"data":{"translations":[{"translatedText":"甲"},{"translatedText":"乙"}]}}"#.utf8)
+        XCTAssertEqual(try GooglePageTranslation.decode(data, count: 2), ["甲", "乙"])
+        XCTAssertThrowsError(try GooglePageTranslation.decode(data, count: 3))
+        XCTAssertThrowsError(try GooglePageTranslation.decode(Data(#"{"error":{"code":403}}"#.utf8), count: 1))
+    }
+
+    func testWebTranslationAcceptsOnlyCompleteJSONBlocks() throws {
+        let wrapped = """
+        ```json
+        {
+          "translations": [
+            "港口博物馆",
+            "新展厅于周六上午 9:30 开放，最后入场时间为下午 4:15。",
+            "成人门票每张 18.50 美元，12 岁以下儿童免费入场。",
+            "博物馆周一开放，但咖啡厅不营业。",
+            "您无需打印门票，在 B 口出示二维码即可。",
+            "交通指引与无障碍设施"
+          ]
+        }
+        ```
+        """
+        let result = try ReadingTranslation.decodeSegments(wrapped, count: 6)
+        XCTAssertEqual(result, ["港口博物馆", "新展厅于周六上午 9:30 开放，最后入场时间为下午 4:15。", "成人门票每张 18.50 美元，12 岁以下儿童免费入场。", "博物馆周一开放，但咖啡厅不营业。", "您无需打印门票，在 B 口出示二维码即可。", "交通指引与无障碍设施"])
+        let plain = #"{"translations":["甲","乙"]}"#
+        XCTAssertEqual(try ReadingTranslation.decodeSegments("```\r\n\(plain)\r\n```", count: 2), ["甲", "乙"])
+        for invalid in ["说明\n" + wrapped, wrapped + "\n说明", wrapped + "\n" + wrapped,
+                        "```json\n\(plain)", "```xml\n\(plain)\n```", "```json\n{}\n```"] {
+            XCTAssertThrowsError(try ReadingTranslation.decodeSegments(invalid, count: 6))
+        }
+        XCTAssertThrowsError(try ReadingTranslation.decodeSegments(wrapped, count: 5))
+    }
+
+    func testPageTranslationCountsSeparatorsInTheSavedText() throws {
+        let overLimit = [String(repeating: "甲", count: 47_997), "乙", "丙"]
+        let valid = [String(repeating: "甲", count: 47_996), "乙", "丙"]
+        XCTAssertEqual(try ReadingTranslation.validatedSegments(valid, count: 3).joined(separator: "\n").count, 48_000)
+        XCTAssertThrowsError(try ReadingTranslation.validatedSegments(overLimit, count: 3))
+        let reply = try JSONEncoder().encode(["translations": overLimit])
+        XCTAssertThrowsError(try ReadingTranslation.decodeSegments(String(decoding: reply, as: UTF8.self), count: 3))
+    }
+
+    func testPageTranslationRequiresCompleteOrderedText() throws {
+        XCTAssertEqual(try ReadingTranslation.decodeSegments(#"{"translations":["甲","乙"]}"#, count: 2), ["甲", "乙"])
+        for value in [#"{"translations":["甲"]}"#, #"{"translations":["甲","乙"],"html":"x"}"#,
+                      #"{"translations":["甲"," "]}"#, #"{"translations":[1,2]}"#] {
+            XCTAssertThrowsError(try ReadingTranslation.decodeSegments(value, count: 2))
+        }
     }
 
     func testStrictModelPlanRejectsScriptAndNewURLs() throws {

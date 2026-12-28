@@ -4,7 +4,7 @@ Date: Sat, 12 Dec 2026 19:38:08 +0800
 Subject: [PATCH] Reconcile fork desktop Access account and routing with
  Chromium 159
 
-Reapply the fork after upstream patch 0839. Keep the desktop Link login,
+Reapply the fork after upstream patch 0896. Keep the desktop Link login,
 vault and local unlink behavior alongside the fork account and routing changes.
 ---
  chrome/browser/aegis/BUILD.gn                 |   10 +-
@@ -16135,7 +16135,7 @@ index 0000000000000000000000000000000000000000..f63091975e66ae1ea77c9e89a393e8c1
 +}  // namespace
 +}  // namespace aegis::access
 diff --git a/chrome/browser/aegis/aegis_prefs.cc b/chrome/browser/aegis/aegis_prefs.cc
-index fa45d74865e00343b9e47249a48a60c839af6bab..63d0121bf2eeac02be1da37b81f10b6360ba507e 100644
+index d78250847c43b05b884894dfa7e93dfe2dd3deb3..29a6d602ff2864795666ee1a1621311ebbf60a8c 100644
 --- a/chrome/browser/aegis/aegis_prefs.cc
 +++ b/chrome/browser/aegis/aegis_prefs.cc
 @@ -34,6 +34,39 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
@@ -16179,7 +16179,7 @@ index fa45d74865e00343b9e47249a48a60c839af6bab..63d0121bf2eeac02be1da37b81f10b63
                                     GestureSettings::Defaults().ToValue());
    registry->RegisterBooleanPref(prefs::kTrackerBlockingEnabled, true);
 diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
-index ed76f9c9889f7b360f38c3dc7ca85f84a1c1c0d8..50322e7339ee78808b01a48094864bf9b89418f7 100644
+index 50c7ca1589a6f36c6421ca7a9b14a000cec2b2ca..13b37f423dc4ea94ef6bb96c0dfdc8c27744e21d 100644
 --- a/chrome/browser/aegis/aegis_service.cc
 +++ b/chrome/browser/aegis/aegis_service.cc
 @@ -42,6 +42,11 @@
@@ -17094,7 +17094,7 @@ index a37f070c254c4bd622f3ad382e0ad708d21c8f2a..5205a32f88a92b64a3af6e72cee44ca4
 +  return refresh();
 +}
 diff --git a/chrome/browser/resources/aegis/aegis.html b/chrome/browser/resources/aegis/aegis.html
-index 2944794b678e6aac218b065ecd1ec4aebadc1dd6..50dfce736b27bd233f50649b46cace178138dd52 100644
+index 1965972897a52f3017e5489c02e7748d5e4afcb9..97f0aea28f03adcf15b216efc92b64fe2f8830f0 100644
 --- a/chrome/browser/resources/aegis/aegis.html
 +++ b/chrome/browser/resources/aegis/aegis.html
 @@ -26,6 +26,29 @@
@@ -17128,7 +17128,7 @@ index 2944794b678e6aac218b065ecd1ec4aebadc1dd6..50dfce736b27bd233f50649b46cace17
          <div class="health">
            <span class="health-dot" id="health-dot" aria-hidden="true"></span>
 diff --git a/chrome/browser/resources/aegis/aegis.ts b/chrome/browser/resources/aegis/aegis.ts
-index fc436d8ca163d2f912a6ade7ab8bd44a867e4e21..b4cdb32c9ba27476d9ced3bba94e5a7cdfb94c32 100644
+index c5512d669689edb7d712a757a6353dc1fc02e015..aaa8e75bf4fd8edd90854ac9dbdd9b3b37bfb18d 100644
 --- a/chrome/browser/resources/aegis/aegis.ts
 +++ b/chrome/browser/resources/aegis/aegis.ts
 @@ -68,6 +68,7 @@ interface AegisStatus {
@@ -17165,7 +17165,7 @@ index fc436d8ca163d2f912a6ade7ab8bd44a867e4e21..b4cdb32c9ba27476d9ced3bba94e5a7c
      void initializeImageOcrSettings().catch((error) => { console.error(error); });
    }
 diff --git a/chrome/browser/resources/aegis/mobile_settings.ts b/chrome/browser/resources/aegis/mobile_settings.ts
-index d04cec73432aef79521127db283083cc8e19ff22..e485d00d3ab93c10b0ceebf11321910b2451cda9 100644
+index 056537e6c2a383d4d40307e9517c4427037c0fa3..64d2660c26941389f4dcf9a935613d43f4e18153 100644
 --- a/chrome/browser/resources/aegis/mobile_settings.ts
 +++ b/chrome/browser/resources/aegis/mobile_settings.ts
 @@ -1,7 +1,13 @@
@@ -17486,7 +17486,7 @@ index 556d08ea38d499deb35fc605d296fa38018f3924..fd662be7adea7c8a8709ae60616cfadd
  
  if (location.origin === "chrome://aegis" && location.pathname === "/proxy.html") {
 diff --git a/chrome/browser/resources/settings/aegis_page/aegis_page.html b/chrome/browser/resources/settings/aegis_page/aegis_page.html
-index 0bcddfc1f7d598668b7da20854d1a8562b4b5507..09eebcd5950200689b3cc24ed5274b36c111e2f9 100644
+index f477b384911e3b1b56a228f87775da5521d14607..5f7358ef2e0ca29965b9e65adfb408fe7b2abe61 100644
 --- a/chrome/browser/resources/settings/aegis_page/aegis_page.html
 +++ b/chrome/browser/resources/settings/aegis_page/aegis_page.html
 @@ -185,7 +185,12 @@
@@ -17615,7 +17615,7 @@ index 0bcddfc1f7d598668b7da20854d1a8562b4b5507..09eebcd5950200689b3cc24ed5274b36
    </div>
  </template>
 diff --git a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
-index f2101b07417e102df57e160cc6203800321caa1b..06f72e16567e8224c17c01341db7b0b2dc0b7663 100644
+index 0473bc3d83452cf68984efc4e0980435ce3ec421..94a58dda64552e521b5ba82aea6168e8c08c7251 100644
 --- a/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
 +++ b/chrome/browser/ui/views/toolbar/aegis_toolbar_button.cc
 @@ -44,6 +44,8 @@
@@ -18009,7 +18009,7 @@ index f2101b07417e102df57e160cc6203800321caa1b..06f72e16567e8224c17c01341db7b0b2
    std::optional<aegis::access::AccessSiteProxyBubbleSnapshot> inherited_proxy_;
    raw_ptr<views::Textfield> strict_endpoint_field_ = nullptr;
 diff --git a/chrome/browser/ui/webui/aegis/BUILD.gn b/chrome/browser/ui/webui/aegis/BUILD.gn
-index 365a206f68f4abe2686dcb48835af8f164a90e26..fc9b14fe7484f2e2566dfa951023a0db8d696066 100644
+index ae4c2118673e78fb695f2e65f5d0f4bd8968a704..154d0d9df2f8579d29002b3b7736ec0b00e0a841 100644
 --- a/chrome/browser/ui/webui/aegis/BUILD.gn
 +++ b/chrome/browser/ui/webui/aegis/BUILD.gn
 @@ -14,28 +14,41 @@ declare_args() {
@@ -18231,8 +18231,8 @@ index 365a206f68f4abe2686dcb48835af8f164a90e26..fc9b14fe7484f2e2566dfa951023a0db
 +      "//chrome/browser/aegis/access:access_website_acceleration_controller",
      ]
      sources += [ "aegis_capture_vision.mm" ]
-     frameworks = [ "Vision.framework" ]
-@@ -350,13 +397,14 @@ source_set("aegis") {
+     frameworks = [
+@@ -353,13 +400,14 @@ source_set("aegis") {
    if (is_win && current_cpu == "x64") {
      deps += [ ":link_subscription" ]
    }
@@ -18249,7 +18249,7 @@ index 365a206f68f4abe2686dcb48835af8f164a90e26..fc9b14fe7484f2e2566dfa951023a0db
        "link_collections.h",
        "link_history.cc",
        "link_history.h",
-@@ -369,8 +417,6 @@ source_set("aegis") {
+@@ -372,8 +420,6 @@ source_set("aegis") {
      ]
      deps += [
        ":link_background_sync",
@@ -18283,10 +18283,10 @@ index c610f481530c8415a0092f6d24e818bb06e64ab0..31fa655715c3f38ab835358d38ecf94b
    web_ui->AddMessageHandler(std::make_unique<AegisEnhancementHandler>());
  #endif
 diff --git a/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc b/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc
-index 5cd3b76a89d57fc06bb7469ea14ca50afa9b3664..5456140df9bd8d96f8c68f7d1f25bce92edb2afa 100644
+index 192f9b5151fb1590b9497dc7de5c1ebd84344215..892944f621d544cc760a7099a592c117aca38849 100644
 --- a/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc
 +++ b/chrome/browser/ui/webui/aegis/aegis_ui_handler.cc
-@@ -42,6 +42,7 @@
+@@ -45,6 +45,7 @@
  #include "chrome/browser/download/download_prefs.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/ui/webui/aegis/aegis_capture_handler.h"
@@ -18294,7 +18294,7 @@ index 5cd3b76a89d57fc06bb7469ea14ca50afa9b3664..5456140df9bd8d96f8c68f7d1f25bce9
  #include "chrome/browser/tab_list/tab_list_interface.h"
  #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
  #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
-@@ -751,6 +752,9 @@ base::DictValue AegisUIHandler::BuildStatus() {
+@@ -753,6 +754,9 @@ base::DictValue AegisUIHandler::BuildStatus() {
    status.Set("policyWorkerError", "");
    status.Set("privacyAi", service && service->IsPrivacyAiEnabled());
    status.Set("isAndroid", BUILDFLAG(IS_ANDROID));
@@ -18303,7 +18303,7 @@ index 5cd3b76a89d57fc06bb7469ea14ca50afa9b3664..5456140df9bd8d96f8c68f7d1f25bce9
 +                 LinkAccountHandler::IsQuotaPageAvailable(profile));
    const bool browser_agent_available =
        supported_profile &&
-       base::FeatureList::IsEnabled(aegis::features::kAegisAgent);
+       aegis::features::IsAgentPanelEnabled();
 diff --git a/chrome/browser/ui/webui/aegis/link_account_core.cc b/chrome/browser/ui/webui/aegis/link_account_core.cc
 new file mode 100644
 index 0000000000000000000000000000000000000000..2282ff9b8e733a533f32afd7f0c3cd8caca1fdd3
@@ -19716,7 +19716,7 @@ index 7b40eeb91b8395243e38802d844d41fdcc1eb78f..ef3cd62948a3697def5d177dbbf374d6
  }
  }  // namespace aegis::link
 diff --git a/chrome/browser/ui/webui/settings/settings_ui.cc b/chrome/browser/ui/webui/settings/settings_ui.cc
-index 46cc7bca5a924319e5b7b44e0adbc1c2589ea3a1..b199ea5ab7cab07cf7526fffdc9c26f587d453db 100644
+index 73337aae82c1580bf3a3f389f217f1239363f18e..4c2d912c18d5d0bb20e0a624fba67ea7467e21b3 100644
 --- a/chrome/browser/ui/webui/settings/settings_ui.cc
 +++ b/chrome/browser/ui/webui/settings/settings_ui.cc
 @@ -313,7 +313,7 @@ SettingsUI::SettingsUI(content::WebUI* web_ui)
@@ -21012,24 +21012,28 @@ index e39791b19ed148562d3c2656b4036cba4460d01c..96df34123fcb52cb8b7fd7873dbb71ba
        scoped_refptr<ResourceSchedulerClient> scheduler,
        mojom::AegisAccessFactoryBindingPtr binding,
 diff --git a/services/network/aegis/access_private_url_loader_factory.cc b/services/network/aegis/access_private_url_loader_factory.cc
-index 0c2a3f3d358ec864eb8a206a99274dbb7080a538..9c4342bcea0d117835cae3a3f0d7786502613306 100644
+index aaf6f9c2ff40fe451c4859e71b79469b0a79319a..25971721dc053326b8a248f103243957289e8554 100644
 --- a/services/network/aegis/access_private_url_loader_factory.cc
 +++ b/services/network/aegis/access_private_url_loader_factory.cc
-@@ -215,7 +215,11 @@ void AccessPrivateURLLoaderFactory::CreateLoaderAndStartWithRoute(
+@@ -215,11 +215,15 @@ void AccessPrivateURLLoaderFactory::CreateLoaderAndStartWithRoute(
  void AccessPrivateURLLoaderFactory::PreconnectNavigation(
      mojom::AegisAccessRequestEnvelopePtr request,
      const net::NetworkAnonymizationKey& key) {
 +#if defined(OFFICIAL_BUILD)
 +  return;
 +#else
+   // 预连接沿用浏览器为当前文档下发的网络限制。缺少标识时只跳过预连接。
+   if (!network_restrictions_id_ || network_restrictions_id_->is_empty()) {
+     return;
+   }
    if (!request || !request->generations || !request->required_proxy_source ||
 +      !aegis_access::ChannelAllowsFixedHttpsProxy(binding_.owner.channel) ||
        !request->target.SchemeIsHTTPOrHTTPS() || request->method != "GET" ||
        request->hop != 0 || request->registration_id.empty() ||
        request->request_token.empty() || request->incarnation != incarnation_ ||
-@@ -240,6 +244,7 @@ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
+@@ -244,6 +248,7 @@ void AccessPrivateURLLoaderFactory::PreconnectNavigation(
        1, request->target, mojom::CredentialsMode::kInclude, key,
-       GetNoOpNetworkRestrictionsId(), net::MutableNetworkTrafficAnnotationTag(),
+       *network_restrictions_id_, net::MutableNetworkTrafficAnnotationTag(),
        std::nullopt, mojo::NullRemote(), std::move(decision.route));
 +#endif
  }

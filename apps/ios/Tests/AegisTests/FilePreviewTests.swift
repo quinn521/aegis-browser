@@ -5,6 +5,14 @@ import XCTest
 @testable import Aegis
 
 @MainActor final class FilePreviewTests: XCTestCase {
+    func testOCRPreservesMixedTextAndLineBreaks() {
+        let text = " 订 单　编  号 5729\n臺 北 市 信 義 路\nAegis Browser 12 E1024 中 文， 英 文\n甲\t乙\r\n丙 123 456"
+        let expected = " 订单编号 5729\n臺北市信義路\nAegis Browser 12 E1024 中文， 英文\n甲\t乙\r\n丙 123 456"
+        XCTAssertEqual(OCRService.normalizedText(text), expected)
+        XCTAssertEqual(OCRService.normalizedText(expected), expected)
+        XCTAssertEqual(OCRService.normalizedText(""), "")
+    }
+
     private func shareProvider(_ types: [UTType], name: String? = nil) -> NSItemProvider {
         let provider = NSItemProvider()
         provider.suggestedName = name

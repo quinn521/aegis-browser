@@ -14,28 +14,81 @@ const {document} = dom.window;
 const code = ts.transpileModule(readFileSync(base + 'reading_workspace.ts', 'utf8'), {
   compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS},
 }).outputText;
+// 重放原生隔离世界中的正文脚本。数字留在本地阅读视图，不增加待翻译段落。
+{
+  const cpp = readFileSync(base + '../../ui/webui/aegis_agent/reading_workspace.cc', 'utf8');
+  const start = cpp.indexOf('if (op == "capture" && !page_captured_)');
+  const [capture, read, apply] = Array.from(cpp.slice(start).matchAll(/script = R"JS\(([\s\S]*?)\)JS"/g), m => m[1]);
+  const article = new JSDOM('<h2>Admission price</h2><p>$23.75</p><h2>Opening hours</h2>' +
+      '<p>09:00–17:00</p><p hidden>3399</p><form><span>456</span></form><p>...</p>');
+  const {document: bodyDocument, NodeFilter, HTMLElement} = article.window;
+  HTMLElement.prototype.checkVisibility = () => true;
+  Object.defineProperty(HTMLElement.prototype, 'translate', {get: () => true});
+  const context = vm.createContext({document: bodyDocument, NodeFilter, TextEncoder});
+  const result = vm.runInContext(capture + "abc')", context);
+  assert.deepEqual(Array.from(result.paragraphs), ['Admission price', 'Opening hours']);
+  assert.deepEqual(Array.from(result.readingParagraphs), ['Admission price', '$23.75', 'Opening hours', '09:00–17:00']);
+  assert.equal(vm.runInContext(apply + "abc' , [\"票价\", \"开放时间\"])", context), true);
+  const pairs = () => JSON.parse(JSON.stringify(vm.runInContext(read + "abc')", context).reading));
+  assert.deepEqual(pairs(), [['Admission price', '票价'], ['$23.75', '$23.75'],
+    ['Opening hours', '开放时间'], ['09:00–17:00', '09:00–17:00']]);
+  bodyDocument.querySelector('p').firstChild.data = '$99';
+  assert.equal(pairs().length, 3);
+  assert.equal(vm.runInContext(apply + "abc' , null)", context), true);
+  assert.equal(bodyDocument.querySelector('p').textContent, '$99');
+  // 可见但不参与翻译的前后缀不能让半句话成为完整导览。截断时同样处理。
+  Object.defineProperty(article.window.HTMLSpanElement.prototype, 'translate',
+    {get() { return !this.closest('[translate=no], .notranslate'); }});
+  bodyDocument.body.innerHTML = '<p><span translate=no>For registered users, </span>the museum map shows accessible exits.</p>' +
+      '<p>The museum map shows accessible exits<span class="notranslate"> in your access zone.</span></p>' +
+      '<p><strong>The museum has accessible exits.</strong></p>';
+  const filtered = vm.runInContext(capture + "def')", context);
+  assert.deepEqual(Array.from(filtered.paragraphs), ['the museum map shows accessible exits.',
+    'The museum map shows accessible exits', 'The museum has accessible exits.']);
+  assert.deepEqual(Array.from(filtered.standalone ?? []), [false, false, true]);
+  bodyDocument.querySelector('p:last-child').insertAdjacentHTML('beforeend',
+      '<span translate=no> that your wristband can unlock.</span>');
+  assert.equal(vm.runInContext(apply + "def', ['出口', '出口', '无障碍出口'])", context), false);
+  assert.equal(bodyDocument.querySelector('strong').textContent, 'The museum has accessible exits.');
+  // Flex 子项即使计算为块，也可能只是同一段落中的半句话。
+  bodyDocument.body.innerHTML = '<p style="display:flex"><span style="display:block">' +
+      'The museum map shows accessible exits</span><span translate=no> for registered users.</span></p>';
+  assert.equal(vm.runInContext(capture + "flex')", context).standalone[0], false);
+  bodyDocument.querySelector('span:last-child').remove();
+  assert.equal(vm.runInContext(capture + "flex2')", context).standalone[0], true);
+  bodyDocument.querySelector('p').insertAdjacentHTML('beforeend', '<span> that your wristband can unlock.</span>');
+  assert.equal(vm.runInContext(apply + "flex2', ['无障碍出口'])", context), false);
+  bodyDocument.body.innerHTML = '<p>Text.</p>'.repeat(1023) +
+      '<p>The museum map shows accessible exits<span> in your access zone.</span></p>';
+  const truncated = vm.runInContext(capture + "ghi')", context);
+  assert.equal(truncated.limited, true);
+  assert.equal(truncated.standalone.length, 1024);
+  assert.equal(truncated.standalone.at(-1), false);
+}
 const exports = {};
 const localCalls = [];
 let localReply = {ready: false};
+let onReady;
 let researchManifest = {minim: {bundled: false}, phishlang: {bundled: false}};
 let manifestAvailable = true;
 const fetches = [];
 class LocalAiClient {
-  async run(request) { localCalls.push(request); return localReply; }
+  async run(request) { localCalls.push(request); if (localReply instanceof Error) throw localReply; return localReply; }
   cancel() {}
 }
-vm.runInNewContext(code, {exports, document, window: dom.window,
+vm.runInNewContext(code, {exports, document, Error, URL, TextEncoder, window: dom.window,
   fetch: async url => {
     fetches.push(url);
     return {ok: manifestAvailable, json: async () => researchManifest};
   },
   require: name => name.includes('language_packs') ? {packText: zh => zh, LanguagePacks: class {
+    constructor(root, callback) { onReady = callback; }
     fillDirections(select, text, selected) {
       for (const value of ['zh-en', 'fr-en']) { const option = document.createElement('option'); option.value = value; select.append(option); }
       if (selected) select.value = selected;
     }
     showRoute() {}
-  }} : name.includes('local_ai_client') ? {LocalAiClient} : {loadTimeData: {getString: name => name}}});
+  }} : name.includes('local_ai_client') ? {LocalAiClient} : {loadTimeData: {getBoolean: () => false, getString: name => name}}});
 const fixture = {id: 'a', url: 'https://fixture.invalid/article', title: '<img src=x onerror=alert(1)>',
   kind: 'web', page: 0, text: '原文与唯一关键词', note: '批注', quote: '原文', group: '项目甲',
   paragraphs: ['原文与唯一关键词'], translation: ['unique translation'], language: 'en', archived: false, created: '1'};
@@ -103,6 +156,16 @@ assert.equal(el('phishlang').checked, false);
 assert.equal(localCalls.length, 0);
 reply.minimEnabled = false;
 el('research-settings').open = false;
+// 网页翻译只预选原标签，不凭地址触发提取、模型调用或其他标签的读取。
+const beforeTranslation = calls.length;
+await workspace.refresh(7);
+assert.equal(el('tabs').querySelector('input').checked, true);
+assert.equal(el('capture').disabled, false);
+assert.match(el('status').textContent, /本机翻译/);
+await workspace.refresh(42);
+assert.equal(el('tabs').querySelector('input').checked, false);
+assert.equal(el('capture').disabled, true);
+assert.deepEqual(calls.slice(beforeTranslation).map(call => call.op), ['list', 'list']);
 await workspace.refresh();
 assert.equal(el('tabs').querySelector('img'), null);
 assert.equal(el('tabs').querySelector('span').textContent.includes(fixture.title), true);
@@ -155,6 +218,19 @@ assert.equal(localCalls.length, 0, '开启开关本身也不执行推理');
 el('draft-note').value = '离线翻译前的批注';
 const chosenDirection = el('draft').querySelector('.reading-local-controls select');
 chosenDirection.value = 'fr-en'; event(chosenDirection, 'change');
+localReply = Error('package_missing_or_corrupt');
+event(button('LocalTranslate'), 'click'); await flush();
+const warning = el('draft').querySelector('[data-missing-route]');
+assert.equal(warning.textContent, 'readingPackMissing');
+onReady(new Set(['en-zh']));
+assert.notEqual(warning.textContent, '', '其他方向安装成功不能清除警告');
+onReady(new Set(['fr-en']));
+assert.equal(warning.textContent, '');
+assert.equal(el('draft-note').value, '离线翻译前的批注');
+event(button('LocalTranslate'), 'click'); await flush();
+chosenDirection.value = 'zh-en'; event(chosenDirection, 'change');
+assert.equal(warning.textContent, '', '切换方向不沿用上一方向的提醒');
+chosenDirection.value = 'fr-en'; event(chosenDirection, 'change');
 localReply = {translations: ['Offline translation'], language: 'en'};
 reply = {draft: {...fixture, translation: ['Offline translation'], note: '离线翻译前的批注'}};
 event(button('LocalTranslate'), 'click'); await flush(); await flush();
@@ -167,6 +243,18 @@ assert.equal(el('draft-note').value, '离线翻译前的批注');
 assert.equal(el('draft').querySelector('.reading-local-controls select').value, 'fr-en', '翻译回包重绘后保留用户选择的方向');
 assert.equal(el('draft').querySelector('.reading-pairs').textContent.includes('Offline translation'), true);
 assert.equal(localCalls.some(request => request.op === 'research'), false);
+// 阅读库缺少原页面的节点边界。不能把跨段限定词当成独立的翻译任务做设施校词。
+reply = {draft: {...fixture, id: 'split', paragraphs: ['The museum map shows accessible exits',
+    'that your wristband can unlock.'], translation: []}, canTranslate: true};
+event(el('capture'), 'click'); await flush();
+const splitDirection = el('draft').querySelector('.reading-local-controls select');
+splitDirection.add(new dom.window.Option('en-zh', 'en-zh'));
+splitDirection.value = 'en-zh'; event(splitDirection, 'change');
+localReply = {translations: ['博物馆地图显示可进入的出口', '您的手环可以打开。'], language: 'zh'};
+event(button('LocalTranslate'), 'click'); await flush(); await flush();
+assert.equal(calls.at(-1).op, 'translate_local');
+assert.equal(localCalls.at(-1).direction, 'en-zh');
+assert.deepEqual(Array.from(calls.at(-1).translation), localReply.translations);
 // 下载管理会刷新资料列表；已保存条目里尚未提交的批注不能因此丢失。
 reply = {records: [fixture], minimEnabled: true, phishlangEnabled: false};
 el('search').value = ''; event(el('search'), 'input');
@@ -234,5 +322,315 @@ for (const standalone of [false, true]) {
 }
 assert.equal(calls.length, callsBefore, '打开设置不修改资料或启动下载');
 assert.equal(localCalls.length, localCallsBefore, '打开管理器不执行本机模型或下载');
+// 网页翻译保留原文档。用户选择默认模型服务也需要确认每次发送。
+dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+const pageCalls = [];
+let preference = 'local';
+let googleError = '';
+let modelError = '';
+let translated = false;
+let pageChanged = false;
+let readingParagraphs;
+let aiBlocked;
+const page = new exports.ReadingWorkspace({handler: {readingCommand: async wire => {
+  const request = JSON.parse(wire.replace(/^page:/, ''));
+  pageCalls.push(request);
+  if (request.op === 'translate' && modelError) return {error: modelError};
+  if (request.op === 'google' && googleError) return {error: googleError};
+  if (request.op === 'page_method') preference = request.method || preference;
+  else assert.ok(wire.startsWith('page:'));
+  if (request.op === 'apply') translated = true;
+  if (request.op === 'restore') translated = false;
+  if (request.op === 'read') {
+    if (pageChanged) return {error: 'tabs_changed'};
+    assert.ok(translated);
+    return {result: JSON.stringify({reading: [[fixture.title, fixture.translation[0]]]})};
+  }
+  return {result: JSON.stringify({method: preference, translated, draft: fixture, readingParagraphs,
+    destination: 'http://127.0.0.1', model: 'fixture', aiBlocked, canTranslate: !aiBlocked})};
+}}});
+await page.initializePageMethod();
+const pref = document.querySelector('select[aria-label="默认网页翻译方式"]');
+assert.equal(pref.value, 'local');
+const methods = ['local', 'model', 'google'];
+assert.deepEqual(Array.from(pref.options, option => option.value), [...methods, 'ask']);
+const chooseDefault = async method => {
+  pref.value = method;
+  event(pref, 'change');
+  await flush();
+  assert.equal(preference, method);
+};
+const panel = selector => document.querySelector('#page-translation ' + selector);
+const action = text => [...document.querySelectorAll('#page-translation button')].find(b => b.textContent === text);
+// 新用户只预选本机，缺包时保留管理入口，不下载也不转交在线服务。
+const translateStandalone = vm.runInNewContext(code + '\nlocalTranslation', {exports: {}, require: () => ({})});
+const local = (direction, source, text) => translateStandalone(direction, source, text, true);
+for (const modifier of ['publicly', 'publicly and easily', 'digitally', 'privately', 'remotely', 'freely']) {
+  const source = 'The museum has ' + modifier + ' accessible exits.';
+  assert.equal(local('en-zh', source, '博物馆有可进入的出口。'), '博物馆有可进入的出口。');
+}
+assert.equal(local('en-zh', 'The museum has publicly accessible route maps.', '可访问的路线图'), '可访问的路线图');
+assert.equal(local('en-zh', 'The museum has accessible exits.', '不可进入的出口'), '不可进入的出口');
+assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口和可进入的出口'), '可进入的出口和可进入的出口');
+assert.equal(local('en-zh', 'Ask privately at the entrance for an accessible route map.', '可访问的路线图'), '无障碍路线图');
+for (const restricted of [
+  'The museum app shows accessible exits based on your badge permissions.',
+  'The museum lists accessible exits for members only.',
+  'The museum has accessible exits depending on your account.',
+  'The museum has accessible exits if you have a valid pass.',
+  'The museum has accessible exits for ticket holders.',
+]) {
+  const existing = '根据您的门禁卡权限显示可进入的出口。';
+  assert.equal(local('en-zh', restricted, existing), existing, restricted);
+}
+assert.equal(local('en-zh', 'The museum lists accessible route maps for staff only.', '可访问的路线图'), '可访问的路线图');
+for (const phrase of [
+  'Your wristband color determines the accessible exits at the museum.',
+  'The museum map shows accessible exits; here “accessible” means your wristband unlocks the gate.',
+  'The museum map shows accessible exits. Your wristband unlocks them.',
+  'The museum lists accessible exits for registered users.',
+  'Your pass color determines which accessible exits the museum lists.',
+  'The museum map shows accessible exits in your access zone.',
+  'The museum lists accessible exits that you are permitted to use.',
+  'Your wristband color determines the accessible route maps at the museum.',
+]) {
+  const line = phrase.includes('route maps') ? '手环颜色决定可访问的路线图。' : '您的手环颜色决定可进入的出口。';
+  assert.equal(local('en-zh', phrase, line), line, phrase);
+}
+const guidance = 'Ask at the entrance for an accessible route map.';
+assert.equal(local('en-zh', guidance, '可访问的路线图'), '无障碍路线图');
+assert.equal(local('en-zh', 'The museum has accessible exits.', '可进入的出口'), '无障碍出口');
+for (const source of ['Files are accessible to visitors.', 'The museum has no accessible route map.',
+                      'The network lists an accessible route map.', 'The museum route map is accessible online.']) {
+  assert.equal(local('en-zh', source, '可访问的路线图'), '可访问的路线图');
+}
+assert.equal(local('fr-zh', guidance, '可访问的路线图'), '可访问的路线图');
+const beforeDefault = localCalls.length;
+await page.showPageTranslation(true);
+assert.equal(panel('h2').textContent, '翻译网页');
+assert.equal(panel('select').value, 'local');
+assert.deepEqual(Array.from(panel('select').options, option => option.value), methods);
+assert.equal(localCalls.length, beforeDefault);
+localReply = new Error('package_missing_or_corrupt');
+action('在原网页翻译').click();
+await flush();
+assert.equal(panel('[role="status"]').textContent, 'readingPackMissing');
+assert.equal(panel('a').href, 'chrome://settings/aegisReading');
+assert.equal(panel('a').hidden, false);
+assert.deepEqual(localCalls.slice(beforeDefault).map(request => request.op), ['translate']);
+assert.deepEqual(pageCalls.map(request => request.op), ['page_method', 'capture']);
+panel('a').click();
+await flush();
+assert.deepEqual(pageCalls.at(-1), {op: 'open_tool', tool: 'packs', id: fixture.id});
+// “每次询问”保留用户的选择，单次切换方式不会覆盖默认值。
+await chooseDefault('ask');
+await page.showPageTranslation(true);
+assert.deepEqual(Array.from(panel('select').options, option => option.value), methods);
+assert.equal(panel('select').selectedIndex, -1);
+assert.equal(panel('[role="status"]').textContent, '请选择翻译方式');
+assert.equal(action('在原网页翻译').disabled, true);
+panel('select').value = 'local';
+event(panel('select'), 'change');
+assert.equal(action('在原网页翻译').disabled, false);
+assert.equal(preference, 'ask');
+await chooseDefault('model');
+document.body.className = 'central-settings reading-workspace-only';
+await page.showPageTranslation(true);
+assert.equal(dom.window.getComputedStyle(document.getElementById('page-translation')).display,
+    'block', '独立阅读侧栏应显示原网页翻译卡');
+assert.equal(dom.window.getComputedStyle(document.getElementById('task-view')).display,
+    'none', '显示翻译卡不能恢复旧任务面板');
+assert.equal(panel('select').value, 'model');
+assert.equal(action('确认发送并翻译').disabled, true);
+const approve = panel('input[type="checkbox"]');
+approve.click();
+assert.equal(action('确认发送并翻译').disabled, false);
+assert.match(panel('.page-consent').textContent, /1 段正文发送给 fixture（http:\/\/127.0.0.1）/);
+const target = panel('select[aria-label="readingLanguage"]');
+target.value = 'zh-TW';
+event(target, 'change');
+assert.equal(approve.checked, false, '改变目标语言须重新确认');
+approve.click();
+approve.click();
+assert.equal(action('确认发送并翻译').disabled, true);
+assert.equal(pageCalls.some(r => r.op === 'translate'), false);
+// 返回结构不完整时不改写网页、不重发，允许重新确认后再试。
+modelError = 'translation_incomplete';
+const beforeInvalid = pageCalls.length;
+approve.click();
+action('确认发送并翻译').click();
+await flush();
+assert.deepEqual(pageCalls.slice(beforeInvalid).map(r => r.op), ['translate']);
+assert.equal(translated, false);
+assert.ok(document.querySelector('#page-translation').textContent.includes('未能读取完整译文，已保留原文'));
+assert.equal(approve.checked, false);
+assert.equal(action('确认发送并翻译').disabled, true);
+assert.equal(panel('select').disabled, false);
+modelError = '';
+approve.click();
+action('确认发送并翻译').click();
+await flush();
+assert.deepEqual(pageCalls.slice(-2).map(r => r.op), ['translate', 'apply']);
+assert.equal(pageCalls.at(-2).language, 'zh-TW');
+assert.equal(pageCalls.at(-1).id, fixture.id);
+assert.equal(pageCalls.at(-1).translation[0], fixture.translation[0]);
+const readStart = pageCalls.length;
+action('阅读此页').click();
+await flush();
+assert.equal(panel('article').textContent, fixture.translation[0]);
+action('查看原文').click();
+assert.equal(panel('article').textContent, fixture.title);
+assert.equal(panel('article img'), null, '原文不能被解析成网页标签');
+action('查看译文').click();
+assert.equal(panel('article').textContent, fixture.translation[0]);
+action('返回翻译').click();
+assert.deepEqual(pageCalls.slice(readStart), [{op: 'read', id: fixture.id}]);
+assert.ok(translated, '切换对照只应影响阅读区');
+action('对照原文').click();
+await flush();
+assert.equal(panel('article').textContent, fixture.title);
+assert.equal(panel('article img'), null);
+assert.equal(pageCalls.at(-1).op, 'read');
+action('返回翻译').click();
+pageChanged = true;
+action('阅读此页').click();
+await flush();
+assert.equal(panel('article'), null);
+assert.equal(action('阅读此页').disabled, false);
+pageChanged = false;
+action('打开阅读库').click();
+await flush();
+assert.deepEqual(pageCalls.at(-1), {op: 'open_tool', tool: 'reading', id: fixture.id, closeEmpty: true});
+// 即使翻译后更换默认方式，也要先提供还原，不能自动把译文交给其他服务。
+await chooseDefault('google');
+await page.showPageTranslation(true);
+assert.equal(pageCalls.some(r => r.op === 'google'), false);
+action('显示原文').click();
+await flush();
+assert.equal(translated, false);
+await page.showPageTranslation(true);
+assert.equal(panel('select').value, 'google');
+for (const [reason, message] of [
+  ['google_translation_unconfigured', '未配置 Google 翻译的 API 密钥'],
+  ['translation_unavailable', 'Google 翻译在此页面暂不可用'],
+]) {
+  googleError = reason;
+  const count = pageCalls.length;
+  action('打开 Google 翻译').click();
+  await flush();
+  assert.ok(document.querySelector('#page-translation').textContent.includes(message));
+  assert.equal(panel('select').disabled, false);
+  assert.deepEqual(pageCalls.slice(count).map(call => call.op), ['google']);
+}
+googleError = '';
+action('打开 Google 翻译').click();
+await flush();
+assert.equal(pageCalls.at(-1).op, 'google');
+await chooseDefault('model');
+for (const [reason, message] of [['forms', '含表单'], ['protected', '受保护'],
+                                  ['length', '过长'], ['settings', '配置模型']]) {
+  aiBlocked = reason;
+  await page.showPageTranslation(true);
+  assert.equal(panel('.page-consent').hidden, true);
+  assert.ok(panel('[role="status"]').textContent.includes(message));
+  assert.equal(panel('a[href="chrome://settings/aegisAi"]').hidden, reason !== 'settings');
+  assert.equal(action('确认发送并翻译').disabled, true);
+}
+panel('a[href="chrome://settings/aegisAi"]').click();
+await flush();
+assert.deepEqual(pageCalls.at(-1), {op: 'open_tool', tool: 'ai', id: fixture.id});
+await chooseDefault('local');
+localReply = {translations: ['original'], language: 'en'};
+await page.showPageTranslation(true);
+assert.equal(panel('select').value, 'local');
+action('在原网页翻译').click();
+await flush();
+assert.equal(pageCalls.at(-1).op, 'apply');
+assert.deepEqual(pageCalls.at(-1).translation, ['original']);
+assert.equal(pageCalls.filter(r => r.op === 'translate').length, 2);
+// 535 本机英译简中输出的原始行。只修正同一行的明确年龄上限。
+const fare = 'Tickets cost $18.50 per adult. Children under 12 enter free.';
+const ambiguous = '每张成人票价为18.50美元。 12岁以下儿童免费入场。';
+const childAgeCases = [
+  [fare, ambiguous, '每张成人票价为18.50美元。 未满12岁的儿童免费入场。'],
+  ['Tickets cost £8. Kids under 6 enter free.', '票价8英镑。6岁以下儿童免费。', '票价8英镑。未满6岁的儿童免费。'],
+  ['Tickets cost € 8,50. Kids under 6 enter free.', '票价8.50欧元。6岁以下儿童免费。', '票价8.50欧元。未满6岁的儿童免费。'],
+  ['Kids under 8 travel free.', '8 岁以下的孩子免费。', '未满8岁的孩子免费。'],
+  ['No children under 12 may enter.', ambiguous],
+  ['Children under 12 may not enter.', ambiguous],
+  ['Children under 12 enter free except on Sundays.', ambiguous],
+  ['Children under 12 and over 6 enter free.', ambiguous],
+  ['Children under 12 enter free. Kids under 8 travel free.', ambiguous],
+  ['Children under 12 months travel free.', ambiguous],
+  ['Tickets under 12 enter a lottery.', ambiguous],
+  [fare, '12岁以下儿童不得入场。'],
+  [fare, '11岁以下儿童免费入场。'],
+  [fare, '12岁及以下儿童免费入场。'],
+  [fare, '12岁以下儿童和 60 岁以上人士免费。'],
+  [fare, '12歲以下兒童免費。'],
+];
+localReply = {translations: ['可进入的出口', '可进入的出口']};
+assert.deepEqual(Array.from(await page.translateNodes(Array(2).fill('The museum map shows accessible exits.'),
+    'en-zh', el('view'), [false, true])), ['可进入的出口', '无障碍出口']);
+// 跨 strong/span 的限定词可能在前一节点、后一节点，甚至另一批次。
+for (const tag of ['strong', 'span']) {
+  const fragment = new JSDOM('<p>The museum map shows accessible exits <' + tag +
+      '>in your access zone.</' + tag + '></p><p>For registered users, <' + tag +
+      '>the museum map shows accessible exits.</' + tag + '></p><p>The museum has accessible exits.</p>');
+  const lines = Array.from(fragment.window.document.querySelectorAll('p'))
+      .flatMap(p => Array.from(p.childNodes, n => n.textContent.trim()));
+  const padding = Array(127).fill('The museum is open.');
+  const original = [...padding, ...lines];
+  const expected = [...padding, '可进入的出口', '在所选区域。', '对注册用户，', '可进入的出口。', '无障碍出口。'];
+  const previous = page.pageLocal.run;
+  let start = 0;
+  page.pageLocal.run = async ({paragraphs}) => {
+    const translations = expected.slice(start, start + paragraphs.length).map(t => t.replace('无障碍', '可进入的'));
+    start += paragraphs.length;
+    return {translations};
+  };
+  try {
+    assert.deepEqual(Array.from(await page.translateNodes(original, 'en-zh', el('view'), original.map(() => true))).slice(-5), expected.slice(-5));
+  } finally {
+    page.pageLocal.run = previous;
+    fragment.window.close();
+  }
+}
+localReply = {translations: childAgeCases.map(row => row[1])};
+const sourceLines = childAgeCases.map(row => row[0]);
+const localResult = async direction => Array.from(await page.translateNodes(sourceLines, direction, el('view')));
+assert.deepEqual(await localResult('en-zh'), childAgeCases.map(row => row[2] ?? row[1]));
+assert.deepEqual(await localResult('fr-zh'), localReply.translations);
+// 模型翻译与本机翻译应遵循相同的数字和条件限制。
+action('显示原文').click();
+await flush();
+aiBlocked = undefined;
+await chooseDefault('model');
+fixture.paragraphs = sourceLines;
+fixture.text = sourceLines.join('\n');
+fixture.translation = localReply.translations;
+await page.showPageTranslation(true);
+panel('input[type="checkbox"]').click();
+action('确认发送并翻译').click();
+await flush();
+assert.equal(pageCalls.at(-1).op, 'apply');
+assert.deepEqual(pageCalls.at(-1).translation, childAgeCases.map(row => row[2] ?? row[1]));
+await page.showPageTranslation(false);
+assert.equal(document.getElementById('page-translation'), null);
+// 从主菜单直接读原文。切换到翻译面板不能默认调用模型。
+translated = false;
+document.body.className = 'central-settings';
+fixture.readPage = true;
+readingParagraphs = [...fixture.paragraphs, '$23.75'];
+const beforeRead = pageCalls.length;
+await page.showPageTranslation(true);
+assert.equal(panel('h2').textContent, '阅读此页');
+assert.equal(panel('article').textContent, readingParagraphs.join(''));
+action('翻译网页').click();
+await flush();
+assert.equal(panel('h2').textContent, '翻译网页');
+assert.deepEqual(pageCalls.slice(beforeRead).map(c => c.op), ['capture']);
+action('返回助手').click();
+assert.equal(document.querySelector('#page-translation'), null);
 dom.window.close();
 console.log('阅读模块真实 DOM 回归通过：选择、文本、高亮、搜索、授权、译文、冲突、实验默认关闭和本机译文保存。');

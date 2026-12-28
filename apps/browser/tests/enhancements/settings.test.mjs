@@ -34,7 +34,8 @@ function legacy({isMac = false, lang = 'zh-CN'} = {}) {
   };
   const tree = ts.createSourceFile('aegis.ts', read('aegis/aegis.ts').split('// 复用完整设置控件；')[0], ts.ScriptTarget.Latest, true);
   const source = tree.statements.filter(node => !ts.isImportDeclaration(node)).map(node => node.getText(tree)).join('\n').split('// 复用完整设置控件；')[0];
-  w.eval(compile(source));
+  // 严格模式的 eval 会把声明留在内部，按脚本在当前页面上下文中执行。
+  vm.runInContext(compile(source), dom.getInternalVMContext());
   return {dom, w, calls, saved};
 }
 
@@ -370,6 +371,25 @@ for (const refresh of [false, true]) test('原生侧栏按目录显示设置入�
     assert.equal(node.querySelector('.menu-label').textContent, entries.find(item => item.path === path).title);
     assert(route.includes("createSection('" + path + "'"));
   }
+  // 比较文字起点，避免子项仅相对父项图标缩进，文字却落在父标题左边。
+  const {document} = dom.window;
+  const style = document.createElement('style');
+  style.textContent = read('settings/settings_menu/settings_menu.css');
+  document.head.append(style);
+  const start = node => {
+    const css = dom.window.getComputedStyle(node);
+    return parseFloat(css.marginInlineStart || css.marginInline) + parseFloat(css.paddingInlineStart);
+  };
+  const parent = document.querySelector('#appearance');
+  assert.ok(parent.classList.contains('category'));
+  // 常规主题的图标与间距各 20px，刷新主题的文字起点更靠前。
+  const parentText = start(parent) + 40;
+  for (const item of visible.filter(item => !item.primary)) {
+    const child = document.getElementById(item.id);
+    assert.ok(child.classList.contains('child'), item.id);
+    assert.ok(start(child) >= parentText + 16, item.id);
+    assert.ok(parseFloat(dom.window.getComputedStyle(child).minHeight) >= 36, item.id);
+  }
   assert.equal(dom.window.document.querySelector('#about-menu cr-icon').getAttribute('icon'), 'cr:info');
   assert.equal(dom.window.document.querySelector('#extensionsLink').getAttribute('target'), '_blank');
   assert(!read('settings/privacy_page/privacy_page.html.ts').includes('aegisLinkRow'));
@@ -482,7 +502,7 @@ test('设置模式显示完整助手配置，移除隐藏任务输入焦点，�
     w.ResizeObserver = class {observe() {}};
     w.postMessage = (...args) => messages.push(args);
     w.main = w.document.querySelector('main');
-    w.eval(compile(fn.getText(tree) + '\n' + height.getText(tree)));
+    vm.runInContext(compile(fn.getText(tree) + '\n' + height.getText(tree)), dom.getInternalVMContext());
     w.initializeSettingsPresentation();
     assert.equal(messages.length, 0, '等待首份模型配置后才允许父页面显示');
     w.observeSettingsHeight();
@@ -1055,6 +1075,25 @@ for (const reloadFails of [false, true]) {
     assert.equal(owner.aegisSaveStatus_, '已保存');
   });
 }
+
+test('种子服务断线时提示检查安装目录，保留解析器返回的真实错误', () => {
+  const path = new URL('../../overlay/ui/webui/resources/cr_components/aegis_downloads/aegis_download_panel.ts', import.meta.url);
+  const tree = ts.createSourceFile('panel.ts', fs.readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+  const cls = tree.statements.find(node => ts.isClassDeclaration(node));
+  const method = cls.members.find(node => node.name?.getText(tree) === 'formatPreviewError_');
+  const build = new Function('document', compile(`return function(error) ${method.body.getText(tree)};`));
+  for (const [lang, expected] of [['zh-CN', '允许沙箱'], ['zh-TW', '允許沙箱'], ['en', 'sandbox']]) {
+    const format = build({documentElement: {lang}});
+    const owner = {errorText_: error => error};
+    assert.ok(format.call(owner, 'torrent service disconnected').includes(expected));
+    assert.equal(owner.errorDetails_, 'torrent service disconnected');
+    const invalidHash = format.call(owner, 'invalid info-hash');
+    assert.match(invalidHash, lang === 'en' ? /invalid info hash/ :
+        lang === 'zh-TW' ? /雜湊無效/ : /哈希无效/);
+    assert.equal(owner.errorDetails_, 'invalid info-hash');
+    assert.equal(format.call(owner, 'other error'), 'other error');
+  }
+});
 
 test('新任务预览使用后台刚读取的下载默认值，不沿用页面打开时的缓存', () => {
   const path = new URL('../../overlay/ui/webui/resources/cr_components/aegis_downloads/aegis_download_panel.ts', import.meta.url);

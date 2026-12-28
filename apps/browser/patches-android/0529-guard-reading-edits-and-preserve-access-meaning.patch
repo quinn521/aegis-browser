@@ -1,0 +1,121 @@
+From b61016ed25bee64a7150aca07f0fb6c1eed93b01 Mon Sep 17 00:00:00 2001
+From: Quinn <coderquinn@gmail.com>
+Date: Sun, 27 Dec 2026 16:21:35 +0800
+Subject: [PATCH] Guard unsaved reading notes and preserve digital and negative
+ translation contexts
+
+---
+ .../aegis_agent/reading_workspace.ts          | 28 ++++++++++++++-----
+ .../ui/webui/aegis_agent/reading_workspace.cc |  2 +-
+ 2 files changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/chrome/browser/resources/aegis_agent/reading_workspace.ts b/chrome/browser/resources/aegis_agent/reading_workspace.ts
+index 69f3ffa5bc109b29fe2c6c390fbab40845f15be9..f364de3df304df2d836efc09b518c71aea297346 100644
+--- a/chrome/browser/resources/aegis_agent/reading_workspace.ts
++++ b/chrome/browser/resources/aegis_agent/reading_workspace.ts
+@@ -59,7 +59,7 @@ export class ReadingWorkspace {
+   private edits = new Map<string, Record<string, string>>();
+   // 内嵌阅读窗口只保留尚未提交的编辑状态。写入阅读库仍要求用户明确点保存。
+   private dirty = new Set<string>();
+-  private confirmDiscard(accept: () => void) {
++  private confirmDiscard(accept: () => void, afterCapture = false) {
+     if (!this.dirty.size) { accept(); return; }
+     if (document.getElementById('reading-discard')) return;
+     const prompt = node('dialog');
+@@ -73,8 +73,7 @@ export class ReadingWorkspace {
+     keep.addEventListener('click', () => prompt.close());
+     discard.addEventListener('click', () => {
+       prompt.close();
+-      this.dirty.clear();
+-      document.title = 'AegisReadingClean';
++      if (!afterCapture) this.discardChanges();
+       accept();
+     });
+     prompt.addEventListener('close', () => prompt.remove());
+@@ -82,6 +81,12 @@ export class ReadingWorkspace {
+     document.body.append(prompt);
+     prompt.showModal();
+   }
++  private discardChanges() {
++    for (const id of this.dirty) this.edits.delete(id);
++    this.dirty.clear();
++    this.renderRecords();
++    document.title = 'AegisReadingClean';
++  }
+   constructor(private proxy: BrowserProxy) {
+     if (location.search === '?view=reading') {
+       document.addEventListener('aegis-reading-back', () => {
+@@ -139,6 +144,9 @@ export class ReadingWorkspace {
+   }
+   private updateButtons() {
+     const count = this.selected.size, busy = this.busy || this.localBusy;
++    for (const field of document.querySelectorAll<HTMLTextAreaElement>('.reading-editor textarea')) {
++      field.disabled = busy;
++    }
+     element<HTMLButtonElement>('stash').disabled = busy || count < 1 ||
+         count > 16 || !element<HTMLInputElement>('group').value.trim();
+     element<HTMLButtonElement>('split').disabled = busy || count !== 2;
+@@ -222,16 +230,18 @@ export class ReadingWorkspace {
+       capture.addEventListener('click', () => void this.run({op: 'capture', tab: active.id, page: 1}));
+     }
+     const file = node('button', t('打开文件', 'Open file', '開啟檔案'));
+-    file.addEventListener('click', () => location.hash = 'open-file');
++    file.addEventListener('click', () => {
++      this.confirmDiscard(() => { location.hash = 'open-file'; });
++    });
+     const title = node('span', active ? active.title || new URL(active.url).hostname :
+         t('打开网页后可在这里阅读', 'Open a page to read it here', '開啟網頁後可在這裡閱讀'));
+     actions.replaceChildren(title, capture, file);
+   }
+ 
+-  private async run(request: Record<string, unknown>): Promise<boolean> {
++  private async run(request: Record<string, unknown>, discardOnCapture = false): Promise<boolean> {
+     if (this.busy || this.localBusy) return false;
+-    if (request['op'] === 'capture' && this.dirty.size) {
+-      this.confirmDiscard(() => void this.run(request));
++    if (request['op'] === 'capture' && this.dirty.size && !discardOnCapture) {
++      this.confirmDiscard(() => void this.run(request, true), true);
+       return false;
+     }
+     this.busy = true;
+@@ -280,6 +290,8 @@ export class ReadingWorkspace {
+           }
+         }
+       }
++      // 保留旧批注，直到新正文确实可用，避免提取失败后丢失未保存提示。
++      if (discardOnCapture && state.draft) this.discardChanges();
+       if (state.minimEnabled !== undefined) this.minimEnabled = state.minimEnabled;
+       if (state.phishlangEnabled !== undefined) this.phishlangEnabled = state.phishlangEnabled;
+       element<HTMLInputElement>('minim').checked = this.minimEnabled;
+@@ -488,6 +500,7 @@ export class ReadingWorkspace {
+     const field = (name: string, value: string, limit: number) => {
+       const wrapper = node('label', label(name));
+       const input = node('textarea');
++      input.disabled = this.busy || this.localBusy;
+       input.value = (draft ? undefined : this.edits.get(record.id)?.[name]) ?? value;
+       input.addEventListener('input', () => {
+         if (location.search === '?view=reading') {
+@@ -604,6 +617,7 @@ export class ReadingWorkspace {
+       return result;
+     };
+     if (!this.pageTranslation) button('QuoteSelection', () => {
++      if (this.busy || this.localBusy) return;
+       const selection = window.getSelection();
+       const text = selection?.toString() || '';
+       if (selection?.anchorNode && original.contains(selection.anchorNode) &&
+diff --git a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+index 75431a9b3dae6bb31372e7d85757a767b0e2c629..d43a847d0f4018bdca9db35aad0434336263a88f 100644
+--- a/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
++++ b/chrome/browser/ui/webui/aegis_agent/reading_workspace.cc
+@@ -125,7 +125,7 @@ constexpr char kPageText[] = R"js((id => {
+     const venue = /\b(?:entrance|museum|visitors?|lifts?|elevators?|wheelchairs?|restrooms?|exhibit|audio guide)\b/i;
+     const directions = /\broute maps?\b/i.test(source) && /\bexits?\b/i.test(source);
+     if ((!venue.test(source) && !directions) ||
+-        /\b(?:inaccessible|no|not|never|without|except|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
++        /\b(?:inaccessible|non|no|not|never|without|except|publicly|digitally|https?|www|pdf|links?|urls?|web|servers?|networks?|online|websites?|downloads?|files?|login)\b|n['’]t\b/i.test(source)) {
+       return text;
+     }
+     if (/\baccessible route maps?\b/i.test(source))
+-- 
+2.54.0 (Apple Git-157)
+

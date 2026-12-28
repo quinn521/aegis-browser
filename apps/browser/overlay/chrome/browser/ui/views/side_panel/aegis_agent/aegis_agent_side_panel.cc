@@ -9,7 +9,9 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "build/build_config.h"
 #include "chrome/browser/aegis/aegis_profile_support.h"
+#include "chrome/browser/aegis/question_panel.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/side_panel/side_panel_entry.h"
@@ -34,17 +36,32 @@ END_METADATA
 namespace aegis::agent {
 namespace {
 
+std::unique_ptr<views::View> CreateWorkspaceView(BrowserWindowInterface* browser,
+                                                 const GURL& url,
+                                                 SidePanelEntryScope& scope) {
+  auto view = std::make_unique<SidePanelWebUIViewT<AegisAgentUI>>(
+      scope, base::RepeatingClosure(), base::RepeatingClosure(),
+      std::make_unique<WebUIContentsWrapperT<AegisAgentUI>>(
+          url, browser->GetProfile(), IDS_PRODUCT_NAME, /*esc_closes_ui=*/false));
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+  // 阅读页有独立的加载提示，先显示容器，避免隐藏窗口等待页面就绪。
+  if (url.query() == "view=reading" || url.query() == "view=questions") {
+    auto* wrapper = view->contents_wrapper();
+    AegisAgentUI::SetReadingHost(wrapper->web_contents(), wrapper->GetWeakPtr());
+    view->ShowUI();
+  }
+#endif
+  return view;
+}
+
 std::unique_ptr<views::View> CreateAgentView(BrowserWindowInterface* browser,
                                              SidePanelEntryScope& scope) {
   if (aegis::assistant::IsAssistantMode()) {
     return std::make_unique<aegis::assistant::AssistantSidePanelView>(
         browser->GetWeakPtr());
   }
-  return std::make_unique<SidePanelWebUIViewT<AegisAgentUI>>(
-      scope, base::RepeatingClosure(), base::RepeatingClosure(),
-      std::make_unique<WebUIContentsWrapperT<AegisAgentUI>>(
-          GURL(chrome::kChromeUIUntrustedAegisAgentURL), browser->GetProfile(),
-          IDS_PRODUCT_NAME, /*esc_closes_ui=*/false));
+  return CreateWorkspaceView(browser, GURL(chrome::kChromeUIUntrustedAegisAgentURL),
+                             scope);
 }
 
 }  // namespace
@@ -54,13 +71,34 @@ bool IsAegisAgentSidePanelSupported(Profile* profile) {
     return aegis::assistant::IsAssistantProfileSupported(profile);
   }
   return aegis::IsAegisProfileSupported(profile) &&
-         base::FeatureList::IsEnabled(aegis::features::kAegisAgent);
+         aegis::features::IsAgentPanelEnabled();
 }
 
 void RegisterAegisAgentSidePanel(BrowserWindowInterface* browser,
                                  SidePanelRegistry* registry) {
-  if (!browser || !registry ||
-      !IsAegisAgentSidePanelSupported(browser->GetProfile())) {
+  if (!browser || !registry) {
+    return;
+  }
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+  // 翻译始终交给阅读工作区，不能依赖助手组件是否安装或占用其入口。
+  if ((BUILDFLAG(IS_WIN) || aegis::UsePageQuestionPanel()) &&
+      browser->GetProfile()->IsRegularProfile() &&
+      aegis::IsAegisProfileSupported(browser->GetProfile()) &&
+      base::FeatureList::IsEnabled(aegis::features::kAegisAgent)) {
+    auto reading = std::make_unique<SidePanelEntry>(
+        SidePanelEntry::Key(SidePanelEntry::Id::kAegisReading),
+        base::BindRepeating(&CreateWorkspaceView, base::Unretained(browser),
+                            GURL(chrome::kChromeUIUntrustedAegisAgentURL)
+                                .Resolve(aegis::UsePageQuestionPanel() ? "?view=questions"
+                                                                   : "?view=reading")),
+        base::NullCallback());
+    // 标题由内容区显示，翻译、阅读时不再叠加固定的助手标题。
+    reading->SetProperty(kShouldShowTitleInSidePanelHeaderKey, false);
+    reading->set_should_show_ephemerally_in_toolbar(false);
+    registry->Register(std::move(reading));
+  }
+#endif
+  if (!IsAegisAgentSidePanelSupported(browser->GetProfile())) {
     return;
   }
   base::RepeatingCallback<int()> default_content_width;
@@ -78,6 +116,7 @@ void RegisterAegisAgentSidePanel(BrowserWindowInterface* browser,
   // The assistant owns one in-content header, including a native close button.
   // Keep Chromium's standard header for the legacy task-oriented panel.
   if (aegis::assistant::IsAssistantMode()) entry->set_should_show_header(false);
+  entry->SetProperty(kShouldShowTitleInSidePanelHeaderKey, false);
   registry->Register(std::move(entry));
 }
 

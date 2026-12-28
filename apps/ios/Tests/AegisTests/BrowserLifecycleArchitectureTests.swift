@@ -73,6 +73,217 @@ final class BrowserPresentationCoordinatorTests: XCTestCase {
         guard case .external = route.current?.route else { return XCTFail("External event order changed") }
     }
 
+    func testNavigationKeepsThePresentedEditorAndDropsQueuedPageContent() throws {
+        let record = ReadingRecord(title: "文章", sourceURL: URL(string: "https://example.test"), text: "原文")
+        let draft = ReadingDraft(record: record, source: nil)
+        let readers: [BrowserPresentationCoordinator.Route] = [.readPage(draft), .readingTranslation(draft), .translationLimit(draft)]
+        for reader in readers {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(reader)
+            let id = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(id)
+            if case .translationLimit = reader { presentation.didPresent(id, readingOverflow: true) }
+            presentation.request(reader)
+            presentation.request(.translationLimit(draft))
+            presentation.request(.assistantTranslation)
+            presentation.request(.settings)
+
+            // 保存后继续编辑也使用同一张表单，重复刷新不能替换其 SwiftUI 身份。
+            for _ in 0..<2 {
+                presentation.pageDidNavigate()
+                XCTAssertEqual(presentation.current?.id, id)
+                XCTAssertFalse(presentation.isDismissing)
+                XCTAssertEqual(presentation.pending.count, 1)
+            }
+            presentation.dismiss(id)
+            presentation.didDismiss(id)
+            guard case .settings = presentation.current?.route else { return XCTFail("后续请求丢失") }
+        }
+    }
+
+    func testNavigationRevokesUnshownReadersAndNonEditorSheets() throws {
+        let draft = ReadingDraft(record: ReadingRecord(title: "文章", sourceURL: nil, text: "原文"), source: nil)
+        let pages: [BrowserPresentationCoordinator.Route] = [
+            .readPage(draft), .readingTranslation(draft), .translationLimit(draft), .assistantTranslation
+        ]
+        for page in pages {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(page)
+            let unshown = try XCTUnwrap(presentation.current?.id)
+            presentation.request(page)
+            presentation.request(.settings)
+            presentation.pageDidNavigate()
+            presentation.didPresent(unshown)
+            guard case .settings = presentation.current?.route else { return XCTFail("旧页面仍可展示") }
+            XCTAssertTrue(presentation.pending.isEmpty)
+            XCTAssertFalse(presentation.isDismissing)
+        }
+        for page in [BrowserPresentationCoordinator.Route.translationLimit(draft), .assistantTranslation] {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(page)
+            let id = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(id)
+            presentation.didPresent(UUID(), readingOverflow: true)
+            presentation.pageDidNavigate()
+            XCTAssertTrue(presentation.isDismissing)
+            presentation.didDismiss(id)
+            XCTAssertNil(presentation.current)
+        }
+    }
+
+    func testDeactivationKeepsOnlyPresentedReadersUntilProfileChangeOrClose() throws {
+        let record = ReadingRecord(title: "文章", sourceURL: URL(string: "https://example.test"), text: "原文")
+        let draft = ReadingDraft(record: record, source: nil)
+        let readers: [BrowserPresentationCoordinator.Route] = [
+            .readPage(draft), .readingTranslation(draft), .translationLimit(draft)
+        ]
+        for reader in readers {
+            let presentation = BrowserPresentationCoordinator()
+            presentation.request(reader)
+            let id = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(id)
+            if case .translationLimit = reader { presentation.didPresent(id, readingOverflow: true) }
+            presentation.request(reader)
+            presentation.request(.assistantTranslation)
+            presentation.scenePhaseChanged(.inactive)
+            presentation.scenePhaseChanged(.background)
+            presentation.scenePhaseChanged(.active)
+            XCTAssertEqual(presentation.current?.id, id)
+            XCTAssertFalse(presentation.isDismissing)
+            XCTAssertTrue(presentation.pending.isEmpty)
+            presentation.invalidate(where: \.isProfileBound)
+            XCTAssertTrue(presentation.isDismissing)
+            presentation.didDismiss(id)
+            XCTAssertNil(presentation.current)
+
+            presentation.request(reader)
+            presentation.scenePhaseChanged(.inactive)
+            XCTAssertNil(presentation.current)
+            presentation.request(reader)
+            let next = try XCTUnwrap(presentation.current?.id)
+            presentation.didPresent(next)
+            if case .translationLimit = reader { presentation.didPresent(next, readingOverflow: true) }
+            presentation.request(reader)
+            presentation.closeWindow()
+            XCTAssertNil(presentation.current)
+            XCTAssertTrue(presentation.pending.isEmpty)
+            XCTAssertFalse(presentation.blocksBrowserCommands)
+        }
+    }
+
+    func testReaderTranslationConsentDoesNotSurviveReactivationNavigationOrClosure() throws {
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        let owner = BrowserInputOwner()
+        let presentation = BrowserPresentationCoordinator()
+        owner.bind(browser: browser, presentation: presentation)
+        defer { owner.close(); browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        tab.stop()
+        tab.prepareForRestore(url: URL(string: "https://example.test/first"))
+        let lifetime = AssistantOperationLifetime(applicationIsActive: { true })
+        lifetime.attach(sceneID: "reader", isActive: true)
+        let source = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        func scope(_ source: TranslationPageSource?) -> TranslationAuthorization? {
+            TranslationAuthorization(browser: browser, lifetime: lifetime, source: source)
+        }
+        let before = try XCTUnwrap(scope(source))
+        lifetime.deactivateScene("reader")
+        XCTAssertNil(scope(source))
+        lifetime.activateScene("reader")
+        let resumed = try XCTUnwrap(scope(source))
+        XCTAssertNotEqual(resumed, before)
+        XCTAssertThrowsError(try before.check(browser: browser, lifetime: lifetime))
+        let saved = try XCTUnwrap(scope(nil))
+        tab.prepareForRestore(url: URL(string: "https://example.test/next"))
+        XCTAssertNil(scope(source), "不能在新文档上重新授权旧草稿")
+        XCTAssertThrowsError(try resumed.check(browser: browser, lifetime: lifetime))
+        let next = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        let preview = try XCTUnwrap(scope(next))
+        let record = ReadingRecord(title: "文章", sourceURL: tab.url, text: "原文")
+        presentation.request(.readPage(ReadingDraft(record: record, source: next)))
+        let editor = try XCTUnwrap(presentation.current?.id)
+        presentation.didPresent(editor)
+        tab.stop() // 同址更新导航代次，保留已显示的表单，但旧确认不能再发送或回写。
+        presentation.pageDidNavigate()
+        XCTAssertEqual(presentation.current?.id, editor)
+        XCTAssertFalse(presentation.isDismissing)
+        XCTAssertNil(scope(next))
+        XCTAssertThrowsError(try preview.check(browser: browser, lifetime: lifetime))
+        XCTAssertEqual(scope(nil), saved)
+        let sameURL = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        let pending = try XCTUnwrap(scope(sameURL))
+        presentation.request(.readingTranslation(ReadingDraft(record: record, source: sameURL)))
+        presentation.request(.find(tab.id, tab.instanceID))
+        browser.newTab()
+        presentation.activeTabDidChange()
+        XCTAssertEqual(presentation.current?.id, editor)
+        XCTAssertFalse(presentation.isDismissing)
+        XCTAssertTrue(presentation.pending.isEmpty)
+        XCTAssertThrowsError(try pending.check(browser: browser, lifetime: lifetime))
+        browser.activate(tab.id)
+        presentation.activeTabDidChange()
+        XCTAssertFalse(presentation.isDismissing)
+        XCTAssertNil(scope(sameURL))
+        XCTAssertThrowsError(try pending.check(browser: browser, lifetime: lifetime))
+        XCTAssertEqual(scope(nil), saved)
+        XCTAssertNoThrow(try saved.check(browser: browser, lifetime: lifetime))
+        presentation.request(.reading)
+        browser.switchProfile(to: .privateMode)
+        XCTAssertTrue(presentation.isDismissing)
+        XCTAssertTrue(presentation.pending.isEmpty)
+        XCTAssertNotEqual(scope(nil), saved)
+        XCTAssertThrowsError(try saved.check(browser: browser, lifetime: lifetime))
+        presentation.didDismiss(editor)
+        XCTAssertNil(presentation.current)
+        presentation.request(.reading)
+        presentation.didPresent(try XCTUnwrap(presentation.current?.id))
+        browser.closeWindow()
+        XCTAssertNil(presentation.current)
+        XCTAssertFalse(presentation.blocksBrowserCommands)
+        XCTAssertNil(scope(nil))
+    }
+
+    func testNetworkTranslationRevokesBeforeFirstBatchBetweenBatchesAndBeforeWriteback() async throws {
+        let browser = BrowserSession(dataStore: BrowserDataStore(persistenceURL: nil))
+        defer { browser.closeWindow() }
+        let tab = try XCTUnwrap(browser.activeTab)
+        tab.stop()
+        tab.prepareForRestore(url: URL(string: "https://example.test/translate"))
+        let source = try XCTUnwrap(TranslationPageSource(browser: browser, tab: tab))
+        let lifetime = AssistantOperationLifetime(applicationIsActive: { true })
+        lifetime.attach(sceneID: "translation", isActive: true)
+        let segments = (0...GooglePageTranslation.batchSize).map(String.init)
+        func reactivate() {
+            lifetime.deactivateScene("translation")
+            lifetime.activateScene("translation")
+        }
+        enum Revocation: CaseIterable { case beforeStart, duringFirstReply, duringPageCheck, duringLastReply, otherWindow }
+        for event in Revocation.allCases {
+            let authorization = try XCTUnwrap(TranslationAuthorization(browser: browser, lifetime: lifetime, source: source))
+            var batches = [[String]]()
+            var published: [String]?
+            if event == .beforeStart { reactivate() }
+            if event == .otherWindow { lifetime.deactivateScene("another") }
+            do {
+                published = try await PageTranslationView.googleBatches(segments, authorize: {
+                    try authorization.check(browser: browser, lifetime: lifetime)
+                }, recheckPage: {
+                    if event == .duringPageCheck { reactivate() }
+                }) { batch in
+                    batches.append(batch)
+                    if event == .duringFirstReply || (event == .duringLastReply && batches.count == 2) { reactivate() }
+                    return batch
+                }
+            } catch is CancellationError { }
+            switch event {
+            case .beforeStart: XCTAssertTrue(batches.isEmpty)
+            case .duringFirstReply, .duringPageCheck: XCTAssertEqual(batches.map(\.count), [128])
+            case .duringLastReply, .otherWindow: XCTAssertEqual(batches.map(\.count), [128, 1])
+            }
+            XCTAssertEqual(published, event == .otherWindow ? segments : nil)
+        }
+    }
+
     func testUnshownInvalidationProgressesWithoutImpossibleUIKitDismissCallback() throws {
         let route = BrowserPresentationCoordinator()
         route.request(.assistant)

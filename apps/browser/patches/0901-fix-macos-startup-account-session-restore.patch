@@ -63,7 +63,7 @@ index d854e33cabf4e5bba6b2888aa4eae2e7c8a3682f..e3a2b42694996511c3d277188aaae72c
    (void)profile;
  #endif
 diff --git a/chrome/browser/aegis/aegis_service.cc b/chrome/browser/aegis/aegis_service.cc
-index 50322e7339ee78808b01a48094864bf9b89418f7..bd5addadae2139b836eb325dda2795e9c346cd14 100644
+index 13b37f423dc4ea94ef6bb96c0dfdc8c27744e21d..5576ca86bb60499fa205e496b53085959c44e849 100644
 --- a/chrome/browser/aegis/aegis_service.cc
 +++ b/chrome/browser/aegis/aegis_service.cc
 @@ -43,6 +43,7 @@

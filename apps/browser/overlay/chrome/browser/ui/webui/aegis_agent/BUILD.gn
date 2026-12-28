@@ -118,7 +118,10 @@ source_set("aegis_agent") {
 source_set("tab_data") {
   sources = [ "assistant_tab_data.cc", "assistant_tab_data.h" ]
   public_deps = [ "//base", "//content/public/browser" ]
-  deps = [ "//components/tabs:public" ]
+  deps = [
+    "//chrome/common/aegis",
+    "//components/tabs:public",
+  ]
 }
 
 source_set("impl") {
@@ -178,6 +181,7 @@ source_set("impl") {
     "//components/os_crypt/async/browser",
     "//components/os_crypt/async/common",
     "//crypto",
+    "//google_apis",
     "//net",
     "//services/network/public/cpp",
     "//services/service_manager/public/cpp",
@@ -207,6 +211,8 @@ source_set("impl") {
       "//chrome/browser/actor/ui:actor_overlay_web_view",
       "//chrome/browser/ui/views/frame",
       "//chrome/browser/ui/views/frame:browser_view_header",
+      "//chrome/browser/ui:browser_commands",
+      "//chrome/browser/ui/side_panel",
       "//chrome/browser/ui/webui:theme_source",
     ]
   }

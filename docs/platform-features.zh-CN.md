@@ -8,10 +8,10 @@
 
 | 平台 | 源码接入 | 部分 | 未移植 | 系统 | 不适用 | 有运行记录 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| macOS | 72 | 6 | 3 | 1 | 5 | 64 |
-| Windows | 69 | 10 | 2 | 3 | 3 | 5 |
-| Android | 52 | 20 | 3 | 2 | 10 | 41 |
-| iOS | 17 | 41 | 7 | 10 | 12 | 59 |
+| macOS | 74 | 6 | 3 | 1 | 6 | 64 |
+| Windows | 71 | 10 | 2 | 3 | 4 | 5 |
+| Android | 53 | 20 | 3 | 2 | 12 | 42 |
+| iOS | 17 | 41 | 7 | 10 | 15 | 59 |
 
 运行记录包括旧版、模拟器、独立组件和部分流程，可能包含失败结果。此列与实现状态重叠，不能相加或作为通过率。
 
@@ -103,7 +103,10 @@
 | 84 | [Android 网页通行密钥与凭据选择器](#item-android-credential-manager) | 系统 | 系统 | 源码接入 | 系统 |
 | 85 | [离线文件预览和安全打开](#item-offline-file-preview) | 源码接入 | 源码接入 | 源码接入 | 源码接入 |
 | 86 | [桌面助手工作页操作与长会话恢复](#item-desktop-assistant-workpage) | 源码接入 | 源码接入 | 不适用 | 不适用 |
-| 87 | [Android Access Options 渠道准入](#item-android-access-options-admission) | 未移植 | 未移植 | 源码接入 | 未移植 |
+| 87 | [旧版任务侧栏](#item-kAegisLegacyTaskPanel) | 源码接入 | 源码接入 | 不适用 | 不适用 |
+| 88 | [桌面网页翻译入口与原文恢复](#item-desktop-page-translation) | 源码接入 | 源码接入 | 不适用 | 不适用 |
+| 89 | [Android 网页翻译偏好与发送确认](#item-android-page-translation) | 不适用 | 不适用 | 源码接入 | 不适用 |
+| 90 | [Android Access Options 渠道准入](#item-android-access-options-admission) | 未移植 | 未移植 | 源码接入 | 未移植 |
 
 ## 四端实现与验证
 
@@ -1052,6 +1055,39 @@
 | Windows | **源码接入** · 桌面助手支持工作页操作和会话恢复。仍需用正式安装包验证输入、权限失效和操作去重。 | [workpage-input.ts](../apps/assistant/src/browser/workpage-input.ts) · [pending-continuation.ts](../apps/assistant/src/host/pending-continuation.ts) · [release-feature-contract.json](../apps/browser/release-feature-contract.json) | 未登记运行记录 |
 | Android | **不适用** · 此项只覆盖桌面助手的独立工作页。移动端页面操作见 Agent 页面操作。 | [aegis_actor_bridge.cc](../apps/browser/overlay/chrome/browser/aegis/agent/aegis_actor_bridge.cc) | — |
 | iOS | **不适用** · 此项只覆盖桌面助手的独立工作页。移动端页面操作见 Agent 页面操作。 | [BrowserOperations.swift](../apps/ios/AgentKit/BrowserOperations.swift) | — |
+
+<a id="item-kAegisLegacyTaskPanel"></a>
+
+### 旧版任务侧栏
+
+| `kAegisLegacyTaskPanel` | 四端实现与验证 | 源码 | 验收依据 |
+| --- | --- | --- | --- |
+| macOS | **源码接入** · 保留旧版任务侧栏的默认入口。 | [features.cc](../apps/browser/overlay/chrome/common/aegis/features.cc) · [aegis_agent_ui.cc](../apps/browser/overlay/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc) | 未登记运行记录 |
+| Windows | **源码接入** · 旧版任务侧栏默认关闭。x64 安装包使用随附的助手。 | [features.cc](../apps/browser/overlay/chrome/common/aegis/features.cc) · [aegis_agent_ui.cc](../apps/browser/overlay/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc) | 未登记运行记录 |
+| Android | **不适用** · 此开关只控制桌面浏览器的旧任务侧栏。 | [features.cc](../apps/browser/overlay/chrome/common/aegis/features.cc) · [aegis_agent_ui.cc](../apps/browser/overlay/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc) | — |
+| iOS | **不适用** · 此开关只控制桌面浏览器的旧任务侧栏。 | [features.cc](../apps/browser/overlay/chrome/common/aegis/features.cc) · [aegis_agent_ui.cc](../apps/browser/overlay/chrome/browser/ui/webui/aegis_agent/aegis_agent_ui.cc) | — |
+
+<a id="item-desktop-page-translation"></a>
+
+### 桌面网页翻译入口与原文恢复
+
+| `desktop-page-translation` | 四端实现与验证 | 源码 | 验收依据 |
+| --- | --- | --- | --- |
+| macOS | **源码接入** · 普通网页的右键菜单只显示一个翻译入口，内部页面不显示。译文在原标签页显示，可还原原文。 | [webpage_capture_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/webpage_capture_browsertest.cc) · [aegis_agent_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/agent/aegis_agent_browsertest.cc) · [reading-workspace_test.mjs](../apps/browser/scripts/reading-workspace_test.mjs) | 未登记运行记录 |
+| Windows | **源码接入** · 普通网页的右键菜单只显示一个翻译入口，内部页面不显示。译文在原标签页显示，可还原原文。 | [webpage_capture_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/webpage_capture_browsertest.cc) · [aegis_agent_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/agent/aegis_agent_browsertest.cc) · [reading-workspace_test.mjs](../apps/browser/scripts/reading-workspace_test.mjs) | 未登记运行记录 |
+| Android | **不适用** · Android 从网页菜单进入翻译，桌面右键菜单测试不适用。 | [0519-android-page-translation-methods.patch](../apps/browser/patches-android/0519-android-page-translation-methods.patch) · [android-interface.test.mjs](../apps/browser/tests/enhancements/android-interface.test.mjs) | — |
+| iOS | **不适用** · iOS 通过 WebKit 和原生菜单翻译网页，单独验证原文恢复和默认方式。 | [PageTranslationView.swift](../apps/ios/AegisApp/PageTranslationView.swift) · [AegisUITests.swift](../apps/ios/Tests/AegisUITests/AegisUITests.swift) | — |
+
+<a id="item-android-page-translation"></a>
+
+### Android 网页翻译偏好与发送确认
+
+| `android-page-translation` | 四端实现与验证 | 源码 | 验收依据 |
+| --- | --- | --- | --- |
+| macOS | **不适用** · 桌面端单独验证原网页翻译。Android 的菜单与偏好迁移检查仅用于移动安装包。 | [webpage_capture_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/webpage_capture_browsertest.cc) · [aegis_agent_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/agent/aegis_agent_browsertest.cc) · [reading-workspace_test.mjs](../apps/browser/scripts/reading-workspace_test.mjs) | — |
+| Windows | **不适用** · 桌面端单独验证原网页翻译。Android 的菜单与偏好迁移检查仅用于移动安装包。 | [webpage_capture_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/webpage_capture_browsertest.cc) · [aegis_agent_browsertest.cc](../apps/browser/overlay/chrome/browser/aegis/agent/aegis_agent_browsertest.cc) · [reading-workspace_test.mjs](../apps/browser/scripts/reading-workspace_test.mjs) | — |
+| Android | **源码接入** · 网页菜单和设置提供本机、AI 和 Google 翻译。单次选择保留默认方式，模型服务须经确认。 | [0519-android-page-translation-methods.patch](../apps/browser/patches-android/0519-android-page-translation-methods.patch) · [android-interface.test.mjs](../apps/browser/tests/enhancements/android-interface.test.mjs) | Android 模拟器证据 · [android-page-translation-2026-12-23.zh-CN.md](../docs/audit/android-page-translation-2026-12-23.zh-CN.md) |
+| iOS | **不适用** · iOS 通过 WebKit 和原生菜单翻译网页，单独验证原文恢复和默认方式。 | [PageTranslationView.swift](../apps/ios/AegisApp/PageTranslationView.swift) · [AegisUITests.swift](../apps/ios/Tests/AegisUITests/AegisUITests.swift) | — |
 
 <a id="item-android-access-options-admission"></a>
 
