@@ -143,13 +143,32 @@ fi
   grep -qx -- 'x86_64' "$fixture_root/x64-proxy-args" || fail 'Restart changed the wheel architecture'
 )
 
+# HTTPServer looks up its display name after binding. Hosted macOS can
+# block on reverse DNS longer than the listener startup deadline. Keep
+# the offline fixture's loopback name local, including child interpreters.
+loopback_pythonpath="$fixture_root/loopback-python"
+mkdir "$loopback_pythonpath"
+cat > "$loopback_pythonpath/sitecustomize.py" <<'PYTHON'
+import socket
+
+_original_getfqdn = socket.getfqdn
+
+
+def _offline_getfqdn(name=""):
+    if name == "127.0.0.1":
+        return "localhost"
+    return _original_getfqdn(name)
+
+
+socket.getfqdn = _offline_getfqdn
+PYTHON
+loopback_pythonpath="${loopback_pythonpath}${PYTHONPATH:+:$PYTHONPATH}"
+
 (
   # Exercise real loopback listeners while keeping the fixture offline.
+  export PYTHONPATH="$loopback_pythonpath"
   export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_VPYTHON_WHEEL_ARCH=x86_64
   unset AEGIS_PYPI_PROXY_PORT AEGIS_RESTART_PYPI_PROXY AEGIS_PYPI_PROXY_LOG
-  # Local probes must not inherit redirects or connection overrides from a
-  # runner's curlrc. Keep the real curl client and the proxy exclusion test.
-  curl() { command curl -q "$@"; }
   export http_proxy=http://127.0.0.1:1
   export no_proxy=lower.example NO_PROXY=upper.example
   first="$fixture_root/first-wheel-cache"
@@ -174,17 +193,7 @@ fi
     # shellcheck disable=SC1091
     source "$SCRIPT_DIR/fix-vpython-network.sh"
     prepare_wheels() { return 0; }
-    local result=0 listener
-    main >&2 || result=$?
-    if (( result )); then
-      listener=${!:-}
-      if [[ -n "$listener" ]]; then
-        if ! ps -p "$listener" -o pid=,stat=,comm= >&2; then
-          wait "$listener" || printf 'Listener exit: %s\n' "$?" >&2
-        fi
-      fi
-      return "$result"
-    fi
+    main >&2 || return
     [[ "$no_proxy" == "$NO_PROXY" && ",$no_proxy," == *,127.0.0.1,* &&
        ",$no_proxy," == *,lower.example,* && ",$no_proxy," == *,upper.example,* ]] ||
       fail 'The wheel client did not inherit matching loopback exclusions'
@@ -195,26 +204,7 @@ fi
   first_setup=$!
   run_proxy_fixture "$first" > "$fixture_root/parallel-url" &
   parallel_setup=$!
-  first_status=0
-  parallel_status=0
-  wait "$first_setup" || first_status=$?
-  wait "$parallel_setup" || parallel_status=$?
-  if (( first_status || parallel_status )); then
-    printf 'Proxy setup exits: %s, %s\n' "$first_status" "$parallel_status" >&2
-    for record in "$first/.pypi-proxy-x86_64.endpoint" "$first/.pypi-proxy.log"; do
-      if [[ -f "$record" && ! -L "$record" ]]; then
-        wc -c "$record" >&2
-      else
-        printf 'Missing %s\n' "${record##*/}" >&2
-      fi
-    done
-    # The fixture directory disappears on exit. Keep bounded diagnostics from
-    # this offline listener only, without dumping the runner environment.
-    if [[ -f "$first/.pypi-proxy.log" && ! -L "$first/.pypi-proxy.log" ]]; then
-      tail -n 12 "$first/.pypi-proxy.log" | cut -c1-240 | sed 's/^/fixture proxy: /' >&2
-    fi
-    fail 'Concurrent automatic proxy setup failed'
-  fi
+  wait "$first_setup" && wait "$parallel_setup" || fail 'Concurrent automatic proxy setup failed'
   cmp -s "$fixture_root/first-url" "$fixture_root/parallel-url" || fail 'Same wheel cache started two listeners'
   first_url="$(cat "$fixture_root/first-url")"
   [[ -f "$first/.pypi-proxy.log" ]] || fail 'Default proxy log was not created inside the wheel cache'
@@ -412,11 +402,11 @@ else
 fi
 
 if [[ -n "${AEGIS_PYTHON_COVERAGE_BIN:-}" ]]; then
-  PYTHONDONTWRITEBYTECODE=1 \
+  PYTHONPATH="$loopback_pythonpath" PYTHONDONTWRITEBYTECODE=1 \
     "$AEGIS_PYTHON_COVERAGE_BIN" run \
     --source="${AEGIS_PYTHON_COVERAGE_SOURCE:?}" --parallel-mode \
     "$SCRIPT_DIR/local-pypi-proxy_test.py"
 else
-  PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/local-pypi-proxy_test.py"
+  PYTHONPATH="$loopback_pythonpath" PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/local-pypi-proxy_test.py"
 fi
 printf 'PASS: Chromium fetch toolchain fixtures\n'
