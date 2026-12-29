@@ -213,6 +213,19 @@ jobs:
       - name: Verify preinstalled Python on self-hosted runner
         if: ${{ needs.impact.outputs.docs != 'true' && runner.environment == 'self-hosted' }}
         run: python3 -c 'import sys; assert sys.version_info[:3] == (3, 11, 9), sys.version; print(sys.version)'
+      - name: Select Bash 5 for hosted macOS shell tests
+        if: ${{ needs.impact.outputs.docs != 'true' && runner.os == 'macOS' && runner.environment == 'github-hosted' }}
+        timeout-minutes: 5
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          if ! bash -c '(( BASH_VERSINFO[0] >= 5 ))'; then
+            brew install bash
+            bash_bin="$(brew --prefix bash)/bin"
+            "$bash_bin/bash" -c '(( BASH_VERSINFO[0] >= 5 ))'
+            echo "$bash_bin" >> "$GITHUB_PATH"
+          fi
       - name: Install fixed ripgrep
         if: ${{ needs.impact.outputs.docs != 'true' }}
         timeout-minutes: 5

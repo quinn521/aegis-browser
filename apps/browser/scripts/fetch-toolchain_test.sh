@@ -143,8 +143,30 @@ fi
   grep -qx -- 'x86_64' "$fixture_root/x64-proxy-args" || fail 'Restart changed the wheel architecture'
 )
 
+# HTTPServer looks up its display name after binding. Hosted macOS can
+# block on reverse DNS longer than the listener startup deadline. Keep
+# the offline fixture's loopback name local, including child interpreters.
+loopback_pythonpath="$fixture_root/loopback-python"
+mkdir "$loopback_pythonpath"
+cat > "$loopback_pythonpath/sitecustomize.py" <<'PYTHON'
+import socket
+
+_original_getfqdn = socket.getfqdn
+
+
+def _offline_getfqdn(name=""):
+    if name == "127.0.0.1":
+        return "localhost"
+    return _original_getfqdn(name)
+
+
+socket.getfqdn = _offline_getfqdn
+PYTHON
+loopback_pythonpath="${loopback_pythonpath}${PYTHONPATH:+:$PYTHONPATH}"
+
 (
   # Exercise real loopback listeners while keeping the fixture offline.
+  export PYTHONPATH="$loopback_pythonpath"
   export AEGIS_USE_PUBLIC_PYPI=0 AEGIS_VPYTHON_WHEEL_ARCH=x86_64
   unset AEGIS_PYPI_PROXY_PORT AEGIS_RESTART_PYPI_PROXY AEGIS_PYPI_PROXY_LOG
   export http_proxy=http://127.0.0.1:1
@@ -380,11 +402,11 @@ else
 fi
 
 if [[ -n "${AEGIS_PYTHON_COVERAGE_BIN:-}" ]]; then
-  PYTHONDONTWRITEBYTECODE=1 \
+  PYTHONPATH="$loopback_pythonpath" PYTHONDONTWRITEBYTECODE=1 \
     "$AEGIS_PYTHON_COVERAGE_BIN" run \
     --source="${AEGIS_PYTHON_COVERAGE_SOURCE:?}" --parallel-mode \
     "$SCRIPT_DIR/local-pypi-proxy_test.py"
 else
-  PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/local-pypi-proxy_test.py"
+  PYTHONPATH="$loopback_pythonpath" PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/local-pypi-proxy_test.py"
 fi
 printf 'PASS: Chromium fetch toolchain fixtures\n'

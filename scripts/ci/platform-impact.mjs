@@ -160,6 +160,7 @@ const candidateInputs = new Set([
   'apps/browser/scripts/ci/candidate.py',
   'apps/browser/scripts/ci/candidate_test.py',
   'apps/browser/scripts/ci/android_build_snapshot.py',
+  'apps/browser/scripts/ci/test_android_git.py',
   'apps/browser/scripts/ci/android_build_snapshot_test.py',
   'apps/browser/scripts/release-contract.py',
   'apps/browser/scripts/release-contract_test.py',
